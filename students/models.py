@@ -1,0 +1,215 @@
+from django.db import models
+
+from core.models import StatusModel, TimeStampedModel
+
+
+def student_pks(values):
+    """The numeric ids inside a mixed list.
+
+    A request names students by number now, but a stale link or a hand-written
+    body still arrives carrying something else, and comparing a foreign key
+    against a non-number raises rather than simply matching nothing. Filtering
+    the list down first keeps a bad token a miss instead of a 500.
+    """
+    pks = []
+    for value in values:
+        text = str(value or "").strip()
+        if text.isdigit():
+            pks.append(int(text))
+    return pks
+
+
+class Student(TimeStampedModel, StatusModel):
+    class Gender(models.TextChoices):
+        MALE = "male", "Male"
+        FEMALE = "female", "Female"
+
+    class Status(models.TextChoices):
+        ACTIVE = "active", "Active"
+        INACTIVE = "inactive", "Inactive"
+        COMPLETED = "completed", "Completed"
+        # Stored as "left", read as "Dropout" everywhere it is shown: the word is
+        # about leaving for good, not about a chair.
+        LEFT = "left", "Dropout"
+
+    name = models.CharField(max_length=255, db_index=True)
+    # Physical ID-card number (RFID / USB reader attendance). Blank until a
+    # card is issued; duplicates are rejected in the serializer, not here,
+    # so any number of card-less students can coexist.
+    card_id = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    # When the current card was issued. Fresh cards stay in "processing"
+    # for the super-admin's cooldown minutes before taps are accepted,
+    # so a double-read during issue can never mark attendance by accident.
+    card_assigned_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    # Optional photo: relative path under media/photos/students/
+    # (e.g. "photos/students/rahim-uddin_20260101-101530_a1b2c3d4.jpg").
+    # Empty = no photo. Set only through the photo upload endpoint —
+    # the file is renamed on save, then this path is stored.
+    photo = models.CharField(max_length=512, blank=True, default="")
+    gender = models.CharField(
+        max_length=10, choices=Gender.choices, default=Gender.MALE
+    )
+    date_of_birth = models.DateField(null=True, blank=True)
+    phone = models.CharField(max_length=20, blank=True)
+    address = models.TextField(blank=True)
+    roll = models.PositiveIntegerField(null=True, blank=True)
+    unit = models.ForeignKey(
+        "academics.Unit",
+        on_delete=models.CASCADE,
+        related_name="students",
+        db_index=True,
+    )
+    batch = models.ForeignKey(
+        "academics.Batch",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="students",
+        db_index=True,
+    )
+    department = models.ForeignKey(
+        "academics.Department",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="students",
+        db_index=True,
+    )
+    institute_name = models.CharField(max_length=255, blank=True)
+    admission_date = models.DateField(null=True, blank=True)
+    subjects = models.ManyToManyField(
+        "academics.Subject", through="StudentSubject", related_name="students"
+    )
+    total_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    paid_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    due_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+
+    class Meta:
+        ordering = ("unit", "batch", "roll")
+        constraints = [
+            models.UniqueConstraint(
+                fields=("unit", "batch", "roll"),
+                name="unique_student_roll",
+            )
+        ]
+        indexes = [
+            models.Index(fields=("unit", "batch"), name="idx_student_class_batch"),
+        ]
+
+    def __str__(self):
+        return f"Student #{self.pk} — {self.name}"
+
+    @classmethod
+    def find(cls, value, unit_id=None):
+        """The student an incoming id names, or None for anything that names none.
+
+        Ids are numbers now, but a stale link or a hand-typed body still arrives
+        carrying `stu_xxxx` or a word, and asking the database for a foreign key
+        that is not a number raises instead of simply finding nothing. Checking
+        first turns a bad token into an ordinary miss. Passing `unit_id` also
+        pins the match to one class, for the places that grade on its behalf.
+        """
+        text = str(value or "").strip()
+        if not text.isdigit():
+            return None
+        queryset = cls.objects.filter(pk=int(text))
+        if unit_id is not None:
+            queryset = queryset.filter(unit_id=unit_id)
+        return queryset.first()
+
+    def recalculate_fees(self):
+        from django.db.models import Sum
+
+        from finance.models import Payment
+
+        # School semantics: the total is set at admission and kept as stored.
+        # What is paid accumulates from every live receipt (paid + partial),
+        # mirroring the frontend ledger: due = total - paid.
+        paid = Payment.objects.filter(
+            student=self, status__in=[Payment.Status.PAID, Payment.Status.PARTIAL]
+        ).aggregate(s=Sum("paid"))["s"] or 0
+        self.paid_amount = paid
+        self.due_amount = (self.total_amount or 0) - self.paid_amount
+        self.save(update_fields=["paid_amount", "due_amount"])
+
+
+class StudentSubject(TimeStampedModel):
+    student = models.ForeignKey(
+        Student, on_delete=models.CASCADE, related_name="studentsubjects"
+    )
+    subject = models.ForeignKey(
+        "academics.Subject",
+        on_delete=models.CASCADE,
+        related_name="studentsubjects",
+    )
+    amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=("student", "subject"), name="unique_student_subject"
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.student.name} — {self.subject.label}"
+
+
+class Guardian(TimeStampedModel):
+    student = models.OneToOneField(
+        Student, on_delete=models.CASCADE, related_name="guardian"
+    )
+    name = models.CharField(max_length=255, blank=True)
+    phone = models.CharField(max_length=20, blank=True)
+    phone2 = models.CharField(max_length=20, blank=True)
+
+    def __str__(self):
+        return f"{self.name} ({self.student.name})"
+
+
+class StudentFee(TimeStampedModel):
+    """Per-name charge snapshot taken at admission + cycle dues.
+
+    Replaces the old per-head snapshot: each row is a fee NAME (free text,
+    e.g. "মাসিক বেতন") with the amount agreed at the time. ``fee_type``
+    is kept as the lookup key (old installs store slugs like "admission";
+    new rows store the name itself). Recurring fees accrue extra rows with
+    ``due_for`` set per cycle (Oct, Nov, ...) and ``source="cycle"``;
+    one-time admission rows leave ``due_for`` empty.
+    """
+
+    class Source(models.TextChoices):
+        ADMISSION = "admission", "Admission"
+        CYCLE = "cycle", "Cycle"
+        MANUAL = "manual", "Manual"
+
+    student = models.ForeignKey(
+        Student, on_delete=models.CASCADE, related_name="fee_breakdown"
+    )
+    fee_type = models.CharField(max_length=255, db_index=True)
+    fee_name = models.CharField(max_length=255, blank=True, default="")
+    fee_item = models.ForeignKey(
+        "finance.FeeItem",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+        db_index=True,
+    )
+    amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    due_for = models.DateField(null=True, blank=True, db_index=True)
+    source = models.CharField(
+        max_length=20, default=Source.ADMISSION, db_index=True
+    )
+
+    class Meta:
+        indexes = [
+            models.Index(fields=("student", "due_for"), name="idx_studentfee_duefor"),
+        ]
+
+    @property
+    def display_name(self):
+        return self.fee_name or self.fee_type
+
+    def __str__(self):
+        return f"{self.student.name} — {self.display_name}: {self.amount}"

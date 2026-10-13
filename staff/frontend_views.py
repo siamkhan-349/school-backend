@@ -1,0 +1,588 @@
+"""Frontend-facing teacher/employee/leave API (bare routes, envelope-wrapped)."""
+
+from datetime import datetime, timezone
+
+from django.db.models import Q
+from rest_framework import serializers, status as http_status
+from rest_framework.decorators import action
+from rest_framework.parsers import FormParser, MultiPartParser
+from rest_framework.response import Response
+from rest_framework.viewsets import ModelViewSet
+
+from core.api import EnvelopeMixin, EnvelopePagination, as_date_iso, as_datetime_iso, ok
+from core.photos import delete_photo, save_photo
+from core.school import error
+
+from .models import Employee, Leave, SalaryType, Teacher, TeacherSubject
+
+
+class TeacherFrontSerializer(serializers.Serializer):
+    id = serializers.SerializerMethodField()
+    name = serializers.CharField(max_length=255)
+    phone = serializers.CharField(required=False, allow_blank=True)
+    email = serializers.SerializerMethodField()
+    address = serializers.SerializerMethodField()
+    designation = serializers.CharField(required=False, allow_blank=True)
+    kind = serializers.ChoiceField(
+        choices=Teacher.Kind.choices, required=False, default="teacher"
+    )
+    cardId = serializers.CharField(
+        source="card_id", max_length=64, required=False, allow_blank=True, default=""
+    )
+    joiningDate = serializers.DateField(
+        source="joining_date", required=False, allow_null=True
+    )
+    salaryType = serializers.CharField(source="salary_type", required=False, default="fixed")
+    basicSalary = serializers.DecimalField(
+        source="basic_salary", max_digits=12, decimal_places=2,
+        required=False, default=0,
+    )
+    # Payroll master (managed from Settings): public id in, name out.
+    payTypeId = serializers.CharField(required=False, allow_blank=True, allow_null=True, default="")
+    payType = serializers.SerializerMethodField()
+    extraAllowance = serializers.DecimalField(
+        source="extra_allowance", max_digits=12, decimal_places=2,
+        required=False, default=0,
+    )
+    overtimeRate = serializers.DecimalField(
+        source="overtime_rate", max_digits=12, decimal_places=2,
+        required=False, default=0,
+    )
+    pfPercent = serializers.DecimalField(
+        source="pf_percent", max_digits=5, decimal_places=2,
+        required=False, default=0,
+    )
+    loanDeduction = serializers.DecimalField(
+        source="loan_deduction", max_digits=12, decimal_places=2,
+        required=False, default=0,
+    )
+    workingDays = serializers.IntegerField(
+        source="working_days", required=False, default=30,
+    )
+    perDaySalary = serializers.DecimalField(
+        source="per_day_salary", max_digits=12, decimal_places=2,
+        required=False, default=0,
+    )
+    status = serializers.ChoiceField(
+        choices=Teacher.Status.choices, required=False, default="active"
+    )
+    createdAt = serializers.SerializerMethodField()
+    updatedAt = serializers.SerializerMethodField()
+    # Optional photo: relative path in DB ("photos/teachers/..."),
+    # photoUrl is what the frontend <img> loads (/media/...).
+    photo = serializers.SerializerMethodField()
+    photoUrl = serializers.SerializerMethodField()
+
+    def get_id(self, obj):
+        return obj.public_id
+
+    def get_email(self, obj):
+        employee = getattr(obj, "employee", None)
+        return employee.user.email if employee and employee.user else ""
+
+    def get_address(self, obj):
+        employee = getattr(obj, "employee", None)
+        return employee.address if employee else ""
+
+    def get_payType(self, obj):
+        pay_type = getattr(obj, "pay_type", None)
+        return pay_type.name if pay_type else ""
+
+    def get_createdAt(self, obj):
+        return as_datetime_iso(obj.created_at)
+
+    def get_updatedAt(self, obj):
+        return as_datetime_iso(obj.updated_at)
+
+    def get_photo(self, obj):
+        return getattr(obj, "photo", "") or ""
+
+    def get_photoUrl(self, obj):
+        from core.photos import photo_url
+
+        return photo_url(getattr(obj, "photo", "") or "")
+
+    @staticmethod
+    def _pay_type(pay_type_id):
+        """Resolve the salary-type row; blank falls back to Monthly."""
+        from .models import SalaryType
+
+        text = str(pay_type_id or "").strip()
+        if text:
+            row = SalaryType.objects.filter(public_id=text).first()
+            if row is None and text.isdigit():
+                row = SalaryType.objects.filter(pk=int(text)).first()
+            if row is None:
+                row = SalaryType.objects.filter(name__iexact=text).first()
+            if row:
+                return row
+        return (
+            SalaryType.objects.filter(name__iexact="monthly", is_active=True).first()
+            or SalaryType.objects.filter(is_active=True).first()
+        )
+
+    def to_internal_value(self, data):
+        mutable = dict(data) if isinstance(data, dict) else data
+        if isinstance(mutable, dict):
+            # Backward compat: old UI sent 3 split fields — merge into extra.
+            legacy_total = 0.0
+            legacy_found = False
+            for key in ("houseRent", "medicalAllowance", "transportAllowance"):
+                if key in mutable:
+                    legacy_found = True
+                    try:
+                        legacy_total += float(mutable.pop(key) or 0)
+                    except (TypeError, ValueError):
+                        pass
+            if legacy_found and "extraAllowance" not in mutable:
+                mutable["extraAllowance"] = legacy_total
+            # Tax removed totally — silently drop if old cached UI sends it.
+            mutable.pop("taxPercent", None)
+        return super().to_internal_value(mutable)
+
+    def to_representation(self, instance):
+        rep = super().to_representation(instance)
+        # Backward compat for old cached UIs.
+        rep["houseRent"] = rep.get("extraAllowance", 0)
+        rep["medicalAllowance"] = 0
+        rep["transportAllowance"] = 0
+        return rep
+
+    def validate_cardId(self, value):
+        """A card/finger ID names at most one teacher or staff member."""
+        text = str(value or "").strip()
+        if not text:
+            return ""
+        qs = Teacher.objects.filter(card_id=text)
+        if getattr(self, "instance", None) is not None:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise serializers.ValidationError("This card ID is already assigned.")
+        return text
+
+    def create(self, validated_data):
+        pay_type_id = validated_data.pop("payTypeId", "")
+        validated_data.pop("payType", None)
+        obj = Teacher.objects.create(
+            pay_type=self._pay_type(pay_type_id), **validated_data
+        )
+        return obj
+
+    def update(self, obj, validated_data):
+        if "payTypeId" in (self.initial_data or {}):
+            obj.pay_type = self._pay_type(validated_data.pop("payTypeId", ""))
+        validated_data.pop("payType", None)
+        for key, value in validated_data.items():
+            setattr(obj, key, value)
+        obj.save()
+        return obj
+
+
+class EmployeeFrontSerializer(serializers.Serializer):
+    id = serializers.SerializerMethodField()
+    name = serializers.CharField(max_length=255)
+    email = serializers.SerializerMethodField()
+    phone = serializers.CharField(required=False, allow_blank=True)
+    address = serializers.CharField(required=False, allow_blank=True)
+    role = serializers.CharField(required=False, allow_blank=True)
+    joiningDate = serializers.DateField(
+        source="joining_date", required=False, allow_null=True
+    )
+    salaryType = serializers.CharField(source="salary_type", required=False, default="fixed")
+    basicSalary = serializers.SerializerMethodField()
+    status = serializers.ChoiceField(choices=Employee.Status.choices)
+    type = serializers.SerializerMethodField()
+    teacherId = serializers.SerializerMethodField()
+    createdAt = serializers.SerializerMethodField()
+    updatedAt = serializers.SerializerMethodField()
+
+    def get_id(self, obj):
+        return obj.public_id
+
+    def get_email(self, obj):
+        return obj.user.email if obj.user else ""
+
+    def get_basicSalary(self, obj):
+        return f"{obj.basic_salary:.2f}"
+
+    def get_type(self, obj):
+        return obj.type
+
+    def get_teacherId(self, obj):
+        return obj.teacher.public_id if obj.teacher else ""
+
+    def get_createdAt(self, obj):
+        return as_datetime_iso(obj.created_at)
+
+    def get_updatedAt(self, obj):
+        return as_datetime_iso(obj.updated_at)
+
+    def create(self, validated_data):
+        return Employee.objects.create(**validated_data)
+
+    def update(self, obj, validated_data):
+        for key, value in validated_data.items():
+            setattr(obj, key, value)
+        obj.save()
+        return obj
+
+
+def apply_teacher_filters(qs, params):
+    search = params.get("search")
+    if search:
+        qs = qs.filter(
+            Q(name__icontains=search)
+            | Q(phone__icontains=search)
+            | Q(designation__icontains=search)
+            | Q(card_id__icontains=search)
+        )
+    if params.get("designation"):
+        qs = qs.filter(designation__icontains=params["designation"])
+    if params.get("kind") in ("teacher", "staff"):
+        qs = qs.filter(kind=params["kind"])
+    return qs
+
+
+class TeacherViewSet(EnvelopeMixin, ModelViewSet):
+    queryset = Teacher.objects.select_related("employee").order_by("name")
+    serializer_class = TeacherFrontSerializer
+    pagination_class = EnvelopePagination
+    lookup_field = "public_id"
+
+    def get_queryset(self):
+        return apply_teacher_filters(self.queryset.all(), self.request.query_params)
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return ok(serializer.data, message="Teacher created successfully", status=201)
+
+    def update(self, request, *args, **kwargs):
+        instance = self.get_object()
+        serializer = self.get_serializer(instance, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return ok(serializer.data, message="Teacher updated successfully")
+
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        instance.delete()
+        return ok(None, message="Teacher deleted successfully")
+
+    @action(
+        detail=True,
+        methods=["post", "delete"],
+        url_path="photo",
+        parser_classes=[MultiPartParser, FormParser],
+    )
+    def photo(self, request, public_id=None):
+        """Upload / remove the teacher's photo (multipart key ``photo``).
+
+        Stored under media/photos/teachers/ with a unique renamed file;
+        the relative path is saved on the record.
+        """
+        teacher = self.get_object()
+        if request.method == "DELETE":
+            delete_photo(getattr(teacher, "photo", "") or "")
+            teacher.photo = ""
+            teacher.save(update_fields=["photo"])
+            return ok(TeacherFrontSerializer(teacher).data, message="Photo removed")
+        upload = request.FILES.get("photo")
+        if not upload:
+            return error("No photo file received. Send it as 'photo'.")
+        try:
+            rel_path = save_photo(upload, "teachers", teacher.name)
+        except ValueError as exc:
+            return error(str(exc))
+        delete_photo(getattr(teacher, "photo", "") or "")
+        teacher.photo = rel_path
+        teacher.save(update_fields=["photo"])
+        return ok(TeacherFrontSerializer(teacher).data, message="Photo uploaded")
+
+
+class SalaryTypeFrontSerializer(serializers.Serializer):
+    id = serializers.SerializerMethodField()
+    name = serializers.CharField(max_length=64)
+    description = serializers.CharField(required=False, allow_blank=True, default="")
+
+    def get_id(self, obj):
+        return obj.public_id
+
+    def validate_name(self, value):
+        text = str(value or "").strip()
+        if not text:
+            raise serializers.ValidationError("Name is required.")
+        qs = SalaryType.objects.filter(name__iexact=text)
+        if getattr(self, "instance", None) is not None:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise serializers.ValidationError("This salary type already exists.")
+        return text
+
+    def create(self, validated_data):
+        return SalaryType.objects.create(**validated_data)
+
+
+class SalaryTypeViewSet(EnvelopeMixin, ModelViewSet):
+    """Payroll master list (Monthly, Daily, ...) managed from Settings."""
+
+    queryset = SalaryType.objects.filter(is_active=True).order_by("name")
+    serializer_class = SalaryTypeFrontSerializer
+    pagination_class = EnvelopePagination
+    lookup_field = "public_id"
+
+    def list(self, request, *args, **kwargs):
+        return ok(
+            SalaryTypeFrontSerializer(self.get_queryset(), many=True).data,
+            message="Salary types fetched",
+        )
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        obj = serializer.save()
+        return ok(
+            SalaryTypeFrontSerializer(obj).data,
+            message="Salary type created",
+            status=201,
+        )
+
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        if Teacher.objects.filter(pay_type=instance).exists():
+            return error("This salary type is used by teachers and cannot be removed.")
+        instance.delete()
+        return ok(None, message="Salary type removed")
+
+
+def apply_employee_filters(qs, params):
+    search = params.get("search")
+    if search:
+        qs = qs.filter(
+            Q(name__icontains=search)
+            | Q(phone__icontains=search)
+            | Q(role__icontains=search)
+        )
+    if params.get("type"):
+        qs = qs.filter(type=params["type"])
+    if params.get("role"):
+        qs = qs.filter(role__icontains=params["role"])
+    return qs
+
+
+class StaffViewSet(EnvelopeMixin, ModelViewSet):
+    queryset = Employee.objects.select_related("teacher", "user").order_by("name")
+    serializer_class = EmployeeFrontSerializer
+    pagination_class = EnvelopePagination
+    lookup_field = "public_id"
+
+    def get_queryset(self):
+        qs = Employee.objects.filter(type="staff").select_related("teacher", "user")
+        return apply_employee_filters(qs, self.request.query_params)
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return ok(serializer.data, message="Staff created successfully", status=201)
+
+    def update(self, request, *args, **kwargs):
+        instance = self.get_object()
+        serializer = self.get_serializer(instance, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return ok(serializer.data, message="Staff updated successfully")
+
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        instance.delete()
+        return ok(None, message="Staff deleted successfully")
+
+
+class EmployeeViewSet(EnvelopeMixin, ModelViewSet):
+    queryset = Employee.objects.select_related("teacher", "user").order_by("name")
+    serializer_class = EmployeeFrontSerializer
+    lookup_field = "public_id"
+
+    def list(self, request, *args, **kwargs):
+        qs = apply_employee_filters(self.get_queryset(), request.query_params)
+        return ok(EmployeeFrontSerializer(qs, many=True).data, message="Employees retrieved")
+
+
+class LeaveFrontSerializer(serializers.Serializer):
+    id = serializers.SerializerMethodField(read_only=True)
+    teacherId = serializers.SerializerMethodField(read_only=True)
+    teacherName = serializers.SerializerMethodField(read_only=True)
+    type = serializers.CharField()
+    startDate = serializers.DateField(source="start_date")
+    endDate = serializers.DateField(source="end_date")
+    days = serializers.IntegerField(read_only=True)
+    reason = serializers.CharField(required=False, allow_blank=True)
+    status = serializers.SerializerMethodField(read_only=True)
+    salaryDeductible = serializers.BooleanField(
+        source="salary_deductible", required=False, default=False
+    )
+    note = serializers.CharField(required=False, allow_blank=True)
+    createdAt = serializers.SerializerMethodField()
+    resolvedAt = serializers.SerializerMethodField()
+
+    def get_id(self, obj):
+        return obj.public_id
+
+    def get_teacherId(self, obj):
+        return obj.teacher.public_id
+
+    def get_teacherName(self, obj):
+        return obj.teacher.name
+
+    def get_status(self, obj):
+        return obj.status
+
+    def get_createdAt(self, obj):
+        return as_datetime_iso(obj.created_at)
+
+    def get_resolvedAt(self, obj):
+        return as_datetime_iso(obj.resolved_at)
+
+    def create(self, validated_data):
+        return Leave.objects.create(**validated_data)
+
+    def update(self, obj, validated_data):
+        for key, value in validated_data.items():
+            setattr(obj, key, value)
+        obj.save()
+        return obj
+
+
+class LeaveViewSet(EnvelopeMixin, ModelViewSet):
+    queryset = Leave.objects.select_related("teacher").order_by("-start_date")
+    serializer_class = LeaveFrontSerializer
+    lookup_field = "public_id"
+
+    def get_queryset(self):
+        qs = self.queryset.all()
+        if self.request.query_params.get("teacherId"):
+            qs = qs.filter(teacher__public_id=self.request.query_params["teacherId"])
+        if self.request.query_params.get("status"):
+            qs = qs.filter(status=self.request.query_params["status"])
+        return qs
+
+    def create(self, request, *args, **kwargs):
+        teacher = Teacher.objects.filter(
+            public_id=request.data.get("teacherId", "")
+        ).first()
+        if not teacher:
+            return Response(
+                {"success": False, "message": "Invalid teacher.", "errors": {}},
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+        serializer = self.get_serializer(
+            data={**request.data, "teacher": teacher}
+        )
+        serializer.is_valid(raise_exception=True)
+        # `teacher` rides in the payload but is not a writable serializer
+        # field, so it has to be handed to save() explicitly — otherwise the
+        # row is created with no teacher and the database refuses it.
+        serializer.save(teacher=teacher)
+        return ok(LeaveFrontSerializer(serializer.instance).data, message="Leave request created", status=201)
+
+    def update(self, request, *args, **kwargs):
+        instance = self.get_object()
+        payload = request.data if isinstance(request.data, dict) else dict(request.data)
+        # `status` is read-only on the serializer, so a bare status PATCH
+        # (approve/reject from the payroll screen) is applied here directly.
+        if payload.get("status") in ("approved", "rejected", "pending"):
+            instance.status = payload["status"]
+            instance.resolved_at = datetime.now(timezone.utc)
+            instance.save(update_fields=["status", "resolved_at"])
+            return ok(LeaveFrontSerializer(instance).data, message="Leave updated")
+        serializer = self.get_serializer(instance, data=payload, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return ok(LeaveFrontSerializer(serializer.instance).data, message="Leave updated")
+
+    def destroy(self, request, *args, **kwargs):
+        self.get_object().delete()
+        return ok(None, message="Leave deleted successfully")
+
+    @action(detail=True, methods=["put"], url_path="approve")
+    def approve(self, request, public_id=None):
+        leave = self.get_object()
+        serializer = self.get_serializer(leave, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        leave = serializer.save(status="approved", resolved_at=datetime.now(timezone.utc))
+        return ok(LeaveFrontSerializer(leave).data, message="Leave approved")
+
+    @action(detail=True, methods=["put"], url_path="reject")
+    def reject(self, request, public_id=None):
+        leave = self.get_object()
+        serializer = self.get_serializer(leave, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        leave = serializer.save(status="rejected", resolved_at=datetime.now(timezone.utc))
+        return ok(LeaveFrontSerializer(leave).data, message="Leave rejected")
+
+
+def serialize_teacher_subject(row):
+    subject = getattr(row, "subject", None)
+    unit = getattr(subject, "unit", None) if subject else None
+    department = getattr(subject, "department", None) if subject else None
+    return {
+        "id": row.public_id,
+        "teacherId": row.teacher.public_id if row.teacher else "",
+        "subjectId": subject.public_id if subject else "",
+        "subjectLabel": subject.label if subject else "",
+        "classId": unit.public_id if unit else None,
+        "classLabel": unit.label if unit else "",
+        "department": department.label if department else "",
+    }
+
+
+class TeacherSubjectViewSet(EnvelopeMixin, ModelViewSet):
+    """Direct teacher-subject mapping (assignable without a routine)."""
+
+    queryset = TeacherSubject.objects.select_related(
+        "teacher", "subject__unit", "subject__department"
+    ).order_by("subject__label")
+    lookup_field = "public_id"
+
+    def get_queryset(self):
+        qs = self.queryset.all()
+        teacher_id = self.request.query_params.get("teacherId")
+        if teacher_id:
+            qs = qs.filter(teacher__public_id=teacher_id)
+        return qs
+
+    def list(self, request, *args, **kwargs):
+        qs = self.get_queryset()
+        return ok(
+            [serialize_teacher_subject(r) for r in qs],
+            message="Teacher subjects retrieved",
+        )
+
+    def create(self, request, *args, **kwargs):
+        from academics.models import Subject
+
+        payload = request.data if isinstance(request.data, dict) else dict(request.data)
+        teacher = Teacher.objects.filter(
+            public_id=str(payload.get("teacherId") or "")
+        ).first()
+        if not teacher:
+            return error("Invalid teacher.")
+        subject = Subject.objects.filter(
+            public_id=str(payload.get("subjectId") or "")
+        ).first()
+        if not subject:
+            return error("Invalid subject.")
+        row, _ = TeacherSubject.objects.get_or_create(
+            teacher=teacher, subject=subject
+        )
+        return ok(
+            serialize_teacher_subject(row),
+            message="Subject assigned",
+            status=201,
+        )
+
+    def destroy(self, request, *args, **kwargs):
+        self.get_object().delete()
+        return ok(None, message="Subject unassigned")

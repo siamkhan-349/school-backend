@@ -1,0 +1,209 @@
+"""School bare-route API for the Vue frontend live mode (mirrors mockAdapter).
+
+Wired at the site root (no ``/api`` prefix) and wrapped with the
+``{success, message, data}`` envelope. Auth stays at ``/api/auth``.
+
+School words on the wire (classId/sectionId/sessionId), coaching words in the
+models (unit/batch) — the translation lives in ``core.school`` + the views.
+No OMR / scanning / template routes: the school build does not scan.
+"""
+
+from django.urls import path
+
+from accounts.frontend_views import (
+    AdminCredentialsView,
+    ChangePasswordView,
+    CoachingUserView,
+)
+from academics.frontend_views import (
+    MetaBatchesView,
+    MetaClassesView,
+    MetaDepartmentsView,
+    MetaSectionsView,
+    MetaSessionsView,
+    MetaSubjectsView,
+    RoutineViewSet,
+)
+from attendance.frontend_views import (
+    StaffAttendanceViewSet,
+    StudentAttendanceViewSet,
+)
+from core.frontend_views import (
+    FilterOptionsView,
+    ModulesView,
+    ParentChildrenView,
+    ParentDashboardView,
+    ParentFeesView,
+    ReportsOverviewView,
+    SchoolModulesView,
+    SuperAdminDashboardView,
+    SubscriptionModulesView,
+    SystemConfigView,
+)
+from events.frontend_views import EventViewSet
+from exams.school_views import ParentResultsView, SchoolResultViewSet
+from finance.frontend_views import (
+    FeeCatalogOverviewView,
+    FeeCatalogView,
+    FeeHeadView,
+    FeeStructureOverviewView,
+    FeeStructureView,
+    GenerateDuesView,
+    LedgerHeadViewSet,
+    LedgerViewSet,
+    PaymentMethodView,
+    PaymentViewSet,
+    SalaryViewSet,
+)
+from sms.frontend_views import (
+    SmsBalanceView,
+    SmsBulkView,
+    SmsMessageView,
+    SmsSendView,
+    SmsTemplateViewSet,
+)
+from staff.frontend_views import (
+    EmployeeViewSet,
+    LeaveViewSet,
+    SalaryTypeViewSet,
+    StaffViewSet,
+    TeacherSubjectViewSet,
+    TeacherViewSet,
+)
+from students.frontend_views import StudentViewSet
+
+student_actions = {"get": "list", "post": "create"}
+student_detail = {"get": "retrieve", "put": "update", "patch": "update", "delete": "destroy"}
+leave_detail = {"get": "retrieve", "put": "update", "patch": "update", "delete": "destroy"}
+result_detail = {"get": "retrieve", "put": "update", "patch": "update", "delete": "destroy"}
+payment_detail = {"get": "retrieve", "put": "update", "patch": "update", "delete": "destroy"}
+salary_detail = {"get": "retrieve", "put": "update", "patch": "update", "delete": "destroy"}
+teacher_detail = {"get": "retrieve", "put": "update", "patch": "update", "delete": "destroy"}
+template_detail = {"get": "retrieve", "put": "update", "patch": "update", "delete": "destroy"}
+event_detail = {"get": "retrieve", "put": "update", "patch": "update", "delete": "destroy"}
+
+urlpatterns = [
+    # Students
+    path("students", StudentViewSet.as_view(student_actions), name="students-list"),
+    path("students/bulk", StudentViewSet.as_view({"post": "bulk"}), name="students-bulk"),
+    path(
+        "students/bulk-status",
+        StudentViewSet.as_view({"post": "bulk_status"}),
+        name="students-bulk-status",
+    ),
+    path("students/demo", StudentViewSet.as_view({"get": "demo"}), name="students-demo"),
+    path("students/<int:pk>", StudentViewSet.as_view(student_detail), name="students-detail"),
+    path(
+        "students/<int:pk>/payments",
+        StudentViewSet.as_view({"get": "payments"}),
+        name="students-payments",
+    ),
+    # Teachers / staff / employees / leaves
+    path("teachers", TeacherViewSet.as_view({"get": "list", "post": "create"}), name="teachers-list"),
+    path("teachers/<str:public_id>", TeacherViewSet.as_view(teacher_detail), name="teachers-detail"),
+    path("teacher-subjects", TeacherSubjectViewSet.as_view({"get": "list", "post": "create"}), name="teacher-subjects-list"),
+    path("teacher-subjects/<str:public_id>", TeacherSubjectViewSet.as_view({"delete": "destroy"}), name="teacher-subjects-detail"),
+    path("salary-types", SalaryTypeViewSet.as_view({"get": "list", "post": "create"}), name="salary-types-list"),
+    path("salary-types/<str:public_id>", SalaryTypeViewSet.as_view({"get": "retrieve", "delete": "destroy"}), name="salary-types-detail"),
+    path("staff", StaffViewSet.as_view({"get": "list", "post": "create"}), name="staff-list"),
+    path("staff/<str:public_id>", StaffViewSet.as_view(teacher_detail), name="staff-detail"),
+    path("employees", EmployeeViewSet.as_view({"get": "list"}), name="employees-list"),
+    path("leaves", LeaveViewSet.as_view({"get": "list", "post": "create"}), name="leaves-list"),
+    path("leaves/<str:public_id>", LeaveViewSet.as_view(leave_detail), name="leaves-detail"),
+    path("leaves/<str:public_id>/approve", LeaveViewSet.as_view({"post": "approve"}), name="leaves-approve"),
+    path("leaves/<str:public_id>/reject", LeaveViewSet.as_view({"post": "reject"}), name="leaves-reject"),
+    # Attendance
+    path("attendance", StudentAttendanceViewSet.as_view({"get": "list", "post": "bulk"}), name="attendance-list"),
+    path("attendance/bulk", StudentAttendanceViewSet.as_view({"post": "bulk"}), name="attendance-bulk"),
+    path("attendance/tap", StudentAttendanceViewSet.as_view({"post": "tap"}), name="attendance-tap"),
+    path("attendance/close-day", StudentAttendanceViewSet.as_view({"post": "close_day"}), name="attendance-close-day"),
+    path("attendance/summary", StudentAttendanceViewSet.as_view({"get": "summary"}), name="attendance-summary"),
+    path("attendance/summary-by-student", StudentAttendanceViewSet.as_view({"get": "summary_by_student"}), name="attendance-summary-by-student"),
+    path("attendance/<str:public_id>", StudentAttendanceViewSet.as_view({"get": "retrieve", "put": "update", "patch": "update", "delete": "destroy"}), name="attendance-detail"),
+    path("staff-attendance", StaffAttendanceViewSet.as_view({"get": "list"}), name="staff-attendance-list"),
+    path("staff-attendance/monthly", StaffAttendanceViewSet.as_view({"get": "monthly"}), name="staff-attendance-monthly"),
+    path("staff-attendance/months", StaffAttendanceViewSet.as_view({"get": "months"}), name="staff-attendance-months"),
+    path("staff-attendance/bulk", StaffAttendanceViewSet.as_view({"post": "bulk"}), name="staff-attendance-bulk"),
+    path("staff-attendance/tap", StaffAttendanceViewSet.as_view({"post": "tap"}), name="staff-attendance-tap"),
+    # Academics / meta
+    path("routines", RoutineViewSet.as_view({"get": "list", "post": "create"}), name="routines-list"),
+    path("routines/<str:public_id>", RoutineViewSet.as_view({"get": "retrieve", "put": "update", "delete": "destroy"}), name="routines-detail"),
+    path("meta/classes", MetaClassesView.as_view(), name="meta-classes"),
+    path("meta/classes/<str:public_id>", MetaClassesView.as_view(), name="meta-classes-detail"),
+    path("meta/departments", MetaDepartmentsView.as_view(), name="meta-departments"),
+    path("meta/departments/<str:public_id>", MetaDepartmentsView.as_view(), name="meta-departments-detail"),
+    path("meta/sections", MetaSectionsView.as_view(), name="meta-sections"),
+    path("meta/sections/<str:public_id>", MetaSectionsView.as_view(), name="meta-sections-detail"),
+    path("meta/sessions", MetaSessionsView.as_view(), name="meta-sessions"),
+    path("meta/sessions/<str:public_id>", MetaSessionsView.as_view(), name="meta-sessions-detail"),
+    path("meta/sessions/<str:public_id>", MetaSessionsView.as_view(), name="meta-sessions-detail"),
+    path("meta/batches", MetaBatchesView.as_view(), name="meta-batches"),
+    path("meta/subjects", MetaSubjectsView.as_view(), name="meta-subjects"),
+    path("meta/subjects/<str:public_id>", MetaSubjectsView.as_view(), name="meta-subjects-detail"),
+    # Exams / results (school shape, no OMR)
+    path("results", SchoolResultViewSet.as_view({"get": "list", "post": "create"}), name="results-list"),
+    path("results/<int:pk>", SchoolResultViewSet.as_view(result_detail), name="results-detail"),
+    path(
+        "results/<int:pk>/entries",
+        SchoolResultViewSet.as_view({"get": "entries", "post": "entries"}),
+        name="results-entries",
+    ),
+    # Finance (dues + deductions ride before the detail catch-alls)
+    path("payments", PaymentViewSet.as_view({"get": "list", "post": "create"}), name="payments-list"),
+    path("payments/bulk", PaymentViewSet.as_view({"post": "bulk"}), name="payments-bulk"),
+    path("payments/dues", PaymentViewSet.as_view({"get": "dues"}), name="payments-dues"),
+    path("payments/<str:public_id>", PaymentViewSet.as_view(payment_detail), name="payments-detail"),
+    path("payment-methods", PaymentMethodView.as_view(), name="payment-methods"),
+    path("fees/catalog", FeeCatalogView.as_view(), name="fees-catalog"),
+    path("fees/catalog/overview", FeeCatalogOverviewView.as_view(), name="fees-catalog-overview"),
+    path("fees/catalog/generate-dues", GenerateDuesView.as_view(), name="fees-generate-dues"),
+    path("fees/structure", FeeStructureView.as_view(), name="fees-structure"),
+    path("fees/structure/overview", FeeStructureOverviewView.as_view(), name="fees-structure-overview"),
+    path("fees/heads", FeeHeadView.as_view(), name="fees-heads"),
+    path("fees/heads/<str:public_id>", FeeHeadView.as_view(), name="fees-heads-detail"),
+    path("salary", SalaryViewSet.as_view({"get": "list", "post": "create"}), name="salary-list"),
+    path("salary/deductions", SalaryViewSet.as_view({"get": "deductions"}), name="salary-deductions"),
+    path("salary/sheet-draft", SalaryViewSet.as_view({"get": "sheet_draft"}), name="salary-sheet-draft"),
+    path("salary/generate-month", SalaryViewSet.as_view({"post": "generate_month"}), name="salary-generate-month"),
+    path("salary/<str:public_id>", SalaryViewSet.as_view(salary_detail), name="salary-detail"),
+    path("salary/<str:public_id>/pay", SalaryViewSet.as_view({"post": "pay"}), name="salary-pay"),
+    # School fund ledger (money INTO school / OUT of school)
+    path("ledger", LedgerViewSet.as_view({"get": "list", "post": "create"}), name="ledger-list"),
+    path("ledger/summary", LedgerViewSet.as_view({"get": "summary"}), name="ledger-summary"),
+    path("ledger/<str:public_id>", LedgerViewSet.as_view({"delete": "destroy"}), name="ledger-detail"),
+    path("ledger-heads", LedgerHeadViewSet.as_view({"get": "list", "post": "create"}), name="ledger-heads-list"),
+    # SMS
+    path("sms/balance", SmsBalanceView.as_view(), name="sms-balance"),
+    path("sms/templates", SmsTemplateViewSet.as_view({"get": "list", "post": "create"}), name="sms-templates-list"),
+    path("sms/templates/<str:public_id>", SmsTemplateViewSet.as_view(template_detail), name="sms-templates-detail"),
+    path("sms/messages", SmsMessageView.as_view(), name="sms-messages"),
+    path("sms/send", SmsSendView.as_view(), name="sms-send"),
+    path("sms/bulk", SmsBulkView.as_view(), name="sms-bulk"),
+    # Events
+    path("events", EventViewSet.as_view({"get": "list", "post": "create"}), name="events-list"),
+    path("events/<int:pk>", EventViewSet.as_view(event_detail), name="events-detail"),
+    path("events/<int:pk>/publish", EventViewSet.as_view({"post": "publish"}), name="events-publish"),
+    path("events/<int:pk>/archive", EventViewSet.as_view({"post": "archive"}), name="events-archive"),
+    # Core platform
+    path("filter-options", FilterOptionsView.as_view(), name="filter-options"),
+    path("filter-options/<str:public_id>", FilterOptionsView.as_view(), name="filter-options-detail"),
+    path("super-admin/dashboard", SuperAdminDashboardView.as_view(), name="super-admin-dashboard"),
+    path("modules", ModulesView.as_view(), name="modules"),
+    path("modules/<str:key>", ModulesView.as_view(), name="modules-detail"),
+    path("system/config", SystemConfigView.as_view(), name="system-config"),
+    path("school/modules", SchoolModulesView.as_view(), name="school-modules"),
+    path("coaching/modules", SubscriptionModulesView.as_view(), name="coaching-modules"),
+    path("admin/credentials", AdminCredentialsView.as_view(), name="admin-credentials"),
+    path("coaching/users", CoachingUserView.as_view(), name="coaching-users"),
+    path("coaching/users/<str:public_id>", CoachingUserView.as_view(), name="coaching-users-detail"),
+    # Accounts
+    path("auth/change-password", ChangePasswordView.as_view(), name="auth-change-password"),
+    path("coach-admins/password", ChangePasswordView.as_view(), name="coach-admins-password"),
+    # Parent panel
+    path("parent/children", ParentChildrenView.as_view(), name="parent-children"),
+    path("parent/dashboard", ParentDashboardView.as_view(), name="parent-dashboard"),
+    path("parent/fees", ParentFeesView.as_view(), name="parent-fees"),
+    path("parent/results", ParentResultsView.as_view({"get": "list"}), name="parent-results"),
+    # Reports
+    path("reports/overview", ReportsOverviewView.as_view(), name="reports-overview"),
+]

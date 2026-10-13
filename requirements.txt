@@ -1,0 +1,13 @@
+# School Management Software - Backend dependencies
+# Install with: pip install -r requirements.txt
+# Tested with Python 3.13 + PostgreSQL 14+
+
+Django==5.0.14
+djangorestframework==3.17.1
+djangorestframework-simplejwt==5.5.1
+django-cors-headers==4.9.0
+psycopg2-binary==2.9.10
+argon2-cffi==25.1.0
+
+# Production server (VPS deploy runs gunicorn behind nginx)
+gunicorn==23.0.0

@@ -1,0 +1,100 @@
+"""Tests for the payments list, and for the filter it answers with.
+
+`GET /payments?studentId=` is the request the record-payment form makes the
+moment a name is picked: it is the payment history shown under that name, next
+to the balance the form is about to add to. Answering without the filter would
+put another person's receipts on screen while the box still holds whoever is
+being paid — the mistake that ends with the wrong number on a receipt.
+"""
+
+from datetime import date
+
+from django.core.cache import cache
+from django.test import TestCase
+from rest_framework.test import APIClient
+
+from accounts.models import User
+from academics.models import Batch, Unit
+from core.models import Module, Subscription
+from finance.models import Payment
+from students.models import Student
+
+
+class PaymentListTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.client = APIClient()
+        Subscription.objects.all().delete()
+        Module.objects.all().delete()
+        Module.objects.create(
+            key="core",
+            name="Admin Core",
+            category=Module.Category.ACADEMIC,
+            status=Module.Status.ACTIVE,
+        )
+        Module.objects.create(
+            key="payment",
+            name="Payment Receive",
+            category=Module.Category.FINANCE,
+            status=Module.Status.ACTIVE,
+        )
+        Subscription.objects.create(
+            status=Subscription.Status.ACTIVE, enabled_modules=["core", "payment"]
+        )
+        self.admin = User.objects.create_user(
+            "boss", "pw", name="Boss", role=User.Role.ADMIN
+        )
+        self.client.force_authenticate(self.admin)
+
+        unit = Unit.objects.create(label="Class 9", public_id="cls_9")
+        batch = Batch.objects.create(label="Batch 1", unit=unit)
+        self.asha = Student.objects.create(name="Asha", unit=unit, batch=batch, roll=1)
+        self.rahim = Student.objects.create(name="Rahim", unit=unit, batch=batch, roll=2)
+        self.pay(self.asha, "RCP-1", 1500)
+        self.pay(self.rahim, "RCP-2", 2500)
+
+    def pay(self, student, receipt, paid):
+        return Payment.objects.create(
+            student=student,
+            fee_type=Payment.FeeType.MONTHLY,
+            amount=paid,
+            paid=paid,
+            status=Payment.Status.PAID,
+            payment_date=date(2026, 9, 1),
+            receipt_number=receipt,
+        )
+
+    def test_a_student_is_given_their_own_payments_and_nobody_elses(self):
+        response = self.client.get("/payments", {"studentId": str(self.asha.pk)})
+
+        self.assertEqual(response.status_code, 200, response.data)
+        receipts = [row["receiptNumber"] for row in response.data["data"]]
+        self.assertEqual(receipts, ["RCP-1"])
+
+    def test_a_search_of_the_whole_ledger_still_happens_without_the_filter(self):
+        response = self.client.get("/payments")
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(len(response.data["data"]), 2)
+
+    def test_a_student_who_has_paid_nothing_is_given_an_empty_history(self):
+        third = Student.objects.create(
+            name="Chhobi", unit=self.asha.unit, batch=self.asha.batch, roll=3
+        )
+
+        response = self.client.get("/payments", {"studentId": str(third.pk)})
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["data"], [])
+
+    def test_an_id_that_names_nobody_is_not_read_as_a_wildcard(self):
+        response = self.client.get("/payments", {"studentId": "999999"})
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["data"], [])
+
+    def test_a_non_numeric_id_is_an_empty_answer_rather_than_a_crash(self):
+        response = self.client.get("/payments", {"studentId": "stu_abc"})
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["data"], [])
