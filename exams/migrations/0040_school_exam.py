@@ -22,7 +22,7 @@ class Migration(migrations.Migration):
                 ('full_marks', models.DecimalField(decimal_places=2, default=100, max_digits=8)),
                 ('pass_marks', models.DecimalField(decimal_places=2, default=33, max_digits=8)),
                 ('status', models.CharField(choices=[('draft', 'Draft'), ('active', 'Active'), ('published', 'Published'), ('completed', 'Completed')], db_index=True, default='draft', max_length=20)),
-                ('batch', models.ForeignKey(blank=True, null=True, on_delete=django.db.models.deletion.CASCADE, related_name='school_exams', to='academics.batch')),
+                ('section', models.ForeignKey(blank=True, null=True, on_delete=django.db.models.deletion.CASCADE, related_name='school_exams', to='academics.section')),
                 ('unit', models.ForeignKey(blank=True, null=True, on_delete=django.db.models.deletion.CASCADE, related_name='school_exams', to='academics.unit')),
             ],
             options={

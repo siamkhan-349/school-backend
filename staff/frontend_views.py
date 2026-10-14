@@ -551,6 +551,12 @@ class TeacherSubjectViewSet(EnvelopeMixin, ModelViewSet):
         teacher_id = self.request.query_params.get("teacherId")
         if teacher_id:
             qs = qs.filter(teacher__public_id=teacher_id)
+        subject_id = self.request.query_params.get("subjectId")
+        if subject_id:
+            qs = qs.filter(subject__public_id=subject_id)
+        class_id = self.request.query_params.get("classId")
+        if class_id:
+            qs = qs.filter(subject__unit__public_id=class_id)
         return qs
 
     def list(self, request, *args, **kwargs):

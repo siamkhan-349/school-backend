@@ -2,7 +2,7 @@
 
 The Vue frontend speaks school words (``classId`` / ``sectionId`` /
 ``sessionId``) while the data layer grew up with coaching words (``unit`` /
-``batch``). Everything that translates lives here so no view has to repeat it.
+``section``). Everything that translates lives here so no view has to repeat it.
 """
 
 from rest_framework.response import Response
@@ -28,26 +28,31 @@ def alias_params(params):
 
 
 def resolve_unit_batch(payload):
-    """The (unit, batch) a payload names, by either key style.
+    """The (unit, section) a payload names, by either key style.
 
-    Returns ``(unit, batch, error)``. ``batch`` is None when the class was not
+    Returns ``(unit, section, error)``. ``section`` is None when the class was not
     split (whole class sat / marked together).
     """
-    from academics.models import Batch, Unit
+    from academics.models import Section, Unit
 
     data = alias_params(payload)
     unit = Unit.objects.filter(public_id=str(data.get("unitId") or "").strip()).first()
     if not unit:
         return None, None, "Class not found."
-    batch_id = str(data.get("batchId") or "").strip()
-    if not batch_id:
+    section_id = str(data.get("sectionId") or data.get("batchId") or "").strip()
+    if not section_id:
         return unit, None, None
-    batch = Batch.objects.filter(public_id=batch_id).first()
-    if not batch:
+    section = Section.objects.filter(public_id=section_id).first()
+    if not section:
         return None, None, "Section not found."
-    if batch.unit_id != unit.id:
+    if section.unit_id != unit.id:
         return None, None, "Section does not belong to this class."
-    return unit, batch, None
+    return unit, section, None
+
+
+def resolve_unit_section(payload):
+    """School-named alias of resolve_unit_batch."""
+    return resolve_unit_batch(payload)
 
 
 def unit_session_id(unit):

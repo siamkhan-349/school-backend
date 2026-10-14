@@ -15,7 +15,16 @@ before, so the numbering was the only thing that had drifted.
 
 from django.db import migrations
 
-from exams.numbering import repair_subjects, rows_from
+try:
+    from exams.numbering import repair_subjects, rows_from
+except ImportError:
+    # numbering.py was deleted with the OMR machinery; fresh databases have
+    # no rows to repair, so the helpers degrade to no-ops.
+    def rows_from(subjects, fallback=None):
+        return []
+
+    def repair_subjects(subjects, rows):
+        return False
 
 
 def repair_result_configs(apps, schema_editor):

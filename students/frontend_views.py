@@ -11,7 +11,7 @@ from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.permissions import AllowAny
 from rest_framework.viewsets import ModelViewSet
 
-from academics.models import Batch, Unit, Subject
+from academics.models import Section, Unit, Subject
 from core.api import (EnvelopeMixin, EnvelopePagination, as_datetime_iso, ok)
 from core.photos import delete_photo, photo_url, save_photo
 from core.school import alias_params, error, paginated_list, unit_session_id
@@ -205,7 +205,7 @@ class StudentFrontSerializer(serializers.Serializer):
     )
     roll = serializers.CharField(required=False, allow_blank=True)
     unitId = FkPublicIdField(fk_attr="unit", required=True)
-    batchId = FkPublicIdField(fk_attr="batch", required=False, allow_blank=True, allow_null=True)
+    batchId = FkPublicIdField(fk_attr="section", required=False, allow_blank=True, allow_null=True)
     departmentId = FkPublicIdField(fk_attr="department", required=False, allow_blank=True, allow_null=True)
     subjects = SubjectsField(required=False, default=list)
     feeBreakdown = serializers.DictField(
@@ -294,7 +294,7 @@ class StudentFrontSerializer(serializers.Serializer):
             data["guardianPhone"] = ""
             data["guardianPhone2"] = ""
         # School keys beside the coaching ones: the Vue frontend reads classId
-        # / sectionId / sessionId, the data layer stores unit / batch.
+        # / sectionId / sessionId, the data layer stores unit / section.
         data["classId"] = data.get("unitId") or ""
         section = data.get("batchId") or ""
         data["sectionId"] = section or None
@@ -324,18 +324,18 @@ class StudentFrontSerializer(serializers.Serializer):
             raise serializers.ValidationError("This card ID is already assigned.")
         return text
 
-    def _unit_batch(self, unit_id, batch_id):
+    def _unit_section(self, unit_id, section_id):
         unit = Unit.objects.filter(public_id=unit_id).first()
         if not unit:
             raise serializers.ValidationError({"unitId": "Invalid class."})
-        batch = None
-        if batch_id:
-            batch = Batch.objects.filter(public_id=batch_id).first()
-            if batch and batch.unit_id != unit.id:
+        section = None
+        if section_id:
+            section = Section.objects.filter(public_id=section_id).first()
+            if section and section.unit_id != unit.id:
                 raise serializers.ValidationError(
-                    {"batchId": "Batch does not belong to this class."}
+                    {"batchId": "Section does not belong to this class."}
                 )
-        return unit, batch
+        return unit, section
 
     @staticmethod
     def _department(department_id, unit):
@@ -354,7 +354,7 @@ class StudentFrontSerializer(serializers.Serializer):
 
     def create(self, validated_data):
         unit_id = validated_data.pop("unitId")
-        batch_id = validated_data.pop("batchId", "")
+        section_id = validated_data.pop("batchId", "")
         department_id = validated_data.pop("departmentId", "")
         subjects = validated_data.pop("subjects", []) or []
         fee_breakdown = validated_data.pop("feeBreakdown", None)
@@ -373,10 +373,10 @@ class StudentFrontSerializer(serializers.Serializer):
             "phone2": validated_data.pop("guardianPhone2", ""),
         }
         roll = validated_data.pop("roll", None)
-        unit, batch = self._unit_batch(unit_id, batch_id)
+        unit, section = self._unit_section(unit_id, section_id)
         obj = Student.objects.create(
             unit=unit,
-            batch=batch,
+            section=section,
             department=self._department(department_id, unit),
             roll=roll,
             **validated_data,
@@ -397,7 +397,7 @@ class StudentFrontSerializer(serializers.Serializer):
     def update(self, obj, validated_data):
         old_card = (obj.card_id or "").strip()
         unit_id = validated_data.pop("unitId", None)
-        batch_id = validated_data.pop("batchId", None)
+        section_id = validated_data.pop("batchId", None)
         department_id = validated_data.pop("departmentId", None)
         subjects = validated_data.pop("subjects", None)
         fee_breakdown = validated_data.pop("feeBreakdown", None)
@@ -419,9 +419,9 @@ class StudentFrontSerializer(serializers.Serializer):
             "phone2": validated_data.pop("guardianPhone2", None),
         }
         if unit_id is not None:
-            unit, batch = self._unit_batch(unit_id, batch_id or "")
+            unit, section = self._unit_section(unit_id, section_id or "")
             obj.unit = unit
-            obj.batch = batch
+            obj.section = section
         if department_id is not None:
             obj.department = self._department(department_id, obj.unit)
         if "roll" in validated_data:
@@ -464,9 +464,9 @@ def apply_student_filters(qs, params):
     unit_id = params.get("unitId")
     if unit_id:
         qs = qs.filter(unit__public_id=unit_id)
-    batch_id = params.get("batchId")
-    if batch_id:
-        qs = qs.filter(batch__public_id=batch_id)
+    section_id = params.get("batchId")
+    if section_id:
+        qs = qs.filter(section__public_id=section_id)
     department_id = params.get("departmentId")
     if department_id:
         qs = qs.filter(department__public_id=department_id)
@@ -487,15 +487,15 @@ def apply_student_filters(qs, params):
 
 class StudentViewSet(EnvelopeMixin, ModelViewSet):
     queryset = (
-        Student.objects.select_related("unit", "batch", "department", "guardian")
+        Student.objects.select_related("unit", "section", "department", "guardian")
         .prefetch_related("studentsubjects__subject", "fee_breakdown")
-        .order_by("unit__label", "batch__label", "roll")
+        .order_by("unit__label", "section__label", "roll")
     )
     serializer_class = StudentFrontSerializer
     pagination_class = EnvelopePagination
     lookup_field = "pk"
     # Newest-first for the dashboard's "recent students" (`?ordering=-created_at`).
-    # Without the param the queryset's own order (class, batch, roll) stands,
+    # Without the param the queryset's own order (class, section, roll) stands,
     # so the students list page is untouched.
     filter_backends = [OrderingFilter]
     ordering_fields = ["created_at", "name", "roll", "due_amount"]
@@ -649,7 +649,7 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
                 name = str(row.get("name") or "").strip()
                 if not name:
                     raise ValueError("Student name is required.")
-                unit, batch = self._bulk_unit_batch(row)
+                unit, section = self._bulk_unit_section(row)
                 roll = _clean_roll(row.get("roll"))
                 student = None
                 if roll is not None:
@@ -657,13 +657,13 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
                 if student is None:
                     student = Student(
                         unit=unit,
-                        batch=batch,
+                        section=section,
                         roll=roll,
                         name=name,
                     )
                 else:
                     student.name = name
-                    student.batch = batch
+                    student.section = section
                 status = str(row.get("status") or "").strip().lower()
                 # Spreadsheets speak 1/0: map them to words first, so a row
                 # marked 0 actually arrives inactive instead of silently
@@ -735,19 +735,19 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
             status=201 if created else 200,
         )
 
-    def _bulk_unit_batch(self, row):
+    def _bulk_unit_section(self, row):
         unit = Unit.objects.filter(
             public_id=str(row.get("unitId") or "").strip()
         ).first()
         if not unit:
             raise ValueError("Class not found.")
-        batch = None
-        batch_id = str(row.get("batchId") or "").strip()
-        if batch_id:
-            batch = Batch.objects.filter(public_id=batch_id).first()
-            if batch and batch.unit_id != unit.id:
-                raise ValueError("Batch does not belong to this class.")
-        return unit, batch
+        section = None
+        section_id = str(row.get("batchId") or "").strip()
+        if section_id:
+            section = Section.objects.filter(public_id=section_id).first()
+            if section and section.unit_id != unit.id:
+                raise ValueError("Section does not belong to this class.")
+        return unit, section
 
     @action(detail=False, methods=["post"])
     def bulk_status(self, request):
@@ -765,13 +765,13 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
             )
         raw_ids = request.data.get("studentIds")
         unit_id = str(request.data.get("unitId") or "").strip()
-        batch_id = str(request.data.get("batchId") or "").strip()
+        section_id = str(request.data.get("batchId") or "").strip()
         if not raw_ids and not unit_id:
             raise serializers.ValidationError(
                 {"studentIds": "Pick students, or name a class to change."}
             )
 
-        targets = self._bulk_status_targets(raw_ids, unit_id, batch_id)
+        targets = self._bulk_status_targets(raw_ids, unit_id, section_id)
         # Counted before the write so the response can say how many actually
         # changed: a request that names 40 students of which 38 are already
         # completed has changed 0, and saying 40 would be a lie about the work.
@@ -796,14 +796,14 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
             ),
         )
 
-    def _bulk_status_targets(self, raw_ids, unit_id, batch_id):
+    def _bulk_status_targets(self, raw_ids, unit_id, section_id):
         queryset = self.queryset.all()
         if raw_ids:
             ids = [str(i) for i in raw_ids if str(i).strip()]
             return list(self.queryset.filter(pk__in=student_pks(ids)).distinct())
         queryset = queryset.filter(unit__public_id=unit_id)
-        if batch_id:
-            queryset = queryset.filter(batch__public_id=batch_id)
+        if section_id:
+            queryset = queryset.filter(section__public_id=section_id)
         return list(queryset)
 
     @action(detail=False, methods=["get"], permission_classes=[AllowAny])

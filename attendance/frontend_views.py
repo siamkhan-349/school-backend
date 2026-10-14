@@ -6,7 +6,7 @@ from rest_framework import serializers
 from rest_framework.decorators import action
 from rest_framework.viewsets import GenericViewSet, ModelViewSet
 
-from academics.models import Batch, Unit
+from academics.models import Section, Unit
 from core.api import EnvelopeMixin, EnvelopePagination, as_date_iso, as_datetime_iso, ok
 from core.school import alias_params, error, paginated_list
 from students.models import Student, student_pks
@@ -21,8 +21,8 @@ class StudentAttendanceFrontSerializer(serializers.Serializer):
     roll = serializers.SerializerMethodField()
     unitId = serializers.SerializerMethodField()
     classLabel = serializers.SerializerMethodField()
-    batchId = serializers.SerializerMethodField()
-    batchLabel = serializers.SerializerMethodField()
+    sectionId = serializers.SerializerMethodField()
+    sectionLabel = serializers.SerializerMethodField()
     date = serializers.DateField(format="%Y-%m-%d")
     status = serializers.ChoiceField(choices=StudentAttendance.Status.choices)
     entryTime = serializers.TimeField(source="entry_time", format="%H:%M", required=False, allow_null=True)
@@ -49,11 +49,11 @@ class StudentAttendanceFrontSerializer(serializers.Serializer):
     def get_classLabel(self, obj):
         return obj.unit.label
 
-    def get_batchId(self, obj):
-        return obj.batch.public_id if obj.batch else ""
+    def get_sectionId(self, obj):
+        return obj.section.public_id if obj.section else ""
 
-    def get_batchLabel(self, obj):
-        return obj.batch.label if obj.batch else ""
+    def get_sectionLabel(self, obj):
+        return obj.section.label if obj.section else ""
 
     def get_note(self, obj):
         return ""
@@ -71,7 +71,7 @@ def serialize_list(queryset):
 
 class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
     queryset = StudentAttendance.objects.select_related(
-        "student", "unit", "batch"
+        "student", "unit", "section"
     ).order_by("date")
     serializer_class = StudentAttendanceFrontSerializer
     lookup_field = "public_id"
@@ -84,11 +84,13 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
         if params.get("unitId"):
             qs = qs.filter(unit__public_id=params["unitId"])
         if params.get("batchId"):
-            qs = qs.filter(batch__public_id=params["batchId"])
+            qs = qs.filter(section__public_id=params["batchId"])
         if params.get("departmentId"):
             qs = qs.filter(student__department__public_id=params["departmentId"])
         if params.get("studentId"):
             qs = qs.filter(student_id__in=student_pks([params["studentId"]]))
+        if params.get("status") in ("present", "absent", "late", "leave", "holiday"):
+            qs = qs.filter(status=params["status"])
         if params.get("teacherId"):
             teacher_units = (
                 qs.exclude(routines__isnull=True)
@@ -125,7 +127,7 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
         if params.get("date") and params.get("unitId"):
             roster = Student.objects.filter(unit__public_id=params["unitId"])
             if params.get("batchId"):
-                roster = roster.filter(batch__public_id=params["batchId"])
+                roster = roster.filter(section__public_id=params["batchId"])
             if params.get("departmentId"):
                 roster = roster.filter(department__public_id=params["departmentId"])
             roster = roster.order_by("roll", "name")
@@ -158,9 +160,9 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
         payload = alias_params(payload)
         date = payload.get("date")
         unit_id = payload.get("unitId")
-        batch_id = payload.get("batchId")
+        section_id = payload.get("batchId")
         unit = Unit.objects.filter(public_id=unit_id).first()
-        batch = Batch.objects.filter(public_id=batch_id).first() if batch_id else None
+        section = Section.objects.filter(public_id=section_id).first() if section_id else None
         if not unit:
             return error("Class not found.")
         entries = payload.get("marks") or payload.get("records") or []
@@ -197,7 +199,7 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
             record, _ = StudentAttendance.objects.update_or_create(
                 student=student,
                 unit=unit,
-                batch=batch,
+                section=section,
                 date=date,
                 defaults=defaults,
             )
@@ -266,7 +268,7 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
         record, _ = StudentAttendance.objects.get_or_create(
             student=student,
             unit=student.unit,
-            batch=student.batch,
+            section=student.section,
             date=day.isoformat(),
             defaults={"status": StudentAttendance.Status.PRESENT},
         )
@@ -340,7 +342,7 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
     def close_day(self, request):
         """Everyone without a record becomes absent (holiday on holidays).
 
-        Body {date? (default today), unitId? (class), batchId? (section),
+        Body {date? (default today), unitId? (class), batchId?/sectionId? (section),
         departmentId?}. Existing rows (incl. manual leave) are never touched.
         Run after school end time, or schedule the close_attendance_day
         command nightly.
@@ -361,25 +363,25 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
         unit_id = str(payload.get("unitId") or "").strip()
         if unit_id:
             targets = targets.filter(unit__public_id=unit_id)
-        batch_id = str(payload.get("batchId") or "").strip()
-        if batch_id:
-            targets = targets.filter(batch__public_id=batch_id)
+        section_id = str(payload.get("batchId") or "").strip()
+        if section_id:
+            targets = targets.filter(section__public_id=section_id)
         dept_id = str(payload.get("departmentId") or "").strip()
         if dept_id:
             targets = targets.filter(department__public_id=dept_id)
         absent = holiday = 0
-        for student in targets.select_related("unit", "batch"):
+        for student in targets.select_related("unit", "section"):
             if StudentAttendance.objects.filter(student=student, date=day.isoformat()).exists():
                 continue
             if label:
                 StudentAttendance.objects.create(
-                    student=student, unit=student.unit, batch=student.batch,
+                    student=student, unit=student.unit, section=student.section,
                     date=day.isoformat(), status=StudentAttendance.Status.HOLIDAY,
                 )
                 holiday += 1
             else:
                 StudentAttendance.objects.create(
-                    student=student, unit=student.unit, batch=student.batch,
+                    student=student, unit=student.unit, section=student.section,
                     date=day.isoformat(), status=StudentAttendance.Status.ABSENT,
                 )
                 absent += 1
@@ -415,7 +417,7 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
         if params.get("unitId"):
             records = records.filter(unit__public_id=params["unitId"])
         if params.get("batchId"):
-            records = records.filter(batch__public_id=params["batchId"])
+            records = records.filter(section__public_id=params["batchId"])
         if params.get("departmentId"):
             records = records.filter(student__department__public_id=params["departmentId"])
         if params.get("from"):
@@ -445,16 +447,16 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
     def summary_by_student(self, request):
         """One row per student: present/late/absent/leave/days/percentage.
 
-        Filters: unitId (class), batchId (section), departmentId, studentId,
+        Filters: unitId (class), sectionId (section), departmentId, studentId,
         from, to. Leave/holiday stay out of the percentage denominator —
         same rule as the class overview.
         """
-        records = self.queryset.select_related("student", "unit", "batch").all()
+        records = self.queryset.select_related("student", "unit", "section").all()
         params = alias_params(request.query_params)
         if params.get("unitId"):
             records = records.filter(unit__public_id=params["unitId"])
         if params.get("batchId"):
-            records = records.filter(batch__public_id=params["batchId"])
+            records = records.filter(section__public_id=params["batchId"])
         if params.get("departmentId"):
             records = records.filter(student__department__public_id=params["departmentId"])
         if params.get("studentId"):
@@ -471,7 +473,7 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
         if params.get("unitId"):
             roster = roster.filter(unit__public_id=params["unitId"])
         if params.get("batchId"):
-            roster = roster.filter(batch__public_id=params["batchId"])
+            roster = roster.filter(section__public_id=params["batchId"])
         if params.get("departmentId"):
             roster = roster.filter(department__public_id=params["departmentId"])
         if params.get("studentId"):

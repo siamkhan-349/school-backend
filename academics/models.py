@@ -40,19 +40,26 @@ class Unit(TimeStampedModel):
     class Meta:
         # The model was ClassRoom once, and the table it lived in was renamed
         # with it rather than left behind under the old name.
-        db_table = "academics_class_unit"
+        db_table = "academics_class"
         ordering = ("label",)
 
     def __str__(self):
         return self.label
 
 
-class Batch(TimeStampedModel, PublicIdModel):
-    object_prefix = "fo_bat"
+class Section(TimeStampedModel, PublicIdModel):
+    """One section of a class (A, B, C…). School word for the group.
+
+    Like departments, sections belong to exactly one class. Unlike
+    departments they are not opt-in: every admitted student sits in one
+    (default A), and a null section on a row means "the whole class".
+    """
+
+    object_prefix = "sec"
 
     label = models.CharField(max_length=255)
     unit = models.ForeignKey(
-        Unit, on_delete=models.CASCADE, related_name="batches", db_index=True
+        Unit, on_delete=models.CASCADE, related_name="sections", db_index=True
     )
     is_active = models.BooleanField(default=True, db_index=True)
 
@@ -60,7 +67,7 @@ class Batch(TimeStampedModel, PublicIdModel):
         ordering = ("unit", "label")
         constraints = [
             models.UniqueConstraint(
-                fields=("unit", "label"), name="unique_batch_per_unit"
+                fields=("unit", "label"), name="unique_section_per_unit"
             )
         ]
 
@@ -153,9 +160,8 @@ class Routine(TimeStampedModel, PublicIdModel):
         FRIDAY = "Fri", "Friday"
 
     class RoutineType(models.TextChoices):
-        REGULAR = "regular", "Regular"
-        REVIEW = "review", "Review"
-        EXTRA = "extra", "Extra"
+        CLASS = "class", "Class"
+        EXAM = "exam", "Exam"
 
     class Status(models.TextChoices):
         ACTIVE = "active", "Active"
@@ -164,8 +170,8 @@ class Routine(TimeStampedModel, PublicIdModel):
     unit = models.ForeignKey(
         Unit, on_delete=models.CASCADE, related_name="routines", db_index=True
     )
-    batch = models.ForeignKey(
-        Batch,
+    section = models.ForeignKey(
+        Section,
         on_delete=models.CASCADE,
         null=True,
         blank=True,
@@ -196,9 +202,12 @@ class Routine(TimeStampedModel, PublicIdModel):
     room = models.CharField(max_length=128, blank=True)
     # Exam routines belong to a named exam ("1st Term Exam", "Model Test 1") so
     # the timetable says which exam each sitting is part of. Class routines
-    # leave this blank — their identity is the subject + batch + time.
+    # leave this blank — their identity is the subject + section + time.
     title = models.CharField(max_length=255, blank=True, default="")
     day = models.CharField(max_length=9, choices=Day.choices)
+    # Exam sittings happen on one concrete date (day is derived from it);
+    # class periods repeat weekly so date stays empty for them.
+    date = models.DateField(null=True, blank=True, db_index=True)
     start_time = models.TimeField()
     end_time = models.TimeField(null=True, blank=True)
     status = models.CharField(
@@ -207,14 +216,14 @@ class Routine(TimeStampedModel, PublicIdModel):
     routine_type = models.CharField(
         max_length=20,
         choices=RoutineType.choices,
-        default=RoutineType.REGULAR,
+        default=RoutineType.CLASS,
     )
 
     class Meta:
         ordering = ("day", "start_time")
         constraints = [
             models.UniqueConstraint(
-                fields=("unit", "batch", "room", "day", "start_time"),
+                fields=("unit", "section", "room", "day", "start_time"),
                 name="unique_routine_slot",
             )
         ]

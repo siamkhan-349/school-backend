@@ -2,6 +2,7 @@
 
 from datetime import datetime
 
+from django.db import IntegrityError
 from django.db.models import Q
 from rest_framework import serializers
 from rest_framework.response import Response
@@ -10,10 +11,10 @@ from rest_framework.views import APIView
 from rest_framework.viewsets import ModelViewSet
 
 from core.api import EnvelopeMixin, as_datetime_iso, ok
-from core.school import alias_params, error, resolve_unit_batch
+from core.school import alias_params, error
 from staff.models import Teacher
 
-from .models import AcademicSession, Batch, Department, Unit, Routine, Subject
+from .models import AcademicSession, Section, Department, Unit, Routine, Subject
 
 DAY_MAP = {
     "saturday": "Sat",
@@ -56,20 +57,20 @@ def format_time(value):
     return datetime(2000, 1, 1, value.hour, value.minute).strftime("%I:%M %p")
 
 
-def find_clash(unit, batch, day, start, end, room, teachers, routine_type, exclude=None):
-    qs = Routine.objects.filter(
-        unit=unit,
-        day=day,
-        status="active",
-        routine_type=routine_type,
-    )
+def find_clash(unit, section, day, start, end, room, teachers, routine_type, exclude=None):
+    # Room/teacher clash is physical: a class period and an exam sitting can
+    # never share a room or a teacher at overlapping times, so both types
+    # are checked together (routine_type kept in the signature for callers).
+    qs = Routine.objects.filter(unit=unit, day=day, status="active")
     if exclude is not None:
         qs = qs.exclude(pk=exclude.pk)
     new_ids = {t.pk for t in teachers if t is not None}
     for existing in qs:
         estart, eend = existing.start_time, existing.end_time
+        if not estart or not eend:
+            continue
         if not (end <= estart or eend <= start):
-            same_room = room and existing.room == room
+            same_room = bool(room and existing.room and room.strip().lower() == existing.room.strip().lower())
             busy_ids = {existing.teacher_id} | set(existing.extra_teachers or [])
             # extra_teachers stores public ids while teacher_id is numeric: compare
             # both ways so a clash is caught whichever side the id sits on.
@@ -93,7 +94,7 @@ def find_clash(unit, batch, day, start, end, room, teachers, routine_type, exclu
 class RoutineFrontSerializer(serializers.Serializer):
     id = serializers.SerializerMethodField()
     unitId = serializers.SerializerMethodField()
-    batchId = serializers.SerializerMethodField()
+    sectionId = serializers.SerializerMethodField()
     subject = serializers.SerializerMethodField()
     subjects = serializers.SerializerMethodField()
     teacherId = serializers.SerializerMethodField()
@@ -115,8 +116,8 @@ class RoutineFrontSerializer(serializers.Serializer):
     def get_unitId(self, obj):
         return obj.unit.public_id
 
-    def get_batchId(self, obj):
-        return obj.batch.public_id if obj.batch else ""
+    def get_sectionId(self, obj):
+        return obj.section.public_id if obj.section else ""
 
     def get_subject(self, obj):
         return obj.subject.label
@@ -134,8 +135,8 @@ class RoutineFrontSerializer(serializers.Serializer):
         data = super().to_representation(obj)
         # School keys beside the coaching ones for the Vue frontend.
         data["classId"] = data.get("unitId") or ""
-        batch = data.get("batchId") or ""
-        data["sectionId"] = batch or None
+        section = data.get("sectionId") or data.get("batchId") or ""
+        data["sectionId"] = section or None
         data["subjectId"] = obj.subject.public_id if obj.subject else None
         data["subjectLabel"] = (obj.subject.label if obj.subject else "")
         data["teacherName"] = (obj.teacher.name if obj.teacher else "")
@@ -143,7 +144,9 @@ class RoutineFrontSerializer(serializers.Serializer):
         return data
 
     def get_day(self, obj):
-        return DAY_MAP_REV.get(obj.day, obj.day)
+        # Contract: short weekday code ("Sat"), the only shape the Vue
+        # frontend compares (WEEK_DAYS) and sends back (parse_day).
+        return obj.day
 
     def get_startTime(self, obj):
         return format_time(obj.start_time)
@@ -152,7 +155,7 @@ class RoutineFrontSerializer(serializers.Serializer):
         return format_time(obj.end_time)
 
     def get_date(self, obj):
-        return ""
+        return obj.date.isoformat() if obj.date else ""
 
     def get_createdAt(self, obj):
         return as_datetime_iso(obj.created_at)
@@ -162,7 +165,7 @@ class RoutineFrontSerializer(serializers.Serializer):
 
 
 class RoutineViewSet(EnvelopeMixin, ModelViewSet):
-    queryset = Routine.objects.select_related("unit", "batch", "subject", "teacher")
+    queryset = Routine.objects.select_related("unit", "section", "subject", "teacher")
     serializer_class = RoutineFrontSerializer
     lookup_field = "public_id"
 
@@ -172,7 +175,7 @@ class RoutineViewSet(EnvelopeMixin, ModelViewSet):
         if params.get("unitId"):
             qs = qs.filter(unit__public_id=params["unitId"])
         if params.get("batchId"):
-            qs = qs.filter(batch__public_id=params["batchId"])
+            qs = qs.filter(section__public_id=params["batchId"])
         if params.get("teacherId"):
             qs = qs.filter(
                 Q(teacher__public_id=params["teacherId"])
@@ -212,13 +215,13 @@ class RoutineViewSet(EnvelopeMixin, ModelViewSet):
         ).first()
         if not unit:
             return None, "Class not found"
-        batch = None
+        section = None
         if payload.get("batchId"):
-            batch = Batch.objects.filter(public_id=payload["batchId"]).first()
-            if not batch:
-                return None, "Batch not found"
-            if batch.unit_id != unit.id:
-                return None, "Batch does not belong to this class"
+            section = Section.objects.filter(public_id=payload["batchId"]).first()
+            if not section:
+                return None, "Section not found"
+            if section.unit_id != unit.id:
+                return None, "Section does not belong to this class"
         # Teachers are often assigned later (or several invigilate one exam),
         # so an empty list is a slot waiting for teachers, not an error.
         pids = payload.get("teacherIds")
@@ -251,7 +254,9 @@ class RoutineViewSet(EnvelopeMixin, ModelViewSet):
                 seen.append(label)
         subject = None
         for label in seen:
-            row = Subject.objects.filter(label=label).first()
+            # Match inside this class first — a bare-label match borrows a
+            # same-named subject from another class and typo duplicates pile up.
+            row = Subject.objects.filter(unit=unit, label__iexact=label).first()
             if not row:
                 row = Subject.objects.create(
                     label=label,
@@ -261,26 +266,61 @@ class RoutineViewSet(EnvelopeMixin, ModelViewSet):
                 )
             if subject is None:
                 subject = row
-        extras = [label for label in seen if label != subject.label]
+        extras = [label for label in seen if label.lower() != subject.label.lower()]
         day = parse_day(day_override) if day_override else parse_day(payload.get("day"))
         start = parse_time(payload.get("startTime"))
         end = parse_time(payload.get("endTime"))
         if not day or not start:
             return None, "Day and start time are required."
-        room = str(payload.get("room", ""))
-        routine_type = str(payload.get("routineType", "class"))
-        status_value = str(payload.get("status", "active"))
+        if not end:
+            return None, "End time is required."
+        if end <= start:
+            return None, "End time must be after start time."
+        room = str(payload.get("room", "")).strip()
+        routine_type = str(payload.get("routineType", "class")).strip().lower()
+        if routine_type not in ("class", "exam"):
+            return None, "routineType must be class or exam."
+        if routine_type == "class":
+            # Class periods live inside school hours (Settings). Exams can
+            # run past them (evening/model-test sittings), so only class rows
+            # are fenced in.
+            from attendance.holidays import school_times
+            s_raw, e_raw = school_times()
+            s_lim, e_lim = parse_time(s_raw), parse_time(e_raw)
+            if s_lim and start < s_lim:
+                return None, f"Class starts {s_raw}: period cannot begin before school time."
+            if e_lim and end > e_lim:
+                return None, f"School ends {e_raw}: period cannot run past school time."
+        status_value = str(payload.get("status", "active")).strip().lower()
+        if status_value not in ("active", "inactive"):
+            return None, "status must be active or inactive."
         title = str(payload.get("title", "") or "").strip()
-        if routine_type == "exam" and not title:
-            return None, "Exam name is required."
+        exam_date = None
+        if routine_type == "exam":
+            if not title:
+                return None, "Exam name is required."
+            raw_date = str(payload.get("date", "") or "").strip()[:10]
+            if not raw_date:
+                return None, "Exam date is required."
+            try:
+                from datetime import date as _date
+                exam_date = _date.fromisoformat(raw_date)
+            except ValueError:
+                return None, "Exam date must be YYYY-MM-DD."
+            # Weekday always follows the date — a hand-passed day that
+            # disagrees with it is a typo, not a second opinion.
+            derived = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][exam_date.weekday()]
+            if day and day != derived:
+                return None, f"Day mismatch: {raw_date} is a {DAY_MAP_REV.get(derived, derived)}."
+            day = derived
         clash = find_clash(
-            unit, batch, day, start, end, room, teachers, routine_type, exclude=instance
+            unit, section, day, start, end, room, teachers, routine_type, exclude=instance
         )
         if clash:
             return None, clash
         fields = {
             "unit": unit,
-            "batch": batch,
+            "section": section,
             "subject": subject,
             "extra_subjects": extras,
             "teacher": teacher,
@@ -288,6 +328,7 @@ class RoutineViewSet(EnvelopeMixin, ModelViewSet):
             "room": room,
             "title": title,
             "day": day,
+            "date": exam_date,
             "start_time": start,
             "end_time": end,
             "status": status_value,
@@ -325,20 +366,32 @@ class RoutineViewSet(EnvelopeMixin, ModelViewSet):
                         },
                         status=HTTP_400_BAD_REQUEST,
                     )
-                built.append(fields)
+            built.append(fields)
+        try:
             objs = [Routine.objects.create(**fields) for fields in built]
-            return ok(
-                RoutineFrontSerializer(objs, many=True).data,
-                message=f"{len(objs)} routine entries created",
-                status=201,
+        except IntegrityError:
+            return Response(
+                {"success": False, "message": "This slot is already taken (same class, room, day and start).", "errors": {}},
+                status=HTTP_400_BAD_REQUEST,
             )
+        return ok(
+            RoutineFrontSerializer(objs, many=True).data,
+            message=f"{len(objs)} routine entries created",
+            status=201,
+        )
         fields, clash = self._build(request)
         if clash:
             return Response(
                 {"success": False, "message": clash, "errors": {}},
                 status=HTTP_400_BAD_REQUEST,
             )
-        obj = Routine.objects.create(**fields)
+        try:
+            obj = Routine.objects.create(**fields)
+        except IntegrityError:
+            return Response(
+                {"success": False, "message": "This slot is already taken (same class, room, day and start).", "errors": {}},
+                status=HTTP_400_BAD_REQUEST,
+            )
         return ok(RoutineFrontSerializer(obj).data, message="Routine created", status=201)
 
     def update(self, request, *args, **kwargs):
@@ -351,7 +404,13 @@ class RoutineViewSet(EnvelopeMixin, ModelViewSet):
             )
         for key, value in fields.items():
             setattr(instance, key, value)
-        instance.save()
+        try:
+            instance.save()
+        except IntegrityError:
+            return Response(
+                {"success": False, "message": "This slot is already taken (same class, room, day and start).", "errors": {}},
+                status=HTTP_400_BAD_REQUEST,
+            )
         return ok(RoutineFrontSerializer(instance).data, message="Routine updated")
 
     def destroy(self, request, *args, **kwargs):
@@ -386,12 +445,12 @@ def serialize_department(department):
     }
 
 
-def serialize_section(batch):
+def serialize_section(section):
     return {
-        "id": batch.public_id,
-        "classId": batch.unit.public_id if batch.unit else "",
-        "label": batch.label,
-        "isActive": batch.is_active,
+        "id": section.public_id,
+        "classId": section.unit.public_id if section.unit else "",
+        "label": section.label,
+        "isActive": section.is_active,
     }
 
 
@@ -469,7 +528,7 @@ class MetaClassesView(EnvelopeMixin, APIView):
             return error("Class not found.", status=404)
         if unit.students.exists():
             return error("Cannot delete: students exist in this class.")
-        unit.batches.all().delete()
+        unit.sections.all().delete()
         unit.delete()
         return ok(None, message="Class removed")
 
@@ -516,29 +575,33 @@ class MetaDepartmentsView(EnvelopeMixin, APIView):
 class MetaBatchesView(EnvelopeMixin, APIView):
     def get(self, request):
         include_inactive = request.query_params.get("includeInactive") == "true"
-        qs = Batch.objects.select_related("unit").filter(is_active=True)
+        qs = Section.objects.select_related("unit").filter(is_active=True)
         if include_inactive:
-            qs = Batch.objects.select_related("unit").all()
+            qs = Section.objects.select_related("unit").all()
         data = [
             {
-                "id": b.public_id,
-                "name": b.label,
-                "unitId": b.unit.public_id if b.unit else "",
-                "isActive": b.is_active,
+                "id": s.public_id,
+                "name": s.label,
+                "unitId": s.unit.public_id if s.unit else "",
+                "isActive": s.is_active,
             }
-            for b in qs
+            for s in qs
         ]
-        return ok(data, message="Batches retrieved")
+        return ok(data, message="Sections retrieved")
 
 
 class MetaSectionsView(EnvelopeMixin, APIView):
-    """Sections are batches under a school name (school ``Section`` shape)."""
+    """Sections of a class (A, B, C…)."""
 
     def get(self, request):
         params = alias_params(request.query_params)
-        qs = Batch.objects.select_related("unit").all()
+        qs = Section.objects.select_related("unit").all()
         if params.get("unitId"):
             qs = qs.filter(unit__public_id=params["unitId"])
+        if str(params.get("withStudents") or "").lower() in ("1", "true", "yes"):
+            # Only sections that actually hold students — empty shells
+            # (created ahead or left behind) stay out of filter dropdowns.
+            qs = qs.filter(students__isnull=False).distinct()
         return ok(
             [serialize_section(b) for b in qs.order_by("label")],
             message="Sections retrieved",
@@ -552,18 +615,18 @@ class MetaSectionsView(EnvelopeMixin, APIView):
         unit = Unit.objects.filter(public_id=str(payload.get("unitId") or "")).first()
         if not unit:
             return error("Class not found.")
-        if Batch.objects.filter(unit=unit, label=label).exists():
+        if Section.objects.filter(unit=unit, label=label).exists():
             return error("This section already exists in the class.")
-        batch = Batch.objects.create(unit=unit, label=label, is_active=True)
-        return ok(serialize_section(batch), message="Section created", status=201)
+        section = Section.objects.create(unit=unit, label=label, is_active=True)
+        return ok(serialize_section(section), message="Section created", status=201)
 
     def delete(self, request, public_id=None):
-        batch = Batch.objects.filter(public_id=public_id).first()
-        if not batch:
+        section = Section.objects.filter(public_id=public_id).first()
+        if not section:
             return error("Section not found.", status=404)
-        if batch.students.exists():
+        if section.students.exists():
             return error("Cannot delete: students exist in this section.")
-        batch.delete()
+        section.delete()
         return ok(None, message="Section removed")
 
 

@@ -1,7 +1,5 @@
 from rest_framework import serializers
 
-from academics.models import Batch, Unit
-
 from .models import StudentAttendance
 
 
@@ -10,7 +8,7 @@ class StudentAttendanceSerializer(serializers.ModelSerializer):
     unit = serializers.SlugRelatedField(
         slug_field="label", read_only=True
     )
-    batch = serializers.SlugRelatedField(slug_field="label", read_only=True)
+    section = serializers.SlugRelatedField(slug_field="label", read_only=True)
     status = serializers.ChoiceField(choices=StudentAttendance.Status.choices)
 
     class Meta:
@@ -19,7 +17,7 @@ class StudentAttendanceSerializer(serializers.ModelSerializer):
             "id",
             "student_name",
             "unit",
-            "batch",
+            "section",
             "date",
             "status",
         )
@@ -27,5 +25,5 @@ class StudentAttendanceSerializer(serializers.ModelSerializer):
             "id",
             "student_name",
             "unit",
-            "batch",
+            "section",
         )

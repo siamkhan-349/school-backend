@@ -62,7 +62,7 @@ class Command(BaseCommand):
 
         # Classes One..Ten, defined once and shared by every session.
         # Class 9 and 10 split into departments (Science / Arts / Commerce).
-        # NOTE: Unit does not auto-generate public_id (unlike Batch), so the
+        # NOTE: Unit does not auto-generate public_id (unlike Section), so the
         # seed assigns deterministic ids; rows left with a blank id by older
         # writes get repaired here instead of violating the unique key.
         for n in range(1, 11):

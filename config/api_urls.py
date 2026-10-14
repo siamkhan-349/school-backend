@@ -4,7 +4,7 @@ Wired at the site root (no ``/api`` prefix) and wrapped with the
 ``{success, message, data}`` envelope. Auth stays at ``/api/auth``.
 
 School words on the wire (classId/sectionId/sessionId), coaching words in the
-models (unit/batch) — the translation lives in ``core.school`` + the views.
+models (unit/section) — the translation lives in ``core.school`` + the views.
 No OMR / scanning / template routes: the school build does not scan.
 """
 
@@ -148,6 +148,11 @@ urlpatterns = [
         SchoolResultViewSet.as_view({"get": "entries", "post": "entries"}),
         name="results-entries",
     ),
+    path(
+        "results/<int:pk>/results",
+        SchoolResultViewSet.as_view({"get": "results"}),
+        name="results-computed",
+    ),
     # Finance (dues + deductions ride before the detail catch-alls)
     path("payments", PaymentViewSet.as_view({"get": "list", "post": "create"}), name="payments-list"),
     path("payments/bulk", PaymentViewSet.as_view({"post": "bulk"}), name="payments-bulk"),
@@ -172,6 +177,7 @@ urlpatterns = [
     path("ledger/summary", LedgerViewSet.as_view({"get": "summary"}), name="ledger-summary"),
     path("ledger/<str:public_id>", LedgerViewSet.as_view({"delete": "destroy"}), name="ledger-detail"),
     path("ledger-heads", LedgerHeadViewSet.as_view({"get": "list", "post": "create"}), name="ledger-heads-list"),
+    path("ledger-heads/<int:pk>", LedgerHeadViewSet.as_view({"delete": "destroy"}), name="ledger-heads-detail"),
     # SMS
     path("sms/balance", SmsBalanceView.as_view(), name="sms-balance"),
     path("sms/templates", SmsTemplateViewSet.as_view({"get": "list", "post": "create"}), name="sms-templates-list"),

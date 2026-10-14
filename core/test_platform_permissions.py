@@ -17,7 +17,7 @@ from rest_framework.test import APIClient
 from accounts.models import User
 from academics.models import Unit
 from core.models import Module, Subscription
-from exams.models import Exam, ExamTemplate, ExamTemplateSubject
+from exams.models import Exam
 
 
 class PlatformPermissionTestBase(TestCase):
@@ -247,60 +247,3 @@ class ChangePasswordScopeTests(PlatformPermissionTestBase):
         self.assertEqual(response.status_code, 400)
         self.assertTrue(User.objects.get(username="mum").check_password("pw-long-enough"))
 
-
-class ExamSubjectFilterTests(TestCase):
-    """Filtering exams by subject joins through the template, and needs distinct().
-
-    The subject list lives on the template as one row per subject, so a search
-    for "en" is a reverse join. A paper carrying both "English" and "General
-    English" matches on both rows and came back as two identical exams.
-    """
-
-    def setUp(self):
-        # /omr is gated on the mcq module, so the row and the subscription both
-        # have to be there for the request to reach the view at all.
-        Module.objects.get_or_create(
-            key="mcq", defaults={"name": "MCQ", "status": Module.Status.ACTIVE}
-        )
-        Subscription.objects.create(
-            status=Subscription.Status.ACTIVE, enabled_modules=["mcq"]
-        )
-        self.unit = Unit.objects.create(label="Class 10", public_id="unit-10")
-        self.template = ExamTemplate.objects.create(name="Paper", omr_set="1", rows=10)
-        for name in ("English", "General English", "Bangla"):
-            ExamTemplateSubject.objects.create(
-                template=self.template, subject=name, total_questions=10
-            )
-        self.exam = Exam.objects.create(
-            exam_name="Mid-term",
-            exam_date="2026-01-04",
-            template=self.template,
-            unit=self.unit,
-        )
-        self.user = User.objects.create_user(
-            username="boss", password="pw-long-enough", name="Boss", role=User.Role.ADMIN
-        )
-        self.client = APIClient()
-        self.client.force_authenticate(self.user)
-
-    def test_a_paper_matching_on_two_subjects_is_listed_once(self):
-        rows = self.client.get("/omr?subject=en").json()["data"]
-        # One paper, one row. Before distinct() this was two.
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["examName"], "Mid-term")
-
-    def test_a_search_matching_one_subject_still_finds_it(self):
-        rows = self.client.get("/omr?subject=Bangla").json()["data"]
-        self.assertEqual(len(rows), 1)
-
-    def test_a_search_matching_nothing_returns_nothing(self):
-        self.assertEqual(self.client.get("/omr?subject=Physics").json()["data"], [])
-
-    def test_the_list_still_reports_every_subject_on_the_paper(self):
-        # distinct() collapses the rows the join produced; it must not collapse
-        # the paper's own subject list, which is what the filter matched on.
-        rows = self.client.get("/omr?subject=en").json()["data"]
-        self.assertEqual(
-            [s["subject"] for s in rows[0]["subjects"]],
-            ["English", "General English", "Bangla"],
-        )

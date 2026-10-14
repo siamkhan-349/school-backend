@@ -61,7 +61,7 @@ class Command(BaseCommand):
     def handle(self, *args, **options):
         import datetime as dt
 
-        from academics.models import Batch, Department, Subject, Unit
+        from academics.models import Section, Department, Subject, Unit
         from finance.cycle import catalog_for_student, generate_cycle_dues
         from finance.frontend_views import (
             compute_payment,
@@ -98,21 +98,21 @@ class Command(BaseCommand):
                 plan.extend([(unit, None)] * n)
         rng.shuffle(plan)
 
-        # ---- section + roll counters (roll unique per unit+batch) ----
+        # ---- section + roll counters (roll unique per unit+section) ----
         def section_for(unit, idx):
             label = ["A", "B"][idx % 2]
-            batch, _ = Batch.objects.get_or_create(unit=unit, label=label)
-            return batch
+            section, _ = Section.objects.get_or_create(unit=unit, label=label)
+            return section
 
         next_roll = {}
         for unit in units:
-            for batch in Batch.objects.filter(unit=unit):
+            for section in Section.objects.filter(unit=unit):
                 top = (
-                    Student.objects.filter(unit=unit, batch=batch)
+                    Student.objects.filter(unit=unit, section=section)
                     .order_by("-roll")
                     .first()
                 )
-                next_roll[(unit.id, batch.id)] = (top.roll or 0) + 1 if top and top.roll else 1
+                next_roll[(unit.id, section.id)] = (top.roll or 0) + 1 if top and top.roll else 1
 
         used_phones = set(
             Student.objects.exclude(phone="").values_list("phone", flat=True)
@@ -134,8 +134,8 @@ class Command(BaseCommand):
             male = rng.random() < 0.5
             first = rng.choice(MALE_FIRST if male else FEMALE_FIRST)
             name = f"{first} {rng.choice(LAST)}"
-            batch = section_for(unit, idx // 2)
-            key = (unit.id, batch.id)
+            section = section_for(unit, idx // 2)
+            key = (unit.id, section.id)
             roll = next_roll.get(key, 1)
             next_roll[key] = roll + 1
 
@@ -183,7 +183,7 @@ class Command(BaseCommand):
                 "instituteName": rng.choice(SCHOOLS),
                 "address": f"House {rng.randint(1, 80)}, {rng.choice(AREAS)}",
                 "unitId": unit.public_id,
-                "batchId": batch.public_id,
+                "batchId": section.public_id,
                 "departmentId": dept.public_id if dept else "",
                 "subjects": subject_labels,
                 "feeBreakdown": fee_map,

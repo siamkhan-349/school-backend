@@ -8,7 +8,7 @@ from academics.models import Routine
 from academics.serializers import RoutineSerializer
 from attendance.models import StudentAttendance
 from attendance.serializers import StudentAttendanceSerializer
-from exams.serializers import OmrMarkSerializer, ResultEntrySerializer
+from exams.serializers import ResultEntrySerializer
 from finance.models import Payment
 from finance.serializers import PaymentSerializer
 
@@ -25,7 +25,7 @@ DAY_ORDER = {"Sat": 0, "Sun": 1, "Mon": 2, "Tue": 3, "Wed": 4, "Thu": 5, "Fri": 
 
 class StudentViewSet(viewsets.ModelViewSet):
     queryset = Student.objects.select_related(
-        "unit", "batch"
+        "unit", "section"
     ).prefetch_related("studentsubjects__subject", "guardian", "payments")
     serializer_class = StudentSerializer
     permission_classes = (IsManagementStaffOrReadOnly,)
@@ -47,9 +47,9 @@ class StudentViewSet(viewsets.ModelViewSet):
         if unit_public_id:
             qs = qs.filter(unit__public_id=unit_public_id)
 
-        batch_public_id = params.get("batch", "").strip()
-        if batch_public_id:
-            qs = qs.filter(batch__public_id=batch_public_id)
+        section_public_id = params.get("section", params.get("batch", "")).strip()
+        if section_public_id:
+            qs = qs.filter(section__public_id=section_public_id)
 
         student_status = params.get("status", "").strip()
         if student_status:
@@ -61,7 +61,7 @@ class StudentViewSet(viewsets.ModelViewSet):
     def _duplicate_error(exc, request):
         if request.method in ("POST", "PUT", "PATCH"):
             return response.Response(
-                {"detail": "A student with these class, batch and roll already exists."},
+                {"detail": "A student with these class, section and roll already exists."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
         raise exc
@@ -103,7 +103,7 @@ class StudentViewSet(viewsets.ModelViewSet):
             att, created = StudentAttendance.objects.update_or_create(
                 student=student,
                 unit=student.unit,
-                batch=student.batch,
+                section=student.section,
                 date=date,
                 defaults={"status": att_status},
             )
@@ -126,7 +126,7 @@ class StudentViewSet(viewsets.ModelViewSet):
 
         qs = student.attendances.filter(
             date__range=(date_from, date_to)
-        ).select_related("unit", "batch")
+        ).select_related("unit", "section")
         return response.Response(StudentAttendanceSerializer(qs, many=True).data)
 
     @decorators.action(
@@ -231,30 +231,13 @@ class StudentViewSet(viewsets.ModelViewSet):
     def results(self, request, pk=None):
         student = self.get_object()
         user = request.user
-        qs = student.result_entries.select_related("result")
+        qs = student.school_result_entries.select_related("exam", "subject")
         if not (user.is_authenticated and user.role in STAFF_ROLES):
-            qs = qs.filter(result__status="published")
-        exam = request.query_params.get("exam", "").strip()
-        if exam:
-            qs = qs.filter(result_id=exam)
-        return response.Response(ResultEntrySerializer(qs, many=True).data)
-
-    @decorators.action(
-        detail=True,
-        methods=["get"],
-        url_path="omr-marks",
-        permission_classes=(permissions.IsAuthenticated,),
-    )
-    def omr_marks(self, request, pk=None):
-        student = self.get_object()
-        user = request.user
-        qs = student.omr_marks.filter(refused_reason__isnull=True).select_related("exam")
-        if not (user.is_authenticated and user.role in STAFF_ROLES):
-            qs = qs.filter(exam__status__in=["published", "completed"])
+            qs = qs.filter(exam__status="published")
         exam = request.query_params.get("exam", "").strip()
         if exam:
             qs = qs.filter(exam_id=exam)
-        return response.Response(OmrMarkSerializer(qs, many=True).data)
+        return response.Response(ResultEntrySerializer(qs, many=True).data)
 
     # ---------- routine ----------
 
@@ -267,9 +250,9 @@ class StudentViewSet(viewsets.ModelViewSet):
     def routine(self, request, pk=None):
         student = self.get_object()
         qs = Routine.objects.filter(unit=student.unit, status="active")
-        if student.batch_id:
-            qs = qs.filter(batch=student.batch)
-        qs = qs.select_related("unit", "batch", "subject", "teacher")
+        if student.section_id:
+            qs = qs.filter(section=student.section)
+        qs = qs.select_related("unit", "section", "subject", "teacher")
         items = list(qs)
         items.sort(key=lambda r: (DAY_ORDER.get(r.day, 9), r.start_time))
         return response.Response(RoutineSerializer(items, many=True).data)
@@ -291,8 +274,8 @@ class StudentViewSet(viewsets.ModelViewSet):
         ).data
 
         recent_results = ResultEntrySerializer(
-            student.result_entries.select_related("result")
-            .filter(result__status="published")[:10],
+            student.school_result_entries.select_related("exam", "subject")
+            .filter(exam__status="published")[:10],
             many=True,
         ).data
 

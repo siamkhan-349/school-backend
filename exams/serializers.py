@@ -1,19 +1,18 @@
 from rest_framework import serializers
 
-from .models import OmrMark, ResultEntry
+from .models import ResultEntry
 
 
 class ResultEntrySerializer(serializers.ModelSerializer):
-    exam_name = serializers.CharField(source="result.exam_name", read_only=True)
-    exam_date = serializers.DateField(source="result.exam_date", read_only=True)
-    subject_name = serializers.CharField(source="result.subject_name", read_only=True)
-    total_marks = serializers.DecimalField(
-        source="result.total_marks", max_digits=8, decimal_places=2, read_only=True
+    exam_name = serializers.CharField(source="exam.name", read_only=True)
+    exam_date = serializers.DateField(source="exam.exam_date", read_only=True)
+    full_marks = serializers.DecimalField(
+        source="exam.full_marks", max_digits=8, decimal_places=2, read_only=True
     )
     pass_marks = serializers.DecimalField(
-        source="result.pass_marks", max_digits=8, decimal_places=2, read_only=True
+        source="exam.pass_marks", max_digits=8, decimal_places=2, read_only=True
     )
-    status = serializers.CharField(source="result.status", read_only=True)
+    status = serializers.CharField(source="exam.status", read_only=True)
     passed = serializers.SerializerMethodField()
 
     class Meta:
@@ -23,67 +22,25 @@ class ResultEntrySerializer(serializers.ModelSerializer):
             "exam_name",
             "exam_date",
             "subject_name",
-            "total_marks",
+            "full_marks",
             "pass_marks",
+            "cq_marks",
             "mcq_marks",
-            "written_marks",
             "marks_obtained",
             "passed",
             "status",
-            "remarks",
+            "absent",
         )
 
     def get_passed(self, obj):
-        if obj.result.pass_marks and obj.result.pass_marks > 0:
-            return obj.marks_obtained >= obj.result.pass_marks
+        if obj.absent:
+            return False
+        if obj.subject_id:
+            sub = obj.subject
+            total = float(obj.marks_obtained or 0)
+            if float(sub.full_marks or 0) <= 0:
+                return True
+            return total >= float(sub.pass_marks or 0)
+        if obj.exam.pass_marks and obj.exam.pass_marks > 0:
+            return obj.marks_obtained >= obj.exam.pass_marks
         return None
-
-
-class OmrMarkSerializer(serializers.ModelSerializer):
-    # A refused scan shares this row, so the exam it names is not always there
-    # to be read off. Each field answers for the missing relation rather than
-    # raising on it.
-    exam_name = serializers.SerializerMethodField()
-    exam_date = serializers.SerializerMethodField()
-    subject = serializers.SerializerMethodField()
-    type = serializers.SerializerMethodField()
-    exam_status = serializers.SerializerMethodField()
-
-    class Meta:
-        model = OmrMark
-        fields = (
-            "id",
-            "exam_name",
-            "exam_date",
-            "subject",
-            "type",
-            "exam_status",
-            "question_set",
-            "roll",
-            "student_name",
-            "correct_count",
-            "wrong_count",
-            "skipped_count",
-            "marks_obtained",
-            "total_marks",
-            "grade",
-        )
-
-    @staticmethod
-    def _exam_field(obj, name):
-        return getattr(obj.exam, name) if obj.exam_id else None
-
-    def get_exam_name(self, obj):
-        return self._exam_field(obj, "exam_name")
-
-    def get_exam_date(self, obj):
-        return self._exam_field(obj, "exam_date")
-
-    def get_subject(self, obj):
-        return self._exam_field(obj, "subject")
-
-    def get_type(self, obj):
-        return self._exam_field(obj, "type")
-
-    def get_exam_status(self, obj):
-        return self._exam_field(obj, "status")

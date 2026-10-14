@@ -9,7 +9,7 @@ from rest_framework import status as http_status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from academics.models import Batch, Unit, Subject
+from academics.models import Section, Unit, Subject
 from accounts.permissions import (
     IsSuperAdmin,
     IsSuperAdminOrAdminWriteOrReadOnly,
@@ -441,10 +441,10 @@ def serialize_subject(item):
     }
 
 
-def serialize_batch(item):
+def serialize_section(item):
     return {
         "id": item.public_id,
-        "category": "batch",
+        "category": "section",
         "label": item.label,
         "value": item.public_id,
         "unitName": item.unit.label if item.unit else "",
@@ -454,8 +454,8 @@ def serialize_batch(item):
     }
 
 
-def _count_related(batch, name):
-    manager = getattr(batch, name, None)
+def _count_related(section, name):
+    manager = getattr(section, name, None)
     if manager is None:
         return 0
     try:
@@ -464,38 +464,38 @@ def _count_related(batch, name):
         return 0
 
 
-def batch_usage(batch):
-    """Names the records that block a batch from being moved or deleted."""
+def section_usage(section):
+    """Names the records that block a section from being moved or deleted."""
 
     return {
-        "students": _count_related(batch, "students"),
-        "exams": _count_related(batch, "omr_exams"),
+        "students": _count_related(section, "students"),
+        "exams": _count_related(section, "school_exams"),
         # Backward compat: very old Exam model used this related name.
-        "results": _count_related(batch, "result_headers"),
-        "routines": _count_related(batch, "routines"),
-        "attendances": _count_related(batch, "attendances"),
+        "results": _count_related(section, "result_headers"),
+        "routines": _count_related(section, "routines"),
+        "attendances": _count_related(section, "attendances"),
     }
 
 
-def batch_is_in_use(batch):
-    usage = batch_usage(batch)
+def section_is_in_use(section):
+    usage = section_usage(section)
     return any(usage.values())
 
 
-def batch_detach_for_force_delete(batch):
-    """Unlink a batch so a super-admin force delete never cascades.
+def section_detach_for_force_delete(section):
+    """Unlink a section so a super-admin force delete never cascades.
 
-    Student/Exam/Routine/Attendance rows all allow a null batch, so point
-    them at None first. Without this, Batch.delete() would CASCADE into
-    exams, routines and attendances and wipe them with the batch.
+    Student/Exam/Routine/Attendance rows all allow a null section, so point
+    them at None first. Without this, Section.delete() would CASCADE into
+    exams, routines and attendances and wipe them with the section.
     """
 
-    for relation in ("students", "omr_exams", "result_headers", "routines", "attendances"):
-        manager = getattr(batch, relation, None)
+    for relation in ("students", "school_exams", "result_headers", "routines", "attendances"):
+        manager = getattr(section, relation, None)
         if manager is None:
             continue
         try:
-            manager.update(batch=None)
+            manager.update(section=None)
         except Exception:
             continue
 
@@ -576,8 +576,8 @@ class FilterOptionsView(EnvelopeMixin, APIView):
             qs = qs.filter(is_active=is_active)
         return list(qs)
 
-    def _batches(self, is_active=None):
-        qs = Batch.objects.select_related("unit").all()
+    def _sections(self, is_active=None):
+        qs = Section.objects.select_related("unit").all()
         if is_active is not None:
             qs = qs.filter(is_active=is_active)
         return list(qs)
@@ -598,14 +598,14 @@ class FilterOptionsView(EnvelopeMixin, APIView):
         is_active = None if is_active_raw is None else (is_active_raw == "true")
         if category == "subject":
             data = [serialize_subject(s) for s in self._subjects(is_active)]
-        elif category == "batch":
-            data = [serialize_batch(b) for b in self._batches(is_active)]
+        elif category in ("section", "batch"):
+            data = [serialize_section(b) for b in self._sections(is_active)]
         elif category:
             data = [serialize_filter_option(f) for f in self._filters(category, is_active)]
         else:
             data = [serialize_filter_option(f) for f in self._filters(None, is_active)]
             data += [serialize_subject(s) for s in self._subjects(is_active)]
-            data += [serialize_batch(b) for b in self._batches(is_active)]
+            data += [serialize_section(b) for b in self._sections(is_active)]
         return ok(data, message="Filter options retrieved")
 
     def post(self, request):
@@ -616,7 +616,7 @@ class FilterOptionsView(EnvelopeMixin, APIView):
         payload = request.data
         category = str(payload.get("category") or "")
         is_subject = category == "subject"
-        is_batch = category == "batch"
+        is_section = category in ("section", "batch")
         now_active = payload.get("isActive") is not False
 
         if is_subject:
@@ -644,7 +644,7 @@ class FilterOptionsView(EnvelopeMixin, APIView):
             )
             return ok(serialize_subject(subject), message="Filter option created", status=201)
 
-        if is_batch:
+        if is_section:
             label = str(payload.get("label") or "").strip()
             unit_name = str(payload.get("unitName") or "").strip()
             if not label:
@@ -667,7 +667,7 @@ class FilterOptionsView(EnvelopeMixin, APIView):
                     },
                     status=http_status.HTTP_400_BAD_REQUEST,
                 )
-            clash = Batch.objects.filter(unit=unit, label=label).first()
+            clash = Section.objects.filter(unit=unit, label=label).first()
             if clash:
                 return Response(
                     {
@@ -677,12 +677,12 @@ class FilterOptionsView(EnvelopeMixin, APIView):
                     },
                     status=http_status.HTTP_400_BAD_REQUEST,
                 )
-            batch = Batch.objects.create(
+            section = Section.objects.create(
                 label=label,
                 unit=unit,
                 is_active=now_active,
             )
-            return ok(serialize_batch(batch), message="Batch created", status=201)
+            return ok(serialize_section(section), message="Section created", status=201)
 
         label = str(payload.get("label") or "").strip()
         value = str(payload.get("value") or label or "")
@@ -701,11 +701,11 @@ class FilterOptionsView(EnvelopeMixin, APIView):
         if not exempt and not self._filters_write_allowed(request):
             return self._filters_write_denied()
         payload = request.data
-        if public_id and public_id.startswith("fo_bat_"):
-            batch = Batch.objects.filter(public_id=public_id).first()
-            if not batch:
+        if public_id and (public_id.startswith("fo_bat_") or public_id.startswith("sec_")):
+            section = Section.objects.filter(public_id=public_id).first()
+            if not section:
                 return Response(
-                    {"success": False, "message": "Batch not found", "errors": {}},
+                    {"success": False, "message": "Section not found", "errors": {}},
                     status=http_status.HTTP_404_NOT_FOUND,
                 )
             if "label" in payload:
@@ -716,31 +716,31 @@ class FilterOptionsView(EnvelopeMixin, APIView):
                         status=http_status.HTTP_400_BAD_REQUEST,
                     )
                 clash = (
-                    Batch.objects.filter(unit=batch.unit, label=label)
-                    .exclude(pk=batch.pk)
+                    Section.objects.filter(unit=section.unit, label=label)
+                    .exclude(pk=section.pk)
                     .first()
                 )
                 if clash:
                     return Response(
                         {
                             "success": False,
-                            "message": f"'{label}' already exists under {batch.unit.label}.",
+                            "message": f"'{label}' already exists under {section.unit.label}.",
                             "errors": {},
                         },
                         status=http_status.HTTP_400_BAD_REQUEST,
                     )
-                batch.label = label
+                section.label = label
             if "unitName" in payload:
                 unit_name = str(payload.get("unitName") or "").strip()
-                if unit_name and unit_name != batch.unit.label:
-                    if batch_is_in_use(batch):
-                        usage = batch_usage(batch)
+                if unit_name and unit_name != section.unit.label:
+                    if section_is_in_use(section):
+                        usage = section_usage(section)
                         exams = usage.get("exams", 0) + usage.get("results", 0)
                         return Response(
                             {
                                 "success": False,
                                 "message": (
-                                    f"Cannot move this batch: it is used by {usage['students']} "
+                                    f"Cannot move this section: it is used by {usage['students']} "
                                     f"student(s) and {exams} exam(s)."
                                 ),
                                 "errors": {},
@@ -757,11 +757,11 @@ class FilterOptionsView(EnvelopeMixin, APIView):
                             },
                             status=http_status.HTTP_400_BAD_REQUEST,
                         )
-                    batch.unit = target
+                    section.unit = target
             if "isActive" in payload:
-                batch.is_active = payload["isActive"] is not False
-            batch.save()
-            return ok(serialize_batch(batch), message="Batch updated")
+                section.is_active = payload["isActive"] is not False
+            section.save()
+            return ok(serialize_section(section), message="Section updated")
         if public_id and public_id.startswith("fo_sub_"):
             item = Subject.objects.filter(public_id=public_id).first()
             if not item:
@@ -806,27 +806,27 @@ class FilterOptionsView(EnvelopeMixin, APIView):
         )
         if not exempt and not self._filters_write_allowed(request):
             return self._filters_write_denied()
-        if public_id and public_id.startswith("fo_bat_"):
-            batch = Batch.objects.filter(public_id=public_id).first()
-            if not batch:
+        if public_id and (public_id.startswith("fo_bat_") or public_id.startswith("sec_")):
+            section = Section.objects.filter(public_id=public_id).first()
+            if not section:
                 return Response(
-                    {"success": False, "message": "Batch not found", "errors": {}},
+                    {"success": False, "message": "Section not found", "errors": {}},
                     status=http_status.HTTP_404_NOT_FOUND,
                 )
-            if batch_is_in_use(batch):
+            if section_is_in_use(section):
                 if getattr(request.user, "is_superadmin", False):
                     # Super admin may force delete. Detach first so the
                     # CASCADE on Exam/Routine/Attendance never wipes those
-                    # rows with the batch; students/exams simply go batch-less.
-                    batch_detach_for_force_delete(batch)
+                    # rows with the section; students/exams simply go section-less.
+                    section_detach_for_force_delete(section)
                 else:
-                    usage = batch_usage(batch)
+                    usage = section_usage(section)
                     exams = usage.get("exams", 0) + usage.get("results", 0)
                     return Response(
                         {
                             "success": False,
                             "message": (
-                                f"Cannot delete this batch: it is used by {usage['students']} "
+                                f"Cannot delete this section: it is used by {usage['students']} "
                                 f"student(s) and {exams} exam(s). "
                                 "Deactivate it instead."
                             ),
@@ -834,8 +834,8 @@ class FilterOptionsView(EnvelopeMixin, APIView):
                         },
                         status=http_status.HTTP_400_BAD_REQUEST,
                     )
-            batch.delete()
-            return ok(None, message="Batch deleted")
+            section.delete()
+            return ok(None, message="Section deleted")
         if public_id and public_id.startswith("fo_sub_"):
             Subject.objects.filter(public_id=public_id).delete()
             return ok(None, message="Filter option deleted")
@@ -854,22 +854,22 @@ def unit_label_for(unit_id):
     return cls.label if cls else unit_id
 
 
-def batch_label_for(batch_id):
-    from academics.models import Batch
+def section_label_for(section_id):
+    from academics.models import Section
 
-    batch = Batch.objects.filter(public_id=batch_id).first()
-    return batch.label if batch else batch_id
+    section = Section.objects.filter(public_id=section_id).first()
+    return section.label if section else section_id
 
 
-def _attendance_group_label(unit_id, batch_id, batch_name=None):
-    """The class and batch a row of the attendance summary stands for.
+def _attendance_group_label(unit_id, section_id, section_name=None):
+    """The class and section a row of the attendance summary stands for.
 
-    "Class 9 — Batch A", and just "Class 9" where a batch was not marked against.
-    A batch number repeats across classes, so the class has to travel with it or
+    "Class 9 — Section A", and just "Class 9" where a section was not marked against.
+    A section letter repeats across classes, so the class has to travel with it or
     two identical rows mean nothing.
     """
     cls = unit_label_for(unit_id)
-    name = batch_name or (batch_label_for(batch_id) if batch_id else "")
+    name = section_name or (section_label_for(section_id) if section_id else "")
     return f"{cls} — {name}" if name else cls
 
 
@@ -881,9 +881,9 @@ def child_summary(student):
         "name": student.name,
         "guardianName": guardian.name if guardian else "",
         "unitId": student.unit.public_id if student.unit else "",
-        "batchId": student.batch.public_id if student.batch else "",
+        "sectionId": student.section.public_id if student.section else "",
         "unitName": unit_label_for(student.unit.public_id) if student.unit else "",
-        "batchName": batch_label_for(student.batch.public_id) if student.batch else "",
+        "sectionName": section_label_for(student.section.public_id) if student.section else "",
         "status": student.status,
     }
 
@@ -938,7 +938,7 @@ class ParentDashboardView(EnvelopeMixin, APIView):
 
         day_sequence = ["saturday", "sunday", "monday", "tuesday", "wednesday", "thursday", "friday"]
         routines = student.unit.routines.filter(
-            batch=student.batch, status="active"
+            section=student.section, status="active"
         ) if student.unit else []
         from academics.frontend_views import DAY_MAP, DAY_MAP_REV
 
@@ -973,19 +973,19 @@ class ParentDashboardView(EnvelopeMixin, APIView):
         upcoming_exams = []
         recent_results = []
         for r in my_exams:
-            entry = r.entries.filter(student=student).first()
-            if not entry:
+            entries = list(r.entries.filter(student=student).select_related("subject"))
+            if not entries:
                 continue
-            subject = r.subject or r.subject_name
-            item = {"examName": r.exam_name, "subject": subject, "examDate": r.exam_date.isoformat(),
-                    "fullMarks": float(r.total_marks), "passMarks": float(r.pass_marks)}
+            total_obtained = sum(float(e.marks_obtained or 0) for e in entries)
+            item = {"examName": r.name, "subject": entries[0].subject_name if entries else "", "examDate": r.exam_date.isoformat(),
+                    "fullMarks": float(r.full_marks), "passMarks": float(r.pass_marks)}
             if str(r.exam_date) >= today:
                 upcoming_exams.append(item)
             if r.status == Exam.Status.PUBLISHED:
                 recent_results.append({
-                    "examName": r.exam_name, "subject": subject, "examDate": r.exam_date.isoformat(),
-                    "marksObtained": float(entry.marks_obtained), "fullMarks": float(r.total_marks),
-                    "status": "approved", "remarks": entry.remarks,
+                    "examName": r.name, "subject": entries[0].subject_name if entries else "", "examDate": r.exam_date.isoformat(),
+                    "marksObtained": total_obtained, "fullMarks": float(r.full_marks),
+                    "status": "approved", "remarks": "",
                 })
         upcoming_exams.sort(key=lambda x: x["examDate"])
         upcoming_exams = upcoming_exams[:3]
@@ -1123,10 +1123,10 @@ class ReportsOverviewView(EnvelopeMixin, APIView):
             month_labels.append({"key": key, "label": MONTH_LABELS[month - 1]})
 
         payments_qs = Payment.objects.all()
-        revenue_by_month = []
+        collected_by_month = []
         for label in month_labels:
             amount = payments_qs.filter(payment_date__startswith=label["key"]).aggregate(s=Sum("paid"))["s"] or 0
-            revenue_by_month.append({"month": label["key"], "label": label["label"], "amount": round(float(amount))})
+            collected_by_month.append({"month": label["key"], "label": label["label"], "amount": round(float(amount))})
 
         six_month_keys = {m["key"] for m in month_labels}
         fee_totals = {}
@@ -1136,17 +1136,17 @@ class ReportsOverviewView(EnvelopeMixin, APIView):
                 key = p.fee_type or "other"
                 fee_totals[key] = fee_totals.get(key, 0) + float(p.paid)
                 fee_counts[key] = fee_counts.get(key, 0) + 1
-        revenue_by_fee_type = [
+        collected_by_fee_type = [
             {"feeType": key, "amount": round(value), "count": fee_counts.get(key, 0)}
             for key, value in fee_totals.items()
         ]
-        revenue_by_fee_type.sort(key=lambda x: x["amount"], reverse=True)
+        collected_by_fee_type.sort(key=lambda x: x["amount"], reverse=True)
 
         finance = {
             "collected": round(float(payments_qs.aggregate(s=Sum("paid"))["s"] or 0)),
             "due": round(float(payments_qs.aggregate(s=Sum("due"))["s"] or 0)),
             "outstandingCount": payments_qs.filter(due__gt=0).count(),
-            "byFeeType": revenue_by_fee_type,
+            "byFeeType": collected_by_fee_type,
         }
 
         unit_ids = list(
@@ -1154,29 +1154,29 @@ class ReportsOverviewView(EnvelopeMixin, APIView):
         )
         unit_ids = [c for c in unit_ids if c]
 
-        # Attendance is marked per batch, not per class: a teacher takes the roll
-        # of one batch on one day. So the summary is built the way the marking is
-        # done — one line per batch — because a single class-wide number averages
-        # away the batch that has been empty all term behind the ones that are
-        # full, and that batch is exactly the one somebody needs to see.
+        # Attendance is marked per section, not per class: a teacher takes the roll
+        # of one section on one day. So the summary is built the way the marking is
+        # done — one line per section — because a single class-wide number averages
+        # away the section that has been empty all term behind the ones that are
+        # full, and that section is exactly the one somebody needs to see.
         attendance_rate = []
         seen = set()
-        for unit_id, batch_id, label in (
+        for unit_id, section_id, label in (
             StudentAttendance.objects.values_list(
-                "unit__public_id", "batch__public_id", "batch__label"
+                "unit__public_id", "section__public_id", "section__label"
             )
-            .order_by("unit__public_id", "batch__label")
+            .order_by("unit__public_id", "section__label")
             .distinct()
         ):
             if not unit_id:
                 continue
-            key = (unit_id, batch_id)
+            key = (unit_id, section_id)
             if key in seen:
                 continue
             seen.add(key)
             records = StudentAttendance.objects.filter(unit__public_id=unit_id)
-            if batch_id:
-                records = records.filter(batch__public_id=batch_id)
+            if section_id:
+                records = records.filter(section__public_id=section_id)
             # Leave and holiday are days the student was not expected in the
             # classroom, so counting them as absences would report a class worse
             # than it is. They are kept out of the denominator entirely.
@@ -1186,10 +1186,10 @@ class ReportsOverviewView(EnvelopeMixin, APIView):
                 attendance_rate.append(
                     {
                         "unitId": unit_id,
-                        "batchId": batch_id or "",
+                        "sectionId": section_id or "",
                         "classLabel": unit_label_for(unit_id),
-                        "batchLabel": batch_id or "",
-                        "groupLabel": _attendance_group_label(unit_id, batch_id, label),
+                        "sectionLabel": section_id or "",
+                        "groupLabel": _attendance_group_label(unit_id, section_id, label),
                         "percentage": 0,
                         "markedDays": 0,
                         "presentDays": 0,
@@ -1200,10 +1200,10 @@ class ReportsOverviewView(EnvelopeMixin, APIView):
             attendance_rate.append(
                 {
                     "unitId": unit_id,
-                    "batchId": batch_id or "",
+                    "sectionId": section_id or "",
                     "classLabel": unit_label_for(unit_id),
-                    "batchLabel": batch_id or "",
-                    "groupLabel": _attendance_group_label(unit_id, batch_id, label),
+                    "sectionLabel": section_id or "",
+                    "groupLabel": _attendance_group_label(unit_id, section_id, label),
                     "percentage": round((present / total) * 100),
                     "markedDays": total,
                     "presentDays": present,
@@ -1223,7 +1223,7 @@ class ReportsOverviewView(EnvelopeMixin, APIView):
             for result in exams:
                 exam_count += 1
                 pass_marks = float(result.pass_marks) or 0
-                full_marks = float(result.total_marks) or 0
+                full_marks = float(result.full_marks) or 0
                 for entry in result.entries.all():
                     marks = float(entry.marks_obtained) or 0
                     total += 1
@@ -1239,7 +1239,7 @@ class ReportsOverviewView(EnvelopeMixin, APIView):
         students_total = Student.objects.count()
         active_students = Student.objects.filter(status="active").count()
         active_teachers = Teacher.objects.filter(status="active").count()
-        revenue_this_month = revenue_by_month[-1]["amount"] if revenue_by_month else 0
+        collected_this_month = collected_by_month[-1]["amount"] if collected_by_month else 0
         present_today = StudentAttendance.objects.filter(
             date=now.isoformat(), status__in=["present", "late"]
         ).count()
@@ -1260,9 +1260,13 @@ class ReportsOverviewView(EnvelopeMixin, APIView):
                     "students": students_total,
                     "activeStudents": active_students,
                     "activeTeachers": active_teachers,
-                    "revenueThisMonth": revenue_this_month,
+                    "collectedThisMonth": collected_this_month,
+                    # Deprecated alias — frontend renamed revenue → collected.
+                    "revenueThisMonth": collected_this_month,
                 },
-                "revenueByMonth": revenue_by_month,
+                "collectedByMonth": collected_by_month,
+                # Deprecated alias.
+                "revenueByMonth": collected_by_month,
                 "attendanceRate": attendance_rate,
                 "passRateByClass": pass_rate_by_unit,
                 "finance": finance,

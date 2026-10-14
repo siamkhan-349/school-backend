@@ -14,7 +14,7 @@ from django.test import TestCase
 from rest_framework.test import APIClient
 
 from accounts.models import User
-from academics.models import Batch, Unit
+from academics.models import Section, Unit
 from core.models import Module, Subscription
 from finance.models import Payment
 from students.models import Student
@@ -47,9 +47,9 @@ class PaymentListTests(TestCase):
         self.client.force_authenticate(self.admin)
 
         unit = Unit.objects.create(label="Class 9", public_id="cls_9")
-        batch = Batch.objects.create(label="Batch 1", unit=unit)
-        self.asha = Student.objects.create(name="Asha", unit=unit, batch=batch, roll=1)
-        self.rahim = Student.objects.create(name="Rahim", unit=unit, batch=batch, roll=2)
+        section = Section.objects.create(label="Section 1", unit=unit)
+        self.asha = Student.objects.create(name="Asha", unit=unit, section=section, roll=1)
+        self.rahim = Student.objects.create(name="Rahim", unit=unit, section=section, roll=2)
         self.pay(self.asha, "RCP-1", 1500)
         self.pay(self.rahim, "RCP-2", 2500)
 
@@ -79,7 +79,7 @@ class PaymentListTests(TestCase):
 
     def test_a_student_who_has_paid_nothing_is_given_an_empty_history(self):
         third = Student.objects.create(
-            name="Chhobi", unit=self.asha.unit, batch=self.asha.batch, roll=3
+            name="Chhobi", unit=self.asha.unit, section=self.asha.section, roll=3
         )
 
         response = self.client.get("/payments", {"studentId": str(third.pk)})

@@ -168,7 +168,7 @@ def apply_payment_filters(qs, params):
     if params.get("unitId"):
         qs = qs.filter(student__unit__public_id=params["unitId"])
     if params.get("batchId"):
-        qs = qs.filter(student__batch__public_id=params["batchId"])
+        qs = qs.filter(student__section__public_id=params["batchId"])
     if params.get("from"):
         qs = qs.filter(payment_date__gte=params["from"])
     if params.get("to"):
@@ -320,7 +320,7 @@ class PaymentViewSet(EnvelopeMixin, ModelViewSet):
         from students.frontend_views import StudentFrontSerializer
 
         rows = (
-            Student.objects.select_related("unit", "batch", "guardian")
+            Student.objects.select_related("unit", "section", "guardian")
             .prefetch_related("studentsubjects__subject", "fee_breakdown")
             .filter(due_amount__gt=0)
             .order_by("-due_amount")
@@ -1424,6 +1424,21 @@ class LedgerHeadViewSet(EnvelopeMixin, ModelViewSet):
             status=201,
         )
 
+    def destroy(self, request, *args, **kwargs):
+        try:
+            head = LedgerHead.objects.get(pk=kwargs.get("pk"))
+        except (LedgerHead.DoesNotExist, ValueError):
+            return error("Head not found.", status=404)
+        if LedgerTransaction.objects.filter(head=head.name).exists():
+            head.is_active = False
+            head.save(update_fields=["is_active"])
+            return ok(
+                {"id": head.pk, "name": head.name, "kind": head.kind},
+                message="Head has entries — hidden from new lists.",
+            )
+        head.delete()
+        return ok(None, message="Head deleted")
+
 
 class LedgerViewSet(EnvelopeMixin, ModelViewSet):
     queryset = LedgerTransaction.objects.order_by("-date", "-id")
@@ -1457,16 +1472,31 @@ class LedgerViewSet(EnvelopeMixin, ModelViewSet):
     def summary(self, request):
         params = alias_params(request.query_params)
         qs = self.queryset.all()
-        if params.get("from"):
-            qs = qs.filter(date__gte=params["from"][:10])
-        if params.get("to"):
-            qs = qs.filter(date__lte=params["to"][:10])
+        from_date = (params.get("from") or "")[:10]
+        to_date = (params.get("to") or "")[:10]
+        if from_date:
+            qs = qs.filter(date__gte=from_date)
+        if to_date:
+            qs = qs.filter(date__lte=to_date)
         total_in = float(
             qs.filter(kind="income").aggregate(s=Sum("amount"))["s"] or 0
         )
         total_out = float(
             qs.filter(kind="expense").aggregate(s=Sum("amount"))["s"] or 0
         )
+        # Opening = everything before the period (carry-forward).
+        # Closing = opening + period income - period expense.
+        opening_in = opening_out = 0.0
+        if from_date:
+            prior = self.queryset.filter(date__lt=from_date)
+            opening_in = float(
+                prior.filter(kind="income").aggregate(s=Sum("amount"))["s"] or 0
+            )
+            opening_out = float(
+                prior.filter(kind="expense").aggregate(s=Sum("amount"))["s"] or 0
+            )
+        opening_balance = round(opening_in - opening_out, 2)
+        closing_balance = round(opening_balance + total_in - total_out, 2)
         by_head = [
             {
                 "head": r["head"],
@@ -1495,7 +1525,9 @@ class LedgerViewSet(EnvelopeMixin, ModelViewSet):
             {
                 "totalIn": total_in,
                 "totalOut": total_out,
-                "balance": round(total_in - total_out, 2),
+                "balance": closing_balance,
+                "openingBalance": opening_balance,
+                "closingBalance": closing_balance,
                 "count": qs.count(),
                 "byHead": by_head,
                 "byMonth": list(reversed(by_month)),

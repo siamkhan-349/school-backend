@@ -66,7 +66,7 @@ DESCRIPTIONS = {
     "auth-refresh": 'POST {refresh} → rotated {access, refresh, user}',
     "auth-logout": "POST {refresh} → blacklist refresh (needs Bearer access)",
     "auth-me": "GET → signed-in user profile",
-    "student-list": "GET list (filters: q, classroom, batch, status) / POST create (nested guardian + subjects)",
+        "student-list": "GET list (filters: q, classroom, section, status) / POST create (nested guardian + subjects)",
     "student-detail": "Student by id — GET / PUT / PATCH / DELETE",
     "student-student-attendance": "GET history (?from, ?to) / POST {date, status} mark",
     "student-student-attendance-summary": "GET counts by status in range",

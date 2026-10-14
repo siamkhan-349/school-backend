@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import Batch, Department, Unit, Routine, Subject
+from .models import Section, Department, Unit, Routine, Subject
 
 
 @admin.register(Unit)
@@ -16,8 +16,8 @@ class DepartmentAdmin(admin.ModelAdmin):
     search_fields = ("label", "public_id")
 
 
-@admin.register(Batch)
-class BatchAdmin(admin.ModelAdmin):
+@admin.register(Section)
+class SectionAdmin(admin.ModelAdmin):
     list_display = ("label", "unit", "public_id")
     list_filter = ("unit",)
     search_fields = ("label", "public_id")
@@ -32,6 +32,6 @@ class SubjectAdmin(admin.ModelAdmin):
 
 @admin.register(Routine)
 class RoutineAdmin(admin.ModelAdmin):
-    list_display = ("title", "subject", "unit", "batch", "teacher", "day", "start_time", "end_time", "room", "routine_type", "status")
+    list_display = ("title", "subject", "unit", "section", "teacher", "day", "start_time", "end_time", "room", "routine_type", "status")
     list_filter = ("day", "routine_type", "status", "unit")
     search_fields = ("title", "subject__label", "teacher__name", "room")

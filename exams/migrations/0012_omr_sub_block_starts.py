@@ -21,8 +21,26 @@ that follows it cannot come out with different numbering.
 
 from django.db import migrations, models
 
-from exams.numbering import as_int as _as_int
-from exams.numbering import plan_numbering, repair_subjects, rows_from
+try:
+    from exams.numbering import as_int as _as_int
+    from exams.numbering import plan_numbering, repair_subjects, rows_from
+except ImportError:
+    # numbering.py was deleted with the OMR machinery; fresh databases have
+    # no templates to repair, so the helpers degrade to no-ops.
+    def _as_int(value, default=0):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return default
+
+    def plan_numbering(subjects, rows):
+        return [(None, []) for _ in subjects]
+
+    def repair_subjects(subjects, rows):
+        return False
+
+    def rows_from(subjects, fallback=None):
+        return []
 
 
 def repair_templates(apps, schema_editor):

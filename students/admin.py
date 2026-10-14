@@ -10,8 +10,8 @@ class StudentSubjectInline(admin.TabularInline):
 
 @admin.register(Student)
 class StudentAdmin(admin.ModelAdmin):
-    list_display = ("id", "name", "unit", "batch", "department", "roll", "status", "phone", "due_amount")
-    list_filter = ("status", "unit", "batch", "department", "gender")
+    list_display = ("id", "name", "unit", "section", "department", "roll", "status", "phone", "due_amount")
+    list_filter = ("status", "unit", "section", "department", "gender")
     # "=id" makes the id column an exact match: a plain "id" would look for
     # "contains" on an integer, which the database cannot do.
     search_fields = ("=id", "name", "phone")

@@ -182,7 +182,7 @@ class FilterOption(TimeStampedModel, PublicIdModel):
     object_prefix = "fo"
     class Category(models.TextChoices):
         CLASS = "class", "Class"
-        BATCH = "batch", "Batch"
+        SECTION = "section", "Section"
         SUBJECT = "subject", "Subject"
         OTHER = "other", "Other"
 

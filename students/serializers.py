@@ -1,6 +1,6 @@
 from rest_framework import serializers
 
-from academics.models import Batch, Unit, Subject
+from academics.models import Section, Unit, Subject
 from finance.models import Payment
 
 from .models import Guardian, Student, StudentSubject
@@ -12,9 +12,9 @@ class UnitBriefSerializer(serializers.ModelSerializer):
         fields = ("public_id", "label")
 
 
-class BatchBriefSerializer(serializers.ModelSerializer):
+class SectionBriefSerializer(serializers.ModelSerializer):
     class Meta:
-        model = Batch
+        model = Section
         fields = ("public_id", "label")
 
 
@@ -76,11 +76,11 @@ class StudentSerializer(serializers.ModelSerializer):
         queryset=Unit.objects.all(),
         write_only=True,
     )
-    batch = BatchBriefSerializer(read_only=True)
-    batch_id = serializers.SlugRelatedField(
-        source="batch",
+    section = SectionBriefSerializer(read_only=True)
+    section_id = serializers.SlugRelatedField(
+        source="section",
         slug_field="public_id",
-        queryset=Batch.objects.all(),
+        queryset=Section.objects.all(),
         write_only=True,
         required=False,
         allow_null=True,
@@ -105,8 +105,8 @@ class StudentSerializer(serializers.ModelSerializer):
             "roll",
             "unit",
             "unit_id",
-            "batch",
-            "batch_id",
+            "section",
+            "section_id",
             "institute_name",
             "admission_date",
             "status",

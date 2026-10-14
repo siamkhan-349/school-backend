@@ -24,8 +24,8 @@ class StudentAttendance(TimeStampedModel, PublicIdModel):
         related_name="attendances",
         db_index=True,
     )
-    batch = models.ForeignKey(
-        "academics.Batch",
+    section = models.ForeignKey(
+        "academics.Section",
         on_delete=models.CASCADE,
         null=True,
         blank=True,
@@ -42,13 +42,13 @@ class StudentAttendance(TimeStampedModel, PublicIdModel):
         ordering = ("date",)
         constraints = [
             models.UniqueConstraint(
-                fields=("student", "unit", "batch", "date"),
+                fields=("student", "unit", "section", "date"),
                 name="unique_student_attendance",
             )
         ]
         indexes = [
             models.Index(
-                fields=("unit", "batch", "date"),
+                fields=("unit", "section", "date"),
                 name="idx_student_attendance_sheet",
             ),
         ]

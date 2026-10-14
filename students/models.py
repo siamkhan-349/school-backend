@@ -59,8 +59,8 @@ class Student(TimeStampedModel, StatusModel):
         related_name="students",
         db_index=True,
     )
-    batch = models.ForeignKey(
-        "academics.Batch",
+    section = models.ForeignKey(
+        "academics.Section",
         on_delete=models.SET_NULL,
         null=True,
         blank=True,
@@ -85,15 +85,15 @@ class Student(TimeStampedModel, StatusModel):
     due_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
 
     class Meta:
-        ordering = ("unit", "batch", "roll")
+        ordering = ("unit", "section", "roll")
         constraints = [
             models.UniqueConstraint(
-                fields=("unit", "batch", "roll"),
+                fields=("unit", "section", "roll"),
                 name="unique_student_roll",
             )
         ]
         indexes = [
-            models.Index(fields=("unit", "batch"), name="idx_student_class_batch"),
+            models.Index(fields=("unit", "section"), name="idx_student_class_section"),
         ]
 
     def __str__(self):

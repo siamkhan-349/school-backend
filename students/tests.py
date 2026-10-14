@@ -12,7 +12,7 @@ from django.test import TestCase
 from rest_framework.test import APIClient
 
 from accounts.models import User
-from academics.models import Batch, Subject, Unit
+from academics.models import Section, Subject, Unit
 from core.models import Module, Subscription
 from students.models import Guardian, Student
 
@@ -38,16 +38,16 @@ class BulkStudentTestsBase(TestCase):
         # Unit.public_id is a plain unique column rather than a generated one, so
         # the seed data has to carry it and so does every fixture.
         self.unit = Unit.objects.create(label="Class 9", public_id="cls_9")
-        self.batch = Batch.objects.create(label="Batch 1", unit=self.unit)
+        self.section = Section.objects.create(label="Section 1", unit=self.unit)
         self.other_unit = Unit.objects.create(label="Class 8", public_id="cls_8")
-        self.other_batch = Batch.objects.create(label="Batch 1", unit=self.other_unit)
+        self.other_section = Section.objects.create(label="Section 1", unit=self.other_unit)
 
-    def make_student(self, name, unit=None, batch=None, roll=None, status="active"):
+    def make_student(self, name, unit=None, section=None, roll=None, status="active"):
         return Student.objects.create(
             name=name,
             roll=roll,
             unit=unit or self.unit,
-            batch=batch if batch is not None else self.batch,
+            section=section if section is not None else self.section,
             status=status,
         )
 
@@ -78,7 +78,7 @@ class BulkStatusTests(BulkStudentTestsBase):
     def test_marks_a_whole_class_from_the_unit(self):
         self.make_student("Asha", roll=1)
         self.make_student("Rahim", roll=2)
-        elsewhere = self.make_student("Karim", unit=self.other_unit, batch=self.other_batch)
+        elsewhere = self.make_student("Karim", unit=self.other_unit, section=self.other_section)
 
         response = self.client.post(
             "/students/bulk-status",
@@ -93,18 +93,18 @@ class BulkStatusTests(BulkStudentTestsBase):
         elsewhere.refresh_from_db()
         self.assertEqual(elsewhere.status, Student.Status.ACTIVE)
 
-    def test_narrows_a_class_to_one_batch(self):
-        """Class 9's other batch must not change when only Batch 1 is named."""
-        second_batch = Batch.objects.create(label="Batch 2", unit=self.unit)
+    def test_narrows_a_class_to_one_section(self):
+        """Class 9's other section must not change when only Section 1 is named."""
+        second_section = Section.objects.create(label="Section 2", unit=self.unit)
         in_first = self.make_student("Asha", roll=1)
-        in_second = self.make_student("Rahim", batch=second_batch, roll=1)
+        in_second = self.make_student("Rahim", section=second_section, roll=1)
 
         response = self.client.post(
             "/students/bulk-status",
             {
                 "status": "inactive",
                 "unitId": self.unit.public_id,
-                "batchId": self.batch.public_id,
+                "batchId": self.section.public_id,
             },
             format="json",
         )
@@ -184,9 +184,9 @@ class BulkImportTests(BulkStudentTestsBase):
             {
                 "records": [
                     {"name": "Asha", "roll": 1, "unitId": self.unit.public_id,
-                     "batchId": self.batch.public_id},
+                     "batchId": self.section.public_id},
                     {"name": "Rahim", "roll": 2, "unitId": self.unit.public_id,
-                     "batchId": self.batch.public_id},
+                     "batchId": self.section.public_id},
                 ]
             },
             format="json",
@@ -245,19 +245,19 @@ class BulkImportTests(BulkStudentTestsBase):
         self.assertEqual(response.data["data"]["errors"][0]["row"], 1)
         self.assertEqual(Student.objects.count(), 0)
 
-    def test_a_batch_from_another_class_is_refused(self):
+    def test_a_section_from_another_class_is_refused(self):
         response = self.client.post(
             "/students/bulk",
             {
                 "records": [
                     {"name": "Asha", "unitId": self.unit.public_id,
-                     "batchId": self.other_batch.public_id},
+                     "batchId": self.other_section.public_id},
                 ]
             },
             format="json",
         )
 
-        self.assertEqual(response.data["data"]["errors"][0]["message"], "Batch does not belong to this class.")
+        self.assertEqual(response.data["data"]["errors"][0]["message"], "Section does not belong to this class.")
 
     def test_a_guardian_is_saved_with_the_student(self):
         self.client.post(

@@ -13,7 +13,6 @@ from core.api import EnvelopeMixin, as_datetime_iso, ok
 from .models import SmsBalance, SmsMessage, SmsTemplate
 from .phone import guardian_phone
 from .render import derive_variables, render_body
-from .result_sms import blocks_send
 
 
 class SmsTemplateFrontSerializer(serializers.Serializer):
@@ -260,17 +259,6 @@ class SmsSendBaseView(EnvelopeMixin, APIView):
             if not exam:
                 return Response(
                     {"success": False, "message": "Exam not found", "errors": {}},
-                    status=HTTP_400_BAD_REQUEST,
-                )
-            # A message that names an exam is a result message, so it is held to
-            # the same rule the automatic mode is: whatever this institute has
-            # chosen about results going out is checked here, at the API, not
-            # only on the page. A rule the page enforces and the API does not is
-            # a rule nobody has to keep.
-            blocked = blocks_send(exam)
-            if blocked:
-                return Response(
-                    {"success": False, "message": blocked, "errors": {}},
                     status=HTTP_400_BAD_REQUEST,
                 )
         created = []

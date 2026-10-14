@@ -12,42 +12,115 @@ from core.api import EnvelopeMixin, EnvelopePagination, as_date_iso, ok
 from core.school import alias_params, error, grade_from_marks
 from students.models import Student
 
-from .models import SchoolExam, SchoolResultEntry
+from .models import ExamSubject, Exam, ResultEntry
+
+
+def serialize_subject(s):
+    return {
+        "id": str(s.pk),
+        "name": s.name,
+        "fullMarks": float(s.full_marks or 0),
+        "passMarks": float(s.pass_marks or 0),
+        "cqFull": float(s.cq_full or 0),
+        "cqPass": float(s.cq_pass or 0),
+        "mcqFull": float(s.mcq_full or 0),
+        "mcqPass": float(s.mcq_pass or 0),
+        "passRule": s.pass_rule,
+        "hasSplit": s.has_split,
+    }
 
 
 def serialize_exam(exam):
+    subjects = [serialize_subject(s) for s in exam.subjects.all()]
     return {
         "id": str(exam.pk),
         "name": exam.name,
         "examDate": as_date_iso(exam.exam_date),
         "classId": exam.unit.public_id if exam.unit else "",
-        "sectionId": exam.batch.public_id if exam.batch else None,
+        "sectionId": exam.section.public_id if exam.section else None,
+        "departmentId": exam.department.public_id if exam.department else None,
         "fullMarks": float(exam.full_marks or 0),
         "passMarks": float(exam.pass_marks or 0),
         "status": exam.status,
+        "subjects": subjects,
     }
 
 
-def serialize_entry(exam, student, saved=None):
-    marks = float(saved.marks_obtained) if saved else 0
-    return {
-        "id": str(saved.pk) if saved else f"new_{student.pk}",
-        "examId": str(exam.pk),
-        "studentId": str(student.pk),
-        "studentName": saved.student_name if saved and saved.student_name else student.name,
-        "marksObtained": marks,
-        "grade": grade_from_marks(marks, float(exam.full_marks or 0)),
-        "entered": saved is not None,
-    }
+def subject_pass(subject, cq, mcq):
+    """One subject pass/fail. Zero bars auto-pass (that part isn't examined)."""
+    total = (cq or 0) + (mcq or 0)
+    full = float(subject.full_marks or 0)
+    if full <= 0:
+        return True
+    if not subject.has_split:
+        return total >= float(subject.pass_marks or 0)
+    if subject.pass_rule == ExamSubject.PassRule.COMBINE:
+        return total >= float(subject.pass_marks or 0)
+    cq_ok = float(subject.cq_full or 0) <= 0 or (cq or 0) >= float(subject.cq_pass or 0)
+    mcq_ok = float(subject.mcq_full or 0) <= 0 or (mcq or 0) >= float(subject.mcq_pass or 0)
+    return bool(cq_ok and mcq_ok and total >= float(subject.pass_marks or 0))
+
+
+def _clean_subjects(raw):
+    """Validated subject list or an error message. Never half-saves."""
+    if not isinstance(raw, list) or not raw:
+        return None, "At least one subject is required."
+    seen = set()
+    out = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        if not name or name.lower() in seen:
+            continue
+        seen.add(name.lower())
+        try:
+            full = float(item.get("fullMarks") or 0)
+            passed = float(item.get("passMarks") or 0)
+            cq_full = float(item.get("cqFull") or 0)
+            cq_pass = float(item.get("cqPass") or 0)
+            mcq_full = float(item.get("mcqFull") or 0)
+            mcq_pass = float(item.get("mcqPass") or 0)
+        except (TypeError, ValueError):
+            return None, f"Marks must be numbers ({name})."
+        if full <= 0:
+            return None, f"Full marks must be above 0 ({name})."
+        if not 0 <= passed <= full:
+            return None, f"Pass marks must sit inside full marks ({name})."
+        if cq_full + mcq_full > 0 and abs((cq_full + mcq_full) - full) > 0.001:
+            return None, f"CQ + MCQ must equal full marks ({name})."
+        for bar, top in ((cq_pass, cq_full), (mcq_pass, mcq_full)):
+            if not 0 <= bar <= top:
+                return None, f"CQ/MCQ pass must sit inside its part ({name})."
+        rule = str(item.get("passRule") or "separate").strip().lower()
+        if rule not in ("separate", "combine"):
+            return None, f"Pass rule must be separate or combine ({name})."
+        out.append({
+            "name": name, "full_marks": full, "pass_marks": passed,
+            "cq_full": cq_full, "cq_pass": cq_pass,
+            "mcq_full": mcq_full, "mcq_pass": mcq_pass,
+            "pass_rule": rule,
+        })
+    if not out:
+        return None, "At least one subject is required."
+    return out, None
+
+
+def _rollup(exam):
+    """Exam totals always equal their subjects — never hand-edited."""
+    subs = list(exam.subjects.all())
+    exam.full_marks = round(sum(float(s.full_marks or 0) for s in subs), 2)
+    exam.pass_marks = round(sum(float(s.pass_marks or 0) for s in subs), 2)
+    exam.save(update_fields=["full_marks", "pass_marks"])
 
 
 class SchoolResultViewSet(EnvelopeMixin, ModelViewSet):
-    queryset = SchoolExam.objects.select_related("unit", "batch").all()
+    queryset = Exam.objects.select_related("unit", "section", "department").all()
     pagination_class = EnvelopePagination
     lookup_field = "pk"
 
     def get_queryset(self):
-        from academics.models import Batch, Unit
+        from academics.models import Department, Section, Unit
 
         qs = self.queryset.all()
         params = alias_params(self.request.query_params)
@@ -57,10 +130,14 @@ class SchoolResultViewSet(EnvelopeMixin, ModelViewSet):
         if unit_id:
             unit = Unit.objects.filter(public_id=unit_id).first()
             qs = qs.filter(unit=unit) if unit else qs.none()
-        batch_id = params.get("batchId")
-        if batch_id:
-            batch = Batch.objects.filter(public_id=batch_id).first()
-            qs = qs.filter(batch=batch) if batch else qs.none()
+        section_id = params.get("sectionId") or params.get("batchId")
+        if section_id:
+            section = Section.objects.filter(public_id=section_id).first()
+            qs = qs.filter(section=section) if section else qs.none()
+        department_id = params.get("departmentId")
+        if department_id:
+            department = Department.objects.filter(public_id=department_id).first()
+            qs = qs.filter(department=department) if department else qs.none()
         if params.get("status"):
             qs = qs.filter(status=params["status"])
         return qs.order_by("-exam_date", "-pk")
@@ -76,29 +153,38 @@ class SchoolResultViewSet(EnvelopeMixin, ModelViewSet):
         return ok(serialize_exam(self.get_object()), message="Exam fetched")
 
     def create(self, request, *args, **kwargs):
-        from core.school import resolve_unit_batch
+        from academics.models import Department
+        from core.school import resolve_unit_section
 
         payload = alias_params(request.data)
         name = str(payload.get("name") or "").strip()
         if not name:
             return error("Exam name is required.")
-        unit, batch, scope_error = resolve_unit_batch(payload)
+        unit, section, scope_error = resolve_unit_section(payload)
         if scope_error:
             return error(scope_error)
-        try:
-            full_marks = float(payload.get("fullMarks") or 100)
-            pass_marks = float(payload.get("passMarks") or 33)
-        except (TypeError, ValueError):
-            return error("Marks must be numbers.")
-        exam = SchoolExam.objects.create(
+        department = None
+        department_id = str(payload.get("departmentId") or "").strip()
+        if department_id:
+            department = Department.objects.filter(public_id=department_id).first()
+            if not department:
+                return error("Department not found.")
+            if department.unit_id != unit.id:
+                return error("Department does not belong to this class.")
+        subjects, err = _clean_subjects(payload.get("subjects"))
+        if err:
+            return error(err)
+        exam = Exam.objects.create(
             name=name,
             exam_date=payload.get("examDate"),
             unit=unit,
-            batch=batch,
-            full_marks=full_marks,
-            pass_marks=pass_marks,
-            status=SchoolExam.Status.DRAFT,
+            section=section,
+            department=department,
+            status=Exam.Status.DRAFT,
         )
+        for s in subjects:
+            ExamSubject.objects.create(exam=exam, **s)
+        _rollup(exam)
         return ok(serialize_exam(exam), message="Exam created", status=201)
 
     def update(self, request, *args, **kwargs):
@@ -106,20 +192,39 @@ class SchoolResultViewSet(EnvelopeMixin, ModelViewSet):
         payload = alias_params(request.data) if isinstance(request.data, dict) else dict(request.data)
         if payload.get("status") and len(payload) == 1:
             status_value = str(payload["status"])
-            valid = {value for value, _ in SchoolExam.Status.choices}
+            valid = {value for value, _ in Exam.Status.choices}
             if status_value not in valid:
                 return error("Invalid status.")
             exam.status = status_value
             exam.save(update_fields=["status"])
             message = "Result published" if status_value == "published" else "Exam updated"
             return ok(serialize_exam(exam), message=message)
-        for key, attr in (("name", "name"), ("examDate", "exam_date"),
-                          ("fullMarks", "full_marks"), ("passMarks", "pass_marks")):
+        if exam.status == Exam.Status.PUBLISHED:
+            return error("Published results cannot be changed. Unpublish first.")
+        for key, attr in (("name", "name"), ("examDate", "exam_date")):
             if key in payload and payload[key] not in (None, ""):
                 setattr(exam, attr, payload[key])
         if "status" in payload:
             exam.status = payload["status"]
+        if "subjects" in payload:
+            subjects, err = _clean_subjects(payload.get("subjects"))
+            if err:
+                return error(err)
+            # Match by name so existing marks survive a rename-free edit;
+            # only truly removed subjects (and their marks) go away.
+            wanted = {s["name"].lower(): s for s in subjects}
+            for old in list(exam.subjects.all()):
+                if old.name.lower() not in wanted:
+                    old.delete()
+                else:
+                    row = wanted.pop(old.name.lower())
+                    for k, v in row.items():
+                        setattr(old, k, v)
+                    old.save()
+            for s in wanted.values():
+                ExamSubject.objects.create(exam=exam, **s)
         exam.save()
+        _rollup(exam)
         return ok(serialize_exam(exam), message="Exam updated")
 
     def destroy(self, request, *args, **kwargs):
@@ -131,17 +236,44 @@ class SchoolResultViewSet(EnvelopeMixin, ModelViewSet):
         exam = self.get_object()
         if request.method == "GET":
             roster = Student.objects.filter(unit=exam.unit)
-            if exam.batch is not None:
-                roster = roster.filter(batch=exam.batch)
+            if exam.section is not None:
+                roster = roster.filter(section=exam.section)
+            if exam.department is not None:
+                roster = roster.filter(department=exam.department)
             roster = roster.order_by("roll", "name")
-            saved = {e.student_id: e for e in exam.entries.select_related("student")}
-            rows = [serialize_entry(exam, s, saved.get(s.pk)) for s in roster]
+            subjects = list(exam.subjects.all())
+            by_student = {}
+            for m in exam.entries.select_related("student", "subject"):
+                by_student.setdefault(m.student_id, {})[m.subject_id] = m
+            rows = []
+            for s in roster:
+                marks = by_student.get(s.pk, {})
+                rows.append({
+                    "studentId": str(s.pk),
+                    "studentName": s.name,
+                    "subjects": [
+                        {
+                            "subjectId": str(sub.pk),
+                            "name": sub.name,
+                            "cq": float((marks.get(sub.pk).cq_marks if marks.get(sub.pk) else 0) or 0),
+                            "mcq": float((marks.get(sub.pk).mcq_marks if marks.get(sub.pk) else 0) or 0),
+                            "total": float((marks.get(sub.pk).marks_obtained if marks.get(sub.pk) else 0) or 0),
+                            "absent": bool(marks.get(sub.pk).absent) if marks.get(sub.pk) else False,
+                            "entered": sub.pk in marks,
+                        }
+                        for sub in subjects
+                    ],
+                })
             return ok(rows, message="Results fetched")
+        if exam.status == Exam.Status.PUBLISHED:
+            return error("Published results cannot be changed. Unpublish first.")
         rows = (request.data or {}).get("entries") if isinstance(request.data, dict) else None
         if rows is None:
             rows = []
         if not isinstance(rows, list):
             return error("Expected a list of result entries.")
+        subjects = {s.pk: s for s in exam.subjects.all()}
+        by_name = {s.name.lower(): s for s in subjects.values()}
         count = 0
         for row in rows:
             if not isinstance(row, dict):
@@ -149,17 +281,111 @@ class SchoolResultViewSet(EnvelopeMixin, ModelViewSet):
             student = Student.find(row.get("studentId", ""))
             if not student:
                 continue
-            try:
-                marks = float(row.get("marksObtained") or 0)
-            except (TypeError, ValueError):
-                continue
-            SchoolResultEntry.objects.update_or_create(
-                exam=exam,
-                student=student,
-                defaults={"student_name": student.name, "marks_obtained": marks},
-            )
-            count += 1
+            for m in (row.get("marks") or []):
+                if not isinstance(m, dict):
+                    continue
+                sub = subjects.get(int(m.get("subjectId") or 0)) if str(m.get("subjectId") or "").isdigit() else None
+                if sub is None:
+                    sub = by_name.get(str(m.get("name") or "").strip().lower())
+                if sub is None:
+                    continue
+                absent = bool(m.get("absent"))
+                try:
+                    cq = 0.0 if absent else float(m.get("cq") or m.get("cqMarks") or 0)
+                    mcq = 0.0 if absent else float(m.get("mcq") or m.get("mcqMarks") or 0)
+                    if "total" in m and not (m.get("cq") or m.get("mcq") or m.get("cqMarks") or m.get("mcqMarks")):
+                        total = float(m.get("total") or 0)
+                        cq, mcq = total, 0.0
+                    else:
+                        total = cq + mcq
+                except (TypeError, ValueError):
+                    continue
+                top = float(sub.cq_full or 0) + float(sub.mcq_full or 0) or float(sub.full_marks or 0)
+                if not 0 <= cq <= float(sub.cq_full or top):
+                    continue
+                if not 0 <= mcq <= float(sub.mcq_full or top):
+                    continue
+                if total > float(sub.full_marks or 0):
+                    continue
+                ResultEntry.objects.update_or_create(
+                    exam=exam, student=student, subject=sub,
+                    defaults={
+                        "student_name": student.name,
+                        "subject_name": sub.name,
+                        "cq_marks": cq, "mcq_marks": mcq,
+                        "marks_obtained": total, "absent": absent,
+                    },
+                )
+                count += 1
         return ok({"saved": count}, message=f"{count} marks saved")
+
+    @action(detail=True, methods=["get"], url_path="results")
+    def results(self, request, pk=None):
+        """Computed report: per-subject pass/grade + total + rank + summary."""
+        exam = self.get_object()
+        subjects = list(exam.subjects.all())
+        full_total = sum(float(s.full_marks or 0) for s in subjects)
+        by_student = {}
+        for m in exam.entries.select_related("student", "subject"):
+            by_student.setdefault(m.student_id, {"name": m.student_name, "marks": {}})[ "marks"][m.subject_id] = m
+        roster = Student.objects.filter(unit=exam.unit)
+        if exam.section is not None:
+            roster = roster.filter(section=exam.section)
+        if exam.department is not None:
+            roster = roster.filter(department=exam.department)
+        names = {s.pk: s.name for s in roster}
+        rows = []
+        for sid, pack in by_student.items():
+            sub_rows = []
+            all_pass = True
+            total = 0.0
+            for sub in subjects:
+                m = pack["marks"].get(sub.pk)
+                cq = float(m.cq_marks or 0) if m else 0.0
+                mcq = float(m.mcq_marks or 0) if m else 0.0
+                tot = float(m.marks_obtained or 0) if m else 0.0
+                absent = bool(m.absent) if m else False
+                passed = False if absent else subject_pass(sub, cq, mcq)
+                all_pass = all_pass and passed
+                total += tot
+                sub_rows.append({
+                    "subjectId": str(sub.pk), "name": sub.name,
+                    "cq": cq, "mcq": mcq, "total": tot,
+                    "full": float(sub.full_marks or 0),
+                    "passed": passed, "absent": absent,
+                    "grade": "F" if absent else grade_from_marks(tot, float(sub.full_marks or 0)),
+                })
+            has_any = any(pack["marks"].get(s.pk) is not None for s in subjects)
+            passed_all = bool(subjects) and has_any and all_pass
+            rows.append({
+                "studentId": str(sid),
+                "studentName": pack["name"] or names.get(sid, ""),
+                "subjects": sub_rows,
+                "total": total,
+                "percentage": round((total / full_total) * 100, 2) if full_total else 0,
+                "grade": "F" if not passed_all else grade_from_marks(total, full_total),
+                "passed": passed_all,
+            })
+        rows.sort(key=lambda r: -r["total"])
+        rank = 0
+        prev = None
+        for i, r in enumerate(rows):
+            if prev is None or r["total"] != prev:
+                rank = i + 1
+                prev = r["total"]
+            r["rank"] = rank
+        passed_n = sum(1 for r in rows if r["passed"])
+        return ok({
+            "subjects": [serialize_subject(s) for s in subjects],
+            "fullMarks": full_total,
+            "rows": rows,
+            "summary": {
+                "students": len(rows),
+                "passed": passed_n,
+                "failed": len(rows) - passed_n,
+                "passRate": round((passed_n / len(rows)) * 100, 2) if rows else 0,
+            },
+        }, message="Results computed")
 
 
 class ParentResultsView(EnvelopeMixin, ModelViewSet):
@@ -179,23 +405,34 @@ class ParentResultsView(EnvelopeMixin, ModelViewSet):
                 return error("Not your child.", status=403)
         rows = []
         for entry in (
-            SchoolResultEntry.objects.filter(student=student, exam__status=SchoolExam.Status.PUBLISHED)
-            .select_related("exam")
+            ResultEntry.objects.filter(student=student, exam__status=Exam.Status.PUBLISHED)
+            .select_related("exam", "subject")
             .order_by("-exam__exam_date")
         ):
             exam = entry.exam
-            marks = float(entry.marks_obtained or 0)
-            full = float(exam.full_marks or 0)
+            sub = entry.subject
+            if sub is None:
+                continue
+            cq = float(entry.cq_marks or 0)
+            mcq = float(entry.mcq_marks or 0)
+            tot = float(entry.marks_obtained or 0)
+            passed = False if entry.absent else subject_pass(sub, cq, mcq)
             rows.append(
                 {
                     "examId": str(exam.pk),
                     "examName": exam.name,
                     "examDate": as_date_iso(exam.exam_date),
-                    "fullMarks": full,
-                    "passMarks": float(exam.pass_marks or 0),
+                    "subjectId": str(sub.pk),
+                    "subjectName": sub.name,
+                    "fullMarks": float(sub.full_marks or 0),
+                    "passMarks": float(sub.pass_marks or 0),
                     "published": True,
-                    "marksObtained": marks,
-                    "grade": grade_from_marks(marks, full),
+                    "cq": cq,
+                    "mcq": mcq,
+                    "marksObtained": tot,
+                    "absent": bool(entry.absent),
+                    "passed": passed,
+                    "grade": "F" if entry.absent else grade_from_marks(tot, float(sub.full_marks or 0)),
                 }
             )
         return ok(rows, message="Student results fetched")

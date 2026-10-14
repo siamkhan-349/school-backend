@@ -30,7 +30,7 @@ class Command(BaseCommand):
                 return
             targets = targets.filter(unit=unit)
         absent = holiday = 0
-        for student in targets.select_related("unit", "batch"):
+        for student in targets.select_related("unit", "section"):
             if StudentAttendance.objects.filter(student=student, date=day.isoformat()).exists():
                 continue
             status = (
@@ -38,7 +38,7 @@ class Command(BaseCommand):
                 else StudentAttendance.Status.ABSENT
             )
             StudentAttendance.objects.create(
-                student=student, unit=student.unit, batch=student.batch,
+                student=student, unit=student.unit, section=student.section,
                 date=day.isoformat(), status=status,
             )
             if label:
