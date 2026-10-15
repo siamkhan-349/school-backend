@@ -100,6 +100,7 @@ urlpatterns = [
     ),
     # Teachers / staff / employees / leaves
     path("teachers", TeacherViewSet.as_view({"get": "list", "post": "create"}), name="teachers-list"),
+    path("teachers/me", TeacherViewSet.as_view({"get": "me"}), name="teachers-me"),
     path("teachers/<str:public_id>", TeacherViewSet.as_view(teacher_detail), name="teachers-detail"),
     path("teacher-subjects", TeacherSubjectViewSet.as_view({"get": "list", "post": "create"}), name="teacher-subjects-list"),
     path("teacher-subjects/<str:public_id>", TeacherSubjectViewSet.as_view({"delete": "destroy"}), name="teacher-subjects-detail"),

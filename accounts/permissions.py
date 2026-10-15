@@ -84,3 +84,20 @@ class IsSuperAdminOrAdminWriteOrReadOnly(BasePermission):
             return bool(user and getattr(user, "is_authenticated", False))
         user = getattr(request, "user", None)
         return _is_superadmin(user) or is_institute_admin(user)
+
+
+class IsInstituteAdmin(BasePermission):
+    """Only the institute admin (or super admin) — for user management.
+
+    Reads and writes alike: the user list itself (names, phones, roles) is
+    not for teachers/parents/accountants to browse.
+    """
+
+    message = "Only the institute admin can manage users."
+
+    def has_permission(self, request, view):
+        user = getattr(request, "user", None)
+        return bool(
+            getattr(user, "is_authenticated", False)
+            and (_is_superadmin(user) or is_institute_admin(user))
+        )

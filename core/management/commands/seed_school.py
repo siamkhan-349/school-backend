@@ -108,9 +108,11 @@ class Command(BaseCommand):
         users = [
             ("superadmin", "Super Admin", "superadmin", True),
             ("admin", "Head Teacher", "admin", False),
+            ("accountant", "Accounts Officer", "accountant", False),
+            ("teacher", "Demo Teacher", "teacher", False),
             ("parent", "Demo Guardian", "parent", False),
         ]
-        passwords = {"superadmin": "super123", "admin": "admin123", "parent": "parent123"}
+        passwords = {"superadmin": "super123", "admin": "admin123", "accountant": "account123", "teacher": "teacher123", "parent": "parent123"}
         for username, name, role, is_super in users:
             user, created = User.objects.get_or_create(
                 username=username,
@@ -129,7 +131,7 @@ class Command(BaseCommand):
             "Seeded 11 modules + active subscription + config + SMS balance.\n"
             "Seeded Classes 1-10 (9 & 10 with Science/Arts/Commerce departments).\n"
             "Seeded NCTB subject catalogue for every class.\n"
-            "Logins: superadmin/super123, admin/admin123, parent/parent123"
+            "Logins: superadmin/super123, admin/admin123, accountant/account123, teacher/teacher123, parent/parent123"
         ))
 
     @staticmethod

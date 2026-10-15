@@ -249,6 +249,30 @@ class TeacherViewSet(EnvelopeMixin, ModelViewSet):
     pagination_class = EnvelopePagination
     lookup_field = "public_id"
 
+    @action(detail=False, methods=["get"], url_path="me")
+    def me(self, request):
+        """The signed-in teacher/staff member's own profile.
+
+        Resolved via the user→teacher link (set from the admin Users page).
+        Unlinked logins get 404 with directions instead of someone else's row.
+        """
+        user = getattr(request, "user", None)
+        teacher = None
+        if user is not None and getattr(user, "is_authenticated", False):
+            profile = getattr(user, "profile", None)
+            from staff.models import Teacher as TeacherModel
+
+            if profile is not None and isinstance(profile, TeacherModel):
+                teacher = profile
+            else:
+                teacher = TeacherModel.objects.filter(user=user).first()
+        if teacher is None:
+            return error(
+                "No teacher/staff profile is linked to this login. Ask the admin to link one from Users.",
+                status=404,
+            )
+        return ok(TeacherFrontSerializer(teacher).data, message="My profile")
+
     def get_queryset(self):
         return apply_teacher_filters(self.queryset.all(), self.request.query_params)
 

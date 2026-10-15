@@ -10,6 +10,8 @@ from rest_framework.viewsets import ModelViewSet
 
 from core.api import EnvelopeMixin, as_datetime_iso, ok
 
+from accounts.permissions import IsSuperAdminOrReadOnly
+
 from .models import SmsBalance, SmsMessage, SmsTemplate
 from .phone import guardian_phone
 from .render import derive_variables, render_body
@@ -42,6 +44,10 @@ class SmsTemplateViewSet(EnvelopeMixin, ModelViewSet):
     serializer_class = SmsTemplateFrontSerializer
     lookup_field = "public_id"
     pagination_class = None
+    # System templates: everyone signed in may read/use, only super admin
+    # may add/edit/remove (frontend hides the buttons too, but the API
+    # enforces it since a client can be skipped).
+    permission_classes = [IsSuperAdminOrReadOnly]
 
     def get_queryset(self):
         qs = SmsTemplate.objects.all()
@@ -123,7 +129,7 @@ class SmsMessageFrontSerializer(serializers.Serializer):
         return str(obj.exam_id) if obj.exam_id else ""
 
     def get_examName(self, obj):
-        return obj.exam.exam_name if obj.exam else ""
+        return obj.exam.name if obj.exam else ""
 
     def get_sentAt(self, obj):
         return as_datetime_iso(obj.sent_at)
@@ -196,35 +202,114 @@ def resolve_exam(raw):
     return Exam.objects.filter(pk=int(text)).first()
 
 
+def _fmt_amount(value):
+    """Money/numbers without trailing zeros (920.00 → 920)."""
+    try:
+        s = str(float(value or 0))
+        return s.rstrip("0").rstrip(".") if "." in s else s
+    except (TypeError, ValueError):
+        return "0"
+
+
+def _student_data_vars(recipient_ids):
+    """Record-backed template variables per student id.
+
+    roll / className ← student record; dueAmount ← dues; absentDate ← last
+    absent day; feeName / paidAmount ← latest receipt. Shared `variables` in
+    the payload still apply, and per-recipient `variables` win over these.
+    """
+    from attendance.models import StudentAttendance
+    from finance.models import Payment
+    from students.models import Student
+
+    pks = []
+    for raw in recipient_ids:
+        text = str(raw or "").strip()
+        if text.isdigit():
+            pks.append(int(text))
+    if not pks:
+        return {}
+    students = {
+        s.pk: s
+        for s in Student.objects.filter(pk__in=pks).select_related("unit", "guardian")
+    }
+    last_absent = {}
+    for att in (
+        StudentAttendance.objects.filter(student_id__in=pks, status="absent")
+        .order_by("student_id", "-date")
+    ):
+        last_absent.setdefault(att.student_id, att.date)
+    last_payment = {}
+    for pay in (
+        Payment.objects.filter(student_id__in=pks)
+        .order_by("student_id", "-payment_date", "-pk")
+    ):
+        last_payment.setdefault(pay.student_id, pay)
+    out = {}
+    for pk in pks:
+        student = students.get(pk)
+        if not student:
+            continue
+        pay = last_payment.get(pk)
+        unit = getattr(student, "unit", None)
+        out[str(pk)] = {
+            "roll": "" if student.roll is None else str(student.roll),
+            "className": getattr(unit, "label", "") or "",
+            "dueAmount": _fmt_amount(student.due_amount),
+            "absentDate": last_absent[pk].isoformat() if pk in last_absent else "",
+            "feeName": getattr(pay, "fee_type", "") if pay else "",
+            "paidAmount": _fmt_amount(getattr(pay, "paid", 0)) if pay else "",
+        }
+    return out
+
+
 class SmsSendBaseView(EnvelopeMixin, APIView):
     @staticmethod
     def _audience_recipients(audience, unit_id):
-        """Guardian/student recipients for a school audience + class."""
+        """Recipients for a school audience + class.
+
+        guardians/students → active students of the class (guardian phone
+        preferred, student phone fallback). teachers → active teachers.
+        all → guardians + teachers.
+        """
         from academics.models import Unit
+        from staff.models import Teacher
         from students.models import Student
 
         audience = (audience or "all").strip().lower()
-        qs = Student.objects.filter(status="active")
-        if unit_id:
-            qs = qs.filter(unit__public_id=unit_id)
         recipients = []
-        for student in qs.select_related("guardian"):
-            guardian = getattr(student, "guardian", None)
-            if audience in ("teachers", "teacher"):
-                continue
-            if audience in ("students", "student"):
+        if audience in ("students", "student", "guardians", "guardian", "all"):
+            qs = Student.objects.filter(status="active")
+            if unit_id:
+                qs = qs.filter(unit__public_id=unit_id)
+            for student in qs.select_related("guardian"):
+                guardian = getattr(student, "guardian", None)
+                if audience in ("students", "student"):
+                    recipients.append({
+                        "recipientId": str(student.pk),
+                        "recipientType": "student",
+                        "recipientName": student.name,
+                        "phone": student.phone or "",
+                        "variables": {"studentName": student.name},
+                    })
+                else:
+                    recipients.append({
+                        "recipientId": str(student.pk),
+                        "recipientType": "guardian",
+                        "recipientName": student.name,
+                        "phone": (guardian.phone if guardian else "") or student.phone or "",
+                        "variables": {"studentName": student.name},
+                    })
+        if audience in ("teachers", "teacher", "all"):
+            for teacher in Teacher.objects.filter(status="active").order_by("name"):
+                if not (teacher.phone or "").strip():
+                    continue
                 recipients.append({
-                    "recipientId": str(student.pk),
-                    "recipientType": "student",
-                    "phone": student.phone or "",
-                    "variables": {"studentName": student.name},
-                })
-            else:
-                recipients.append({
-                    "recipientId": str(student.pk),
-                    "recipientType": "guardian",
-                    "phone": (guardian.phone if guardian else "") or student.phone or "",
-                    "variables": {"studentName": student.name},
+                    "recipientId": teacher.public_id or str(teacher.pk),
+                    "recipientType": "teacher",
+                    "recipientName": teacher.name,
+                    "phone": teacher.phone or "",
+                    "variables": {"teacherName": teacher.name, "studentName": teacher.name},
                 })
         return recipients
 
@@ -263,11 +348,21 @@ class SmsSendBaseView(EnvelopeMixin, APIView):
                 )
         created = []
         failed = []
+        # Per-student data variables (roll, className, dueAmount, absentDate,
+        # feeName, paidAmount) resolve from records — never hand-typed per
+        # recipient. One query per source, not per recipient.
+        data_vars = _student_data_vars(
+            [str((r or {}).get("recipientId") or "") for r in (recipients or [])]
+        )
         for index, recipient in enumerate(recipients or []):
             recipient_id = str(recipient.get("recipientId") or "")
             recipient_type = str(recipient.get("recipientType") or "guardian")
             student = Student.find(recipient_id)
-            student_name = student.name if student else (recipient_id or "Unknown")
+            student_name = (
+                str(recipient.get("recipientName") or "").strip()
+                or (student.name if student else "")
+                or (recipient_id or "Unknown")
+            )
             phone = str(recipient.get("phone") or "")
             if not phone and student:
                 phone, _source = guardian_phone(student, recipient_type)
@@ -278,6 +373,9 @@ class SmsSendBaseView(EnvelopeMixin, APIView):
                 continue
             variables = {
                 **base_variables,
+                # Record-backed data first: roll, className, dueAmount,
+                # absentDate, feeName, paidAmount come from the database.
+                **data_vars.get(recipient_id, {}),
                 # A result message is about one student's own marks, so the marks
                 # travel with the recipient rather than with the send. Without
                 # this every guardian would be told the same grade, which for a

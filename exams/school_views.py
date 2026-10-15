@@ -251,6 +251,7 @@ class SchoolResultViewSet(EnvelopeMixin, ModelViewSet):
                 rows.append({
                     "studentId": str(s.pk),
                     "studentName": s.name,
+                    "roll": s.roll,
                     "subjects": [
                         {
                             "subjectId": str(sub.pk),
@@ -334,6 +335,7 @@ class SchoolResultViewSet(EnvelopeMixin, ModelViewSet):
         if exam.department is not None:
             roster = roster.filter(department=exam.department)
         names = {s.pk: s.name for s in roster}
+        rolls = {s.pk: s.roll for s in roster}
         rows = []
         for sid, pack in by_student.items():
             sub_rows = []
@@ -360,19 +362,23 @@ class SchoolResultViewSet(EnvelopeMixin, ModelViewSet):
             rows.append({
                 "studentId": str(sid),
                 "studentName": pack["name"] or names.get(sid, ""),
+                "roll": rolls.get(sid),
                 "subjects": sub_rows,
                 "total": total,
                 "percentage": round((total / full_total) * 100, 2) if full_total else 0,
                 "grade": "F" if not passed_all else grade_from_marks(total, full_total),
                 "passed": passed_all,
             })
-        rows.sort(key=lambda r: -r["total"])
+        # Merit niyom: age sob pass kora student total onujayi, tarpor fail kora student total onujayi.
+        # Fail korle jotoi number pak, pass kora student er upore rank jabe na.
+        rows.sort(key=lambda r: (not r["passed"], -r["total"]))
         rank = 0
         prev = None
         for i, r in enumerate(rows):
-            if prev is None or r["total"] != prev:
+            key = (r["passed"], r["total"])
+            if prev is None or key != prev:
                 rank = i + 1
-                prev = r["total"]
+                prev = key
             r["rank"] = rank
         passed_n = sum(1 for r in rows if r["passed"])
         return ok({

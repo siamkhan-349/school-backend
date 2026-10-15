@@ -85,6 +85,11 @@ class SystemConfig(TimeStampedModel):
         choices=ResultSmsMode.choices,
         default=ResultSmsMode.AFTER_PUBLISH,
     )
+    # Card-tap auto SMS: entry punch → "present + entry time", exit punch →
+    # "exit time" to the guardian. School may send neither, either or both,
+    # so each has its own super-admin toggle (default off = no surprise cost).
+    entry_sms_enabled = models.BooleanField(default=False)
+    exit_sms_enabled = models.BooleanField(default=False)
     # Which template `per_student` texts. Held as the template's public id
     # rather than a foreign key so `core` does not have to know about `sms` at
     # import time, and so a deleted template leaves the setting readable instead

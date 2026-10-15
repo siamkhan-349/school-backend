@@ -198,6 +198,8 @@ class SystemConfigView(EnvelopeMixin, APIView):
             "maintenanceMode": config.maintenance_mode,
             "resultSmsMode": config.result_sms_mode,
             "resultSmsTemplateId": config.result_sms_template_id,
+            "entrySmsEnabled": bool(getattr(config, "entry_sms_enabled", False)),
+            "exitSmsEnabled": bool(getattr(config, "exit_sms_enabled", False)),
             "adminFiltersEnabled": config.admin_filters_enabled,
             "enabledModules": enabled,
             "updatedAt": as_datetime_iso(config.updated_at),
@@ -340,6 +342,11 @@ class SystemConfigView(EnvelopeMixin, APIView):
             config.result_sms_template_id = str(payload["resultSmsTemplateId"] or "")
         if "adminFiltersEnabled" in payload:
             config.admin_filters_enabled = bool(payload["adminFiltersEnabled"])
+        # Tap auto-SMS toggles (super-admin only — not in ADMIN_WRITABLE_CONFIG_FIELDS).
+        if "entrySmsEnabled" in payload:
+            config.entry_sms_enabled = bool(payload["entrySmsEnabled"])
+        if "exitSmsEnabled" in payload:
+            config.exit_sms_enabled = bool(payload["exitSmsEnabled"])
         # Super-admin only (not in ADMIN_WRITABLE_CONFIG_FIELDS, so an admin
         # PUT is refused above): minutes a fresh card stays processing.
         if "cardCooldownMinutes" in payload:
@@ -892,8 +899,10 @@ def my_students(user):
     from students.models import Student, student_pks
 
     ids = child_refs_for(user)
-    if not ids and user.role == "parent":
-        ids = [str(s.pk) for s in Student.objects.all()[:2]]
+    # No fallback: a parent with no linked children sees none — leaking the
+    # first students of the school would be a data breach, not a convenience.
+    if not ids:
+        return Student.objects.none()
     return Student.objects.filter(pk__in=student_pks(ids))
 
 

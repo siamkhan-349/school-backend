@@ -20,7 +20,7 @@ from rest_framework.views import APIView
 from core.api import EnvelopeMixin, as_datetime_iso, ok
 
 from .models import User
-from .permissions import IsSuperAdmin
+from .permissions import IsInstituteAdmin, IsSuperAdmin
 
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -76,6 +76,34 @@ def role_panel_locked(role):
     return bool(module) and not module_enabled(module)
 
 
+def _link_teacher_profile(user, teacher_public_id):
+    """Point a teacher-role login at its Teacher/Staff record (or unlink).
+
+    Sets both sides: Teacher.user and User.profile (GenericFK). Passing an
+    empty value clears a previous link. Unknown ids are ignored, never saved.
+    """
+    from django.contrib.contenttypes.models import ContentType
+
+    from staff.models import Teacher
+
+    if getattr(user, "pk", None) is None:
+        return
+    Teacher.objects.filter(user=user).update(user=None)
+    teacher = None
+    text = str(teacher_public_id or "").strip()
+    if text:
+        teacher = Teacher.objects.filter(public_id=text).first()
+    if teacher is not None:
+        teacher.user = user
+        teacher.save(update_fields=["user"])
+        user.profile_content_type = ContentType.objects.get_for_model(Teacher)
+        user.profile_id = teacher.pk
+    else:
+        user.profile_content_type = None
+        user.profile_id = None
+    user.save(update_fields=["profile_content_type", "profile_id"])
+
+
 class CoachingUserFrontSerializer(serializers.Serializer):
     id = serializers.SerializerMethodField()
     role = serializers.CharField()
@@ -88,6 +116,7 @@ class CoachingUserFrontSerializer(serializers.Serializer):
     createdAt = serializers.SerializerMethodField()
     updatedAt = serializers.SerializerMethodField()
     children = serializers.SerializerMethodField()
+    teacherId = serializers.SerializerMethodField()
 
     def get_id(self, obj):
         return obj.public_id
@@ -97,6 +126,15 @@ class CoachingUserFrontSerializer(serializers.Serializer):
         if profile and hasattr(profile, "public_id"):
             return profile.public_id
         return ""
+
+    def get_teacherId(self, obj):
+        from staff.models import Teacher
+
+        profile = obj.profile
+        if profile is not None and isinstance(profile, Teacher):
+            return profile.public_id or ""
+        linked = Teacher.objects.filter(user=obj).first()
+        return linked.public_id if linked else ""
 
     def get_lastLogin(self, obj):
         if not obj.last_login:
@@ -128,6 +166,10 @@ class CoachingUserFrontSerializer(serializers.Serializer):
 
 
 class CoachingUserView(EnvelopeMixin, APIView):
+    # Usernames, phones and roles are not for teachers/parents to browse —
+    # only the institute admin (or super admin) manages logins.
+    permission_classes = [IsInstituteAdmin]
+
     def _filter_queryset(self):
         qs = User.objects.all().order_by("created_at", "pk")
         # The superadmin owns the whole system and is managed outside this
@@ -203,6 +245,16 @@ class CoachingUserView(EnvelopeMixin, APIView):
             children = [c for c in children if c["id"]]
         else:
             children = []
+        if role == "teacher" and not str(payload.get("teacherId") or "").strip():
+            return Response(
+                {"success": False, "message": "Link a teacher/staff profile — teacher logins require one", "errors": {}},
+                status=HTTP_400_BAD_REQUEST,
+            )
+        if role == "parent" and not children:
+            return Response(
+                {"success": False, "message": "Link at least one child — a parent with no child sees nothing", "errors": {}},
+                status=HTTP_400_BAD_REQUEST,
+            )
         user = User.objects.create(
             username=username,
             name=name,
@@ -213,6 +265,8 @@ class CoachingUserView(EnvelopeMixin, APIView):
         )
         user.set_password(password)
         user.save(update_fields=["password"])
+        if role == "teacher":
+            _link_teacher_profile(user, payload.get("teacherId"))
         return ok(CoachingUserFrontSerializer(user).data, message="User created", status=201)
 
     def put(self, request, public_id):
@@ -253,6 +307,18 @@ class CoachingUserView(EnvelopeMixin, APIView):
                     status=HTTP_403_FORBIDDEN,
                 )
             user.role = role
+        # Switching INTO teacher without a link creates a useless login.
+        if "role" in payload and str(payload.get("role") or "") == "teacher" and user.role == "teacher":
+            from staff.models import Teacher as _Teacher
+
+            has_link = bool(payload.get("teacherId")) or _Teacher.objects.filter(user=user).exists() or bool(
+                getattr(user, "profile_id", None)
+            )
+            if not has_link:
+                return Response(
+                    {"success": False, "message": "Link a teacher/staff profile — teacher logins require one", "errors": {}},
+                    status=HTTP_400_BAD_REQUEST,
+                )
         if "status" in payload:
             user.status = payload["status"]
         if "children" in payload:
@@ -271,6 +337,8 @@ class CoachingUserView(EnvelopeMixin, APIView):
         if payload.get("password"):
             user.set_password(str(payload["password"]))
         user.save()
+        if "teacherId" in payload and user.role == "teacher":
+            _link_teacher_profile(user, payload.get("teacherId"))
         return ok(CoachingUserFrontSerializer(user).data, message="User updated")
 
     def delete(self, request, public_id):

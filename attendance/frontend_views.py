@@ -69,6 +69,65 @@ def serialize_list(queryset):
     return StudentAttendanceFrontSerializer(queryset, many=True).data
 
 
+def maybe_tap_sms(kind, student, when_hhmm, day_iso):
+    """Guardian SMS on card-tap entry/exit, gated by super-admin toggles.
+
+    Entry → "present + entry time", exit → "exit time". Template bodies come
+    from SMS Control (Entry Alert / Exit Alert); missing template or disabled
+    toggle = silent skip — a tap must never fail because of SMS.
+    """
+    try:
+        from core.models import SystemConfig
+        from sms.models import SmsBalance, SmsMessage, SmsTemplate
+        from sms.phone import guardian_phone
+        from sms.render import render_body
+
+        config = SystemConfig.objects.filter(pk=1).first()
+        if kind == "entry" and not (config and config.entry_sms_enabled):
+            return
+        if kind == "exit" and not (config and config.exit_sms_enabled):
+            return
+        want = "entry alert" if kind == "entry" else "exit alert"
+        template = (
+            SmsTemplate.objects.filter(type="attendance", name__iexact=want).first()
+            or SmsTemplate.objects.filter(type="attendance", name__icontains=kind).first()
+        )
+        if template is None:
+            return
+        phone, _source = guardian_phone(student, "guardian")
+        if not phone:
+            return
+        variables = {
+            "studentName": student.name,
+            "roll": "" if student.roll is None else str(student.roll),
+            "className": student.unit.label if getattr(student, "unit", None) else "",
+            "entryTime": when_hhmm if kind == "entry" else "",
+            "exitTime": when_hhmm if kind == "exit" else "",
+            "absentDate": day_iso,
+        }
+        sms = SmsMessage.objects.create(
+            template=template,
+            template_name=template.name,
+            template_type=template.type,
+            recipient_type="guardian",
+            recipient_id=str(student.pk),
+            recipient_name=student.name,
+            phone=phone,
+            message=render_body(template.body, variables),
+            status=SmsMessage.Status.SENT,
+        )
+        from django.utils import timezone as _tz
+
+        sms.sent_at = _tz.now()
+        sms.save(update_fields=["sent_at"])
+        balance = SmsBalance.objects.first()
+        if balance:
+            balance.used = balance.used + 1
+            balance.save()
+    except Exception:
+        pass
+
+
 class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
     queryset = StudentAttendance.objects.select_related(
         "student", "unit", "section"
@@ -290,6 +349,7 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
             record.save()
             tap_kind = "entry"
             message = f"Entry recorded for {student.name}."
+            maybe_tap_sms("entry", student, now_time.strftime("%H:%M"), day.isoformat())
         elif end and now_time.strftime("%H:%M") < end:
             # Exit window not open yet (school ends at `end`): repeated
             # reads only confirm the morning entry, never close the day.
@@ -309,6 +369,7 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
             record.save()
             tap_kind = "exit"
             message = f"Exit recorded for {student.name}."
+            maybe_tap_sms("exit", student, now_time.strftime("%H:%M"), day.isoformat())
         else:
             return ok(
                 {
