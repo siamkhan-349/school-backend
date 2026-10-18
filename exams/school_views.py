@@ -15,6 +15,7 @@ from core.permissions import ModuleGatePermission
 from core.school import alias_params, error, grade_from_marks
 from staff.models import TeacherSubject
 from students.models import Student
+from students.permissions import MANAGEMENT_ROLES
 
 from .models import ExamSubject, Exam, ResultEntry
 from .permissions import IsAdminOrSuperadmin
@@ -623,10 +624,18 @@ class ParentResultsView(EnvelopeMixin, ModelViewSet):
         if not student:
             return error("Student not found.", status=404)
         user = getattr(request, "user", None)
-        if user is not None and getattr(user, "role", "") == "parent":
+        role = getattr(user, "role", "") if user is not None else ""
+        if role == "parent":
             allowed = {s.pk for s in my_students(user)}
             if student.pk not in allowed:
                 return error("Not your child.", status=403)
+        elif role not in MANAGEMENT_ROLES:
+            # Staff read for oversight: management only — teachers have their
+            # own exam screens for every student they need.
+            return error(
+                "This is available to parents and management staff only.",
+                status=403,
+            )
         rows = []
         for entry in (
             ResultEntry.objects.filter(student=student, exam__status=Exam.Status.PUBLISHED)

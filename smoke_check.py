@@ -421,10 +421,13 @@ def main():
     # payroll + leaves
     teacher = Teacher.objects.filter(public_id=tch_pid).first()
     Employee.objects.create(name="Karim Sir", phone="03", type="teacher", teacher=teacher)
-    r = post("/salary", {"teacherId": tch_pid, "month": 10, "year": 2026, "basic": 20000,
-                         "allowance": 2000, "deduction": 500})
-    check("salary generate", r.status_code == 201 and r.json()["data"]["net"] == 21500, r.content[:300])
-    sal_id = r.json()["data"]["id"]
+    r = post("/salary/generate-month", {"month": 10, "year": 2026, "rows": [
+        {"teacherId": tch_pid, "basic": 20000, "allowance": 2000, "deduction": 500}]})
+    sheets = (r.json().get("data") or {}).get("sheets") or []
+    sheet = next((s for s in sheets if s.get("teacherId") == tch_pid), None)
+    check("salary generate", r.status_code == 201 and sheet is not None and sheet["net"] == 21500,
+          r.content[:300])
+    sal_id = (sheet or {}).get("id", "")
     r = post(f"/salary/{sal_id}/pay", {})
     check("salary pay", r.json()["data"]["status"] == "paid", r.content[:200])
     r = post("/leaves", {"teacherId": tch_pid, "type": "casual", "startDate": "2026-10-10",

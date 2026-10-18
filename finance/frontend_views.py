@@ -7,18 +7,24 @@ from django.db.models import Count, Q, Sum
 from rest_framework import serializers
 from rest_framework.decorators import action
 from rest_framework.filters import OrderingFilter
+from rest_framework.permissions import SAFE_METHODS
 from rest_framework.response import Response
 from rest_framework.status import HTTP_400_BAD_REQUEST
 from rest_framework.views import APIView
 from rest_framework.viewsets import ModelViewSet
 
+from accounts.models import User
 from core.api import EnvelopeMixin, as_date_iso, as_datetime_iso, ok
 from core.models import PaymentMethod
 from core.permissions import ModuleGatePermission
 from core.school import alias_params, error, paginated_list
 from staff.models import Employee, Leave, Teacher
 from students.models import Student, student_pks
-from students.permissions import IsManagementStaffOrReadOnly
+from students.permissions import (
+    IsManagementRole,
+    IsManagementStaffOrReadOnly,
+    MANAGEMENT_ROLES,
+)
 
 from .models import FeeHead, FeeStructure, LedgerHead, LedgerTransaction, Payment, SalaryRecord
 
@@ -899,8 +905,37 @@ class SalaryViewSet(EnvelopeMixin, ModelViewSet):
     lookup_field = "public_id"
     permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
 
+    def get_permissions(self):
+        # Sheet-draft + one-click generation are payroll-screen tools.
+        if self.action in ("sheet_draft", "generate_month"):
+            return [IsManagementRole(), ModuleGatePermission()]
+        # Reads are payroll data: management sees every sheet, a teacher only
+        # their own (queryset-scoped below), the parent portal none at all.
+        if self.request.method in SAFE_METHODS:
+            user = getattr(self.request, "user", None)
+            role = getattr(user, "role", None)
+            if (
+                not getattr(user, "is_superuser", False)
+                and role not in MANAGEMENT_ROLES
+                and role != User.Role.TEACHER
+            ):
+                return [IsManagementRole(), ModuleGatePermission()]
+        return [IsManagementStaffOrReadOnly(), ModuleGatePermission()]
+
     def get_queryset(self):
-        return apply_salary_filters(self.queryset.all(), self.request.query_params)
+        qs = apply_salary_filters(self.queryset.all(), self.request.query_params)
+        user = getattr(self.request, "user", None)
+        role = getattr(user, "role", None)
+        if getattr(user, "is_superuser", False) or role in MANAGEMENT_ROLES:
+            return qs
+        if role == User.Role.TEACHER:
+            teacher = getattr(user, "profile", None)
+            if not isinstance(teacher, Teacher):
+                teacher = Teacher.objects.filter(user=user).first()
+            if teacher is None:
+                return qs.none()
+            return qs.filter(Q(teacher=teacher) | Q(employee__teacher=teacher))
+        return qs.none()
 
     def list(self, request, *args, **kwargs):
         return paginated_list(self, self.get_queryset(), SalaryFrontSerializer, message="Salary sheets retrieved")
@@ -1030,60 +1065,6 @@ class SalaryViewSet(EnvelopeMixin, ModelViewSet):
             "absent": absent,
             "late": late,
         }
-        month_value, year_value = parse_month(payload.get("month"), None, None)
-        try:
-            if payload.get("month") is not None and month_value is None:
-                month_value = int(payload["month"])
-        except (TypeError, ValueError):
-            pass
-        try:
-            if payload.get("year") is not None:
-                year_value = int(payload["year"])
-        except (TypeError, ValueError):
-            pass
-        if month_value is None:
-            today = date.today()
-            month_value, year_value = today.month, today.year
-        if not year_value:
-            year_value = date.today().year
-        basic = float(payload.get("basic") or 0)
-        allowance = float(payload.get("allowance") or 0)
-        deduction = float(payload.get("deduction") or 0)
-        bonus = float(payload.get("bonus") or 0)
-        gross = basic + allowance + bonus
-        net = gross - deduction
-        # School ledger knows pending/paid only (same as the Vue frontend).
-        status_value = "paid" if payload.get("paymentDate") else "pending"
-        return {
-            "employee": employee,
-            "teacher": employee.teacher,
-            "month": month_value,
-            "year": year_value or date.today().year,
-            "basic": basic,
-            "allowance": allowance,
-            "deduction": deduction,
-            "bonus": bonus,
-            "gross_salary": gross,
-            "net_salary": net,
-            "status": status_value,
-            "attendance_days": int(payload.get("attendanceDays") or 26),
-            "present_days": int(payload.get("presentDays") or 24),
-            "absent_days": int(payload.get("absentDays") or 2),
-            "late_days": int(payload.get("lateDays") or 0),
-            "payment_date": payload.get("paymentDate") or date.today(),
-            "notes": str(payload.get("notes") or ""),
-        }
-
-    def create(self, request, *args, **kwargs):
-        try:
-            fields = self._build(request.data)
-        except ValueError as exc:
-            return Response(
-                {"success": False, "message": str(exc), "errors": {}},
-                status=HTTP_400_BAD_REQUEST,
-            )
-        salary = SalaryRecord.objects.create(**fields)
-        return ok(SalaryFrontSerializer(salary).data, message="Salary sheet created", status=201)
 
     def update(self, request, *args, **kwargs):
         salary = self.get_object()
@@ -1186,26 +1167,6 @@ class SalaryViewSet(EnvelopeMixin, ModelViewSet):
             per_day = base / working_days
         amount = round(days * per_day * 100) / 100
         return days, working_days, round(per_day * 100) / 100, amount
-
-    def deductions(self, request):
-        teacher_id = str(request.query_params.get("teacherId") or "")
-        month_param = str(request.query_params.get("month") or "")
-        month_value, year_value = parse_month(month_param, date.today().year, date.today().month)
-        teacher = Teacher.objects.filter(public_id=teacher_id).first() if teacher_id else None
-        days, working_days, per_day, amount = self._leave_deduction(
-            teacher, month_value, year_value
-        )
-        return ok(
-            {
-                "teacherId": teacher_id,
-                "month": month_param,
-                "days": days,
-                "workingDays": working_days,
-                "perDay": per_day,
-                "amount": amount,
-            },
-            message="Salary deductions retrieved",
-        )
 
     @action(detail=False, methods=["get"], url_path="sheet-draft")
     def sheet_draft(self, request):

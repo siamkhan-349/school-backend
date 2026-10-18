@@ -182,6 +182,7 @@ class Leave(TimeStampedModel, PublicIdModel):
         LEAVE = "leave", "Leave"
         CASUAL = "casual", "Casual"
         SICK = "sick", "Sick"
+        ANNUAL = "annual", "Annual"
         SPECIAL = "special", "Special"
         OTHER = "other", "Other"
 

@@ -612,7 +612,10 @@ class MetaClassesView(EnvelopeMixin, APIView):
 
     permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
 
-    def get(self, request):
+    def get(self, request, public_id=None):
+        if public_id is not None:
+            # The detail URL carries put/delete/post only (never GET).
+            return self.http_method_not_allowed(request)
         qs = Unit.objects.all()
         return ok(
             [serialize_class(c) for c in qs.order_by("sort_order", "label")],
@@ -800,7 +803,10 @@ class MetaDepartmentsView(EnvelopeMixin, APIView):
 
     permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
 
-    def get(self, request):
+    def get(self, request, public_id=None):
+        if public_id is not None:
+            # The detail URL carries put/delete/post only (never GET).
+            return self.http_method_not_allowed(request)
         params = alias_params(request.query_params)
         qs = Department.objects.select_related("unit").all()
         if params.get("unitId"):
@@ -841,7 +847,10 @@ class MetaSectionsView(EnvelopeMixin, APIView):
 
     permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
 
-    def get(self, request):
+    def get(self, request, public_id=None):
+        if public_id is not None:
+            # The detail URL carries put/delete/post only (never GET).
+            return self.http_method_not_allowed(request)
         params = alias_params(request.query_params)
         qs = Section.objects.select_related("unit").all()
         if params.get("unitId"):
@@ -881,7 +890,10 @@ class MetaSectionsView(EnvelopeMixin, APIView):
 class MetaSessionsView(EnvelopeMixin, APIView):
     permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
 
-    def get(self, request):
+    def get(self, request, public_id=None):
+        if public_id is not None:
+            # The detail URL carries put/delete/post only (never GET).
+            return self.http_method_not_allowed(request)
         return ok(
             [serialize_session(s) for s in AcademicSession.objects.all()],
             message="Sessions retrieved",
@@ -933,7 +945,7 @@ class MetaSessionsView(EnvelopeMixin, APIView):
 class MetaSubjectsView(EnvelopeMixin, APIView):
     permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
 
-    def get(self, request):
+    def get(self, request, public_id=None):
         """Every subject, carrying the class it belongs to.
 
         Subject labels repeat across classes -- "English" is taught in more than
@@ -941,6 +953,9 @@ class MetaSubjectsView(EnvelopeMixin, APIView):
         way to tell which one they were picking. The unit travels with the name so
         the caller can say so.
         """
+        if public_id is not None:
+            # The detail URL carries put/delete/post only (never GET).
+            return self.http_method_not_allowed(request)
         params = alias_params(request.query_params)
         subjects = (
             Subject.objects.filter(

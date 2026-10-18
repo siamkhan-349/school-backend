@@ -43,7 +43,7 @@ def normalize_phone(value):
 
 
 def resolve_enabled_modules(enabled):
-    deps = {"payroll": ("people",)}
+    deps = {"payroll": ("students",)}
     result = set(enabled or [])
     changed = True
     while changed:
@@ -59,8 +59,12 @@ def resolve_enabled_modules(enabled):
 def enabled_module_keys():
     from core.models import Subscription
 
-    modules = ["core", "teacher", "people", "account", "attendance", "news_event", "payroll",
-               "routine", "result", "payment", "parent", "mcq"]
+    # Fallback mirrors the seeded catalog (core.management.commands.seed_school);
+    # used only when no active Subscription row exists (unseeded database).
+    modules = [
+        "core", "students", "academics", "attendance", "routine", "exam_result",
+        "payment", "payroll", "sms", "notice", "parent",
+    ]
     sub = Subscription.objects.filter(status=Subscription.Status.ACTIVE).first()
     raw = sub.enabled_modules if sub else modules
     return resolve_enabled_modules(raw)

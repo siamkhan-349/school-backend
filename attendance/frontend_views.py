@@ -1,17 +1,20 @@
 """Frontend-facing attendance API (bare routes, envelope-wrapped)."""
 
-from django.db.models import Count, Q
 from django.db.models.functions import TruncMonth
 from rest_framework import serializers
 from rest_framework.decorators import action
 from rest_framework.viewsets import GenericViewSet, ModelViewSet
 
 from academics.models import Unit
-from core.api import EnvelopeMixin, EnvelopePagination, as_date_iso, as_datetime_iso, ok
+from core.api import EnvelopeMixin, as_datetime_iso, ok
 from core.permissions import ModuleGatePermission
-from core.school import alias_params, error, paginated_list
+from core.school import alias_params, error
 from students.models import Student, student_pks
-from students.permissions import IsAdminWriteOrReadOnly, IsStaffWriteOrReadOnly
+from students.permissions import (
+    IsAdminWriteOrReadOnly,
+    IsStaffWriteOrReadOnly,
+    IsTapAllowed,
+)
 
 from .models import StaffAttendance, StudentAttendance
 
@@ -22,12 +25,16 @@ def student_day_record(student, day, unit=None):
     The card reader and the roster save both key on (student, date) — with
     ``section`` stored purely as the student's snapshot — so a morning punch
     and a later "All sections" sheet save always merge into one row.
+
+    Returns ``(record, created)`` so callers can tell a fresh row from a
+    merged save (bulk save reports 201 only when something was created).
     """
     record = (
         StudentAttendance.objects.filter(student=student, date=day)
         .order_by("pk")
         .first()
     )
+    created = False
     if record is None:
         record = StudentAttendance.objects.create(
             student=student,
@@ -36,7 +43,8 @@ def student_day_record(student, day, unit=None):
             date=day,
             status=StudentAttendance.Status.PRESENT,
         )
-    return record
+        created = True
+    return record, created
 
 
 class StudentAttendanceFrontSerializer(serializers.Serializer):
@@ -166,10 +174,11 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
     lookup_field = "public_id"
 
     def get_permissions(self):
-        # Card taps come from the RFID agent (front-office tool, staff token);
-        # roster saves and day closing are the admin attendance screens.
+        # Card taps come from the RFID agent (front-office tool: staff roles
+        # plus the live-display monitor); roster saves and day closing are
+        # the admin attendance screens.
         if self.action == "tap":
-            return [IsStaffWriteOrReadOnly(), ModuleGatePermission()]
+            return [IsTapAllowed(), ModuleGatePermission()]
         if self.action in ("bulk", "create", "close_day", "update", "destroy"):
             return [IsAdminWriteOrReadOnly(), ModuleGatePermission()]
         return super().get_permissions()
@@ -271,6 +280,7 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
             except ValueError:
                 forced_holiday = ""
         created = []
+        created_count = 0
         for entry in entries:
             student = Student.find(entry.get("studentId", ""))
             if not student:
@@ -292,7 +302,8 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
                 exit_time = _parse_time(entry.get("exitTime"))
                 if exit_time is not None:
                     defaults["exit_time"] = exit_time
-            record = student_day_record(student, date, unit=unit)
+            record, was_created = student_day_record(student, date, unit=unit)
+            created_count += 1 if was_created else 0
             for field, value in defaults.items():
                 setattr(record, field, value)
             record.save()
@@ -303,7 +314,7 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
         return ok(
             {"saved": len(created), "records": serialize_list(created)},
             message=message,
-            status=201 if created else 200,
+            status=201 if created_count else 200,
         )
 
     @action(detail=False, methods=["post"], url_path="tap")
@@ -358,7 +369,7 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
         start, end = class_times(student.unit)
         late_mark = class_late_threshold(student.unit)
         late = bool(late_mark) and now_time.strftime("%H:%M") >= late_mark
-        record = student_day_record(student, day.isoformat(), unit=student.unit)
+        record, _ = student_day_record(student, day.isoformat(), unit=student.unit)
         entry_hhmm = record.entry_time.strftime("%H:%M") if record.entry_time else ""
         exit_hhmm = record.exit_time.strftime("%H:%M") if record.exit_time else ""
         base_student = {
@@ -687,7 +698,7 @@ class StaffAttendanceViewSet(EnvelopeMixin, GenericViewSet):
     def get_permissions(self):
         if self.action == "tap":
             return [IsStaffWriteOrReadOnly(), ModuleGatePermission()]
-        if self.action == "bulk":
+        if self.action in ("bulk", "destroy"):
             return [IsAdminWriteOrReadOnly(), ModuleGatePermission()]
         return super().get_permissions()
 
@@ -759,7 +770,8 @@ class StaffAttendanceViewSet(EnvelopeMixin, GenericViewSet):
             if isinstance(entry, dict) and "teacherId" in entry and "staffId" not in entry:
                 entry = {**entry, "staffId": entry["teacherId"], "staffType": "teacher"}
             normalized.append(entry)
-        created = []
+        saved = []
+        created_count = 0
         for entry in normalized:
             staff_id = entry.get("staffId", "")
             staff_type = entry.get("staffType", "teacher")
@@ -783,18 +795,41 @@ class StaffAttendanceViewSet(EnvelopeMixin, GenericViewSet):
                     defaults["exit_time"] = exit_time
             defaults["teacher"] = teacher
             defaults["employee"] = employee
-            record, _ = StaffAttendance.objects.update_or_create(
+            record, was_created = StaffAttendance.objects.update_or_create(
                 staff_id=staff_id,
                 staff_type=staff_type,
                 date=date,
                 defaults=defaults,
             )
-            created.append(record)
+            created_count += 1 if was_created else 0
+            saved.append(record)
         return ok(
-            {"saved": len(created), "records": _serialize_staff(created)},
+            {"saved": len(saved), "records": _serialize_staff(saved)},
             message="Staff attendance saved",
-            status=201 if created else 200,
+            status=201 if created_count else 200,
         )
+
+    def destroy(self, request, *args, **kwargs):
+        """Remove one wrong staff row (the bulk save can only rewrite it).
+
+        StaffAttendance carries no public id, so the row is addressed by the
+        same triple its unique constraint uses: staff_type/staff_id/date.
+        """
+        import datetime as _dt
+
+        staff_type = str(kwargs.get("staff_type") or StaffAttendance.StaffType.TEACHER)
+        staff_id = str(kwargs.get("staff_id") or "")
+        try:
+            day = _dt.date.fromisoformat(str(kwargs.get("date") or ""))
+        except ValueError:
+            return error("date must be YYYY-MM-DD.")
+        row = StaffAttendance.objects.filter(
+            staff_type=staff_type, staff_id=staff_id, date=day
+        ).first()
+        if row is None:
+            return error("No staff attendance row for that staff/date.", status=404)
+        row.delete()
+        return ok(None, message="Staff attendance deleted")
 
     @action(detail=False, methods=["post"], url_path="tap")
     def tap(self, request):

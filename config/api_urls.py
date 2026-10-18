@@ -73,7 +73,7 @@ from students.frontend_views import StudentViewSet
 
 student_actions = {"get": "list", "post": "create"}
 student_detail = {"get": "retrieve", "put": "update", "patch": "update", "delete": "destroy"}
-leave_detail = {"get": "retrieve", "put": "update", "patch": "update", "delete": "destroy"}
+leave_detail = {"get": "retrieve", "put": "update", "patch": "update"}
 result_detail = {"get": "retrieve", "put": "update", "patch": "update", "delete": "destroy"}
 payment_detail = {"get": "retrieve", "put": "update", "patch": "update", "delete": "destroy"}
 salary_detail = {"get": "retrieve", "put": "update", "patch": "update", "delete": "destroy"}
@@ -117,10 +117,9 @@ urlpatterns = [
     path("staff", StaffViewSet.as_view({"get": "list", "post": "create"}), name="staff-list"),
     path("staff/<str:public_id>", StaffViewSet.as_view(teacher_detail), name="staff-detail"),
     path("employees", EmployeeViewSet.as_view({"get": "list"}), name="employees-list"),
+    path("employees/<str:public_id>", EmployeeViewSet.as_view({"delete": "destroy"}), name="employees-detail"),
     path("leaves", LeaveViewSet.as_view({"get": "list", "post": "create"}), name="leaves-list"),
     path("leaves/<str:public_id>", LeaveViewSet.as_view(leave_detail), name="leaves-detail"),
-    path("leaves/<str:public_id>/approve", LeaveViewSet.as_view({"post": "approve"}), name="leaves-approve"),
-    path("leaves/<str:public_id>/reject", LeaveViewSet.as_view({"post": "reject"}), name="leaves-reject"),
     # Attendance
     path("attendance", StudentAttendanceViewSet.as_view({"get": "list", "post": "bulk"}), name="attendance-list"),
     path("attendance/bulk", StudentAttendanceViewSet.as_view({"post": "bulk"}), name="attendance-bulk"),
@@ -134,6 +133,11 @@ urlpatterns = [
     path("staff-attendance/months", StaffAttendanceViewSet.as_view({"get": "months"}), name="staff-attendance-months"),
     path("staff-attendance/bulk", StaffAttendanceViewSet.as_view({"post": "bulk"}), name="staff-attendance-bulk"),
     path("staff-attendance/tap", StaffAttendanceViewSet.as_view({"post": "tap"}), name="staff-attendance-tap"),
+    path(
+        "staff-attendance/<str:staff_type>/<str:staff_id>/<str:date>",
+        StaffAttendanceViewSet.as_view({"delete": "destroy"}),
+        name="staff-attendance-detail",
+    ),
     # Academics / meta
     path("routines", RoutineViewSet.as_view({"get": "list", "post": "create"}), name="routines-list"),
     path("routines/<str:public_id>", RoutineViewSet.as_view({"get": "retrieve", "put": "update", "delete": "destroy"}), name="routines-detail"),
@@ -191,8 +195,7 @@ urlpatterns = [
     path("fees/structure/overview", FeeStructureOverviewView.as_view(), name="fees-structure-overview"),
     path("fees/heads", FeeHeadView.as_view(), name="fees-heads"),
     path("fees/heads/<str:public_id>", FeeHeadView.as_view(), name="fees-heads-detail"),
-    path("salary", SalaryViewSet.as_view({"get": "list", "post": "create"}), name="salary-list"),
-    path("salary/deductions", SalaryViewSet.as_view({"get": "deductions"}), name="salary-deductions"),
+    path("salary", SalaryViewSet.as_view({"get": "list"}), name="salary-list"),
     path("salary/sheet-draft", SalaryViewSet.as_view({"get": "sheet_draft"}), name="salary-sheet-draft"),
     path("salary/generate-month", SalaryViewSet.as_view({"post": "generate_month"}), name="salary-generate-month"),
     path("salary/<str:public_id>", SalaryViewSet.as_view(salary_detail), name="salary-detail"),

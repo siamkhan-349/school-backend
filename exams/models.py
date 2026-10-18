@@ -14,7 +14,6 @@ class Exam(TimeStampedModel):
         DRAFT = "draft", "Draft"
         ACTIVE = "active", "Active"
         PUBLISHED = "published", "Published"
-        COMPLETED = "completed", "Completed"
 
     name = models.CharField(max_length=255)
     exam_date = models.DateField(db_index=True)

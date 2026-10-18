@@ -1,5 +1,3 @@
-import datetime
-
 from django.core.management.base import BaseCommand
 
 
@@ -14,7 +12,6 @@ class Command(BaseCommand):
         import datetime as _dt
 
         from academics.models import Unit
-        from attendance.frontend_views import StudentAttendanceViewSet
         from attendance.holidays import holiday_on
         from students.models import Student
         from attendance.models import StudentAttendance
@@ -45,5 +42,4 @@ class Command(BaseCommand):
                 holiday += 1
             else:
                 absent += 1
-        _ = (StudentAttendanceViewSet, datetime)
         self.stdout.write(f"{day}: {absent} absent, {holiday} holiday.")

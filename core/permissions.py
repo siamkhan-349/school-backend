@@ -27,6 +27,7 @@ MODULE_PATH_PREFIXES = [
     ("/routines", "routine"),
     ("/results", "exam_result"),
     ("/payments", "payment"),
+    ("/fees", "payment"),
     ("/salary", "payroll"),
     ("/sms", "sms"),
     ("/events", "notice"),
@@ -78,25 +79,3 @@ class ModuleGatePermission(BasePermission):
         from core.frontend_views import module_enabled
 
         return module_enabled(module)
-
-
-class ScanningModulePermission(BasePermission):
-    """Gates the scanning endpoints on the Scanning module alone.
-
-    ``ModuleGatePermission`` lets an unauthenticated request through, which is
-    what the rest of the API needs: a locked module only stops a signed-in user,
-    and a signed-out one is already stopped by ``IsAuthenticated``. The scanning
-    endpoints carry no login and no permission check at all, so for those the
-    only thing left to enforce the module is this class, and it has to hold for
-    anonymous callers too. Otherwise a locked Scanning module would leave both
-    endpoints wide open, which is the opposite of what the module switch means.
-
-    Super admins keep their usual bypass so the platform side can inspect it.
-    """
-
-    message = "The Scanning module is not enabled for your institute."
-
-    def has_permission(self, request, view):
-        from core.frontend_views import module_enabled
-
-        return module_enabled("scanning")

@@ -54,3 +54,20 @@ class IsStaffWriteOrReadOnly(BasePermission):
         if request.method in SAFE_METHODS:
             return request.user and request.user.is_authenticated
         return _has_role(request.user, STAFF_ROLES)
+
+
+TAP_ROLES = STAFF_ROLES + (User.Role.MONITOR,)
+
+
+class IsTapAllowed(BasePermission):
+    """Card-punch endpoints: staff roles plus the live-display monitor.
+
+    The /live wall screen runs the same reader shell as the admin pages, so
+    its login records student taps; nothing else on the attendance API opens
+    up to it.
+    """
+
+    message = "This action is available to staff roles only."
+
+    def has_permission(self, request, view):
+        return _has_role(request.user, TAP_ROLES)

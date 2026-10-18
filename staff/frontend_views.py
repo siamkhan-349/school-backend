@@ -470,6 +470,10 @@ class EmployeeViewSet(EnvelopeMixin, ModelViewSet):
         qs = apply_employee_filters(self.get_queryset(), request.query_params)
         return ok(EmployeeFrontSerializer(qs, many=True).data, message="Employees retrieved")
 
+    def destroy(self, request, *args, **kwargs):
+        self.get_object().delete()
+        return ok(None, message="Employee deleted successfully")
+
 
 class LeaveFrontSerializer(serializers.Serializer):
     id = serializers.SerializerMethodField(read_only=True)
@@ -531,11 +535,11 @@ class LeaveViewSet(EnvelopeMixin, ModelViewSet):
     lookup_field = "public_id"
 
     def get_permissions(self):
-        # Teachers file their own leave requests; approving, editing and
-        # deleting stay on the payroll screen (management only).
+        # Teachers file their own leave requests; editing and status changes
+        # stay on the payroll screen (management only).
         if self.action == "create":
             return [IsStaffWriteOrReadOnly(), ModuleGatePermission()]
-        if self.action in ("update", "destroy", "approve", "reject"):
+        if self.action == "update":
             return [IsManagementStaffOrReadOnly(), ModuleGatePermission()]
         return super().get_permissions()
 
@@ -548,6 +552,19 @@ class LeaveViewSet(EnvelopeMixin, ModelViewSet):
         return qs
 
     def create(self, request, *args, **kwargs):
+        from accounts.models import User
+
+        user = getattr(request, "user", None)
+        if getattr(user, "role", None) == User.Role.TEACHER:
+            # A teacher's leave is their own record only — the payload must
+            # point at their linked Teacher profile.
+            own = getattr(user, "profile", None)
+            if not isinstance(own, Teacher):
+                own = Teacher.objects.filter(user=user).first()
+            requested = str(request.data.get("teacherId", ""))
+            # An empty payload falls through to the "Invalid teacher" 400.
+            if own is None or (requested and own.public_id != requested):
+                return error("Teachers can only file their own leave.", status=403)
         teacher = Teacher.objects.filter(
             public_id=request.data.get("teacherId", "")
         ).first()
@@ -580,26 +597,6 @@ class LeaveViewSet(EnvelopeMixin, ModelViewSet):
         serializer.is_valid(raise_exception=True)
         serializer.save()
         return ok(LeaveFrontSerializer(serializer.instance).data, message="Leave updated")
-
-    def destroy(self, request, *args, **kwargs):
-        self.get_object().delete()
-        return ok(None, message="Leave deleted successfully")
-
-    @action(detail=True, methods=["put"], url_path="approve")
-    def approve(self, request, public_id=None):
-        leave = self.get_object()
-        serializer = self.get_serializer(leave, data=request.data, partial=True)
-        serializer.is_valid(raise_exception=True)
-        leave = serializer.save(status="approved", resolved_at=datetime.now(timezone.utc))
-        return ok(LeaveFrontSerializer(leave).data, message="Leave approved")
-
-    @action(detail=True, methods=["put"], url_path="reject")
-    def reject(self, request, public_id=None):
-        leave = self.get_object()
-        serializer = self.get_serializer(leave, data=request.data, partial=True)
-        serializer.is_valid(raise_exception=True)
-        leave = serializer.save(status="rejected", resolved_at=datetime.now(timezone.utc))
-        return ok(LeaveFrontSerializer(leave).data, message="Leave rejected")
 
 
 def serialize_teacher_subject(row):
