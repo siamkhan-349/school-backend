@@ -230,7 +230,7 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
                 serialize_list(self.get_queryset().order_by("-date", "-id")[:n]),
                 message="Attendance retrieved",
             )
-        # Marking screen contract (same as the mock): the whole class roster
+        # Marking screen contract: the whole class roster
         # for the day, each row carrying its saved status (default present).
         if params.get("date") and params.get("unitId"):
             roster = Student.objects.filter(unit__public_id=params["unitId"])
@@ -714,7 +714,7 @@ class StaffAttendanceViewSet(EnvelopeMixin, GenericViewSet):
             qs = qs.filter(date=request.query_params["date"])
         if request.query_params.get("staffId"):
             qs = qs.filter(staff_id=request.query_params["staffId"])
-        # Marking screen contract (same as the mock): every teacher for the
+        # Marking screen contract: every teacher for the
         # day, each carrying the saved status + times (default present).
         if request.query_params.get("date") and not request.query_params.get("staffId"):
             def _hhmm(t):

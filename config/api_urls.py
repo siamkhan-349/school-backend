@@ -1,4 +1,4 @@
-"""School bare-route API for the Vue frontend live mode (mirrors mockAdapter).
+"""School bare-route API consumed by the Vue frontend (live-only).
 
 Wired at the site root (no ``/api`` prefix) and wrapped with the
 ``{success, message, data}`` envelope. Auth stays at ``/api/auth``.

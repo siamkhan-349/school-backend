@@ -1,7 +1,7 @@
 """Frontend-facing accounts API (bare routes, envelope-wrapped).
 
-Mirrors mock ``/auth/change-password`` and ``/coaching/users`` while reusing
-the real ``User`` model.
+Serves ``/auth/change-password`` and ``/coaching/users`` on top of the real
+``User`` model.
 """
 
 import re
