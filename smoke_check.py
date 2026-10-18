@@ -440,7 +440,7 @@ def main():
                 content_type="application/json", **strauth)
     check("sms template", r.status_code == 201, r.content[:200])
     tpl_id = r.json()["data"]["id"]
-    r = post("/sms/send", {"templateId": tpl_id, "audience": "guardians", "classId": cls_id})
+    r = post("/sms/bulk", {"templateId": tpl_id, "audience": "guardians", "classId": cls_id})
     check("sms send", r.status_code == 200 and r.json()["data"]["sent"] >= 0, r.content[:300])
     r = get("/sms/messages")
     check("sms logs", r.status_code == 200, r.content[:150])

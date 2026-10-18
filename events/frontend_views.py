@@ -10,7 +10,7 @@ from rest_framework.viewsets import ModelViewSet
 
 from core.api import EnvelopeMixin, as_datetime_iso, ok
 from core.permissions import ModuleGatePermission
-from students.permissions import IsManagementStaffOrReadOnly
+from students.permissions import MANAGEMENT_ROLES, IsManagementStaffOrReadOnly
 
 from .models import Event
 
@@ -59,7 +59,15 @@ class EventViewSet(EnvelopeMixin, ModelViewSet):
     permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
 
     def get_queryset(self):
-        return apply_event_filters(self.queryset.all(), self.request.query_params)
+        qs = self.queryset.all()
+        user = self.request.user
+        # Drafts and archived rows are the office's working set; the notice
+        # boards only ever show published notices. Filtered here rather than
+        # in each client because "the board shows published notices" is a
+        # server contract, not a rendering choice.
+        if not (user and user.is_authenticated and user.role in MANAGEMENT_ROLES):
+            qs = qs.filter(status=Event.Status.PUBLISHED)
+        return apply_event_filters(qs, self.request.query_params)
 
     def list(self, request, *args, **kwargs):
         return ok(
@@ -69,6 +77,15 @@ class EventViewSet(EnvelopeMixin, ModelViewSet):
 
     def create(self, request, *args, **kwargs):
         payload = request.data
+        # `students` used to be an audience value; the school has no student
+        # panel (guardians carry it), so it is gone from the model — and with
+        # it any way to store it, here or on edit.
+        audience = payload.get("audience", Event.Audience.ALL)
+        if audience not in Event.Audience.values:
+            return Response(
+                {"success": False, "message": "Unknown audience.", "errors": {}},
+                status=HTTP_400_BAD_REQUEST,
+            )
         event = Event.objects.create(
             title=payload.get("title", ""),
             description=payload.get("description", ""),
@@ -76,7 +93,7 @@ class EventViewSet(EnvelopeMixin, ModelViewSet):
             publish_date=payload.get("publishDate"),
             type=payload.get("type", Event.Type.NOTICE),
             location=payload.get("location", ""),
-            audience=payload.get("audience", Event.Audience.ALL),
+            audience=audience,
             status=payload.get("status", Event.Status.DRAFT),
         )
         return ok(EventFrontSerializer(event).data, message="Event created", status=201)
@@ -84,6 +101,11 @@ class EventViewSet(EnvelopeMixin, ModelViewSet):
     def update(self, request, *args, **kwargs):
         event = self.get_object()
         payload = request.data
+        if "audience" in payload and payload["audience"] not in Event.Audience.values:
+            return Response(
+                {"success": False, "message": "Unknown audience.", "errors": {}},
+                status=HTTP_400_BAD_REQUEST,
+            )
         mapline = {
             "title": "title",
             "description": "description",
@@ -110,32 +132,3 @@ class EventViewSet(EnvelopeMixin, ModelViewSet):
         event = self.get_object()
         event.delete()
         return ok(None, message="Event deleted")
-
-    def publish(self, request, *args, **kwargs):
-        event = self.get_object()
-        event.status = Event.Status.PUBLISHED
-        event.publish_date = date.today()
-        event.save()
-        return ok(EventFrontSerializer(event).data, message="Event published")
-
-    def archive(self, request, *args, **kwargs):
-        event = self.get_object()
-        event.status = Event.Status.ARCHIVED
-        event.save()
-        return ok(EventFrontSerializer(event).data, message="Event archived")
-
-
-class EventPublicListView(EnvelopeMixin, ModelViewSet):
-    http_method_names = ["get"]
-    serializer_class = EventFrontSerializer
-    pagination_class = None
-    lookup_field = "pk"
-
-    def get_queryset(self):
-        return Event.objects.filter(status=Event.Status.PUBLISHED).order_by("event_date")
-
-    def list(self, request, *args, **kwargs):
-        return ok(
-            EventFrontSerializer(self.get_queryset(), many=True).data,
-            message="Published events retrieved",
-        )

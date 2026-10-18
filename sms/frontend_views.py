@@ -10,7 +10,7 @@ from rest_framework.viewsets import ModelViewSet
 
 from core.api import EnvelopeMixin, as_datetime_iso, ok
 from core.permissions import ModuleGatePermission
-from students.permissions import IsManagementStaffOrReadOnly
+from students.permissions import IsManagementRole, IsManagementStaffOrReadOnly
 
 from accounts.permissions import IsSuperAdminOrReadOnly
 
@@ -162,6 +162,11 @@ class SmsMessageFrontSerializer(serializers.Serializer):
 
 
 class SmsMessageView(EnvelopeMixin, APIView):
+    # History rows carry every guardian's phone number and message body; the
+    # SmsView history tab is a management screen, so the API says the same
+    # instead of trusting the client to hide it.
+    permission_classes = [IsManagementRole, ModuleGatePermission]
+
     def get(self, request):
         qs = SmsMessage.objects.all().select_related("template", "exam")
         if request.query_params.get("status"):
@@ -193,6 +198,10 @@ class SmsMessageView(EnvelopeMixin, APIView):
 
 
 class SmsBalanceView(EnvelopeMixin, APIView):
+    # Same rule as the history: the balance is part of the SMS control
+    # surface, shown in SmsView/SMS Control, not to teacher/parent sessions.
+    permission_classes = [IsManagementRole, ModuleGatePermission]
+
     def get(self, request):
         balance = SmsBalance.objects.first()
         total = balance.total if balance else 0
@@ -289,38 +298,30 @@ class SmsSendBaseView(EnvelopeMixin, APIView):
     def _audience_recipients(audience, unit_id):
         """Recipients for a school audience + class.
 
-        guardians/students → active students of the class (guardian phone
-        preferred, student phone fallback). teachers → active teachers.
-        all → guardians + teachers.
+        guardians → active students of the class (guardian phone preferred,
+        student phone fallback). teachers → active teachers. all → guardians
+        + teachers. A "students" audience used to text the student's own
+        phone; the school has no student panel, guardians carry it, so the
+        audience no longer exists.
         """
-        from academics.models import Unit
         from staff.models import Teacher
         from students.models import Student
 
         audience = (audience or "all").strip().lower()
         recipients = []
-        if audience in ("students", "student", "guardians", "guardian", "all"):
+        if audience in ("guardians", "guardian", "all"):
             qs = Student.objects.filter(status="active")
             if unit_id:
                 qs = qs.filter(unit__public_id=unit_id)
             for student in qs.select_related("guardian"):
                 guardian = getattr(student, "guardian", None)
-                if audience in ("students", "student"):
-                    recipients.append({
-                        "recipientId": str(student.pk),
-                        "recipientType": "student",
-                        "recipientName": student.name,
-                        "phone": student.phone or "",
-                        "variables": {"studentName": student.name},
-                    })
-                else:
-                    recipients.append({
-                        "recipientId": str(student.pk),
-                        "recipientType": "guardian",
-                        "recipientName": student.name,
-                        "phone": (guardian.phone if guardian else "") or student.phone or "",
-                        "variables": {"studentName": student.name},
-                    })
+                recipients.append({
+                    "recipientId": str(student.pk),
+                    "recipientType": "guardian",
+                    "recipientName": student.name,
+                    "phone": (guardian.phone if guardian else "") or student.phone or "",
+                    "variables": {"studentName": student.name},
+                })
         if audience in ("teachers", "teacher", "all"):
             for teacher in Teacher.objects.filter(status="active").order_by("name"):
                 if not (teacher.phone or "").strip():
@@ -335,7 +336,6 @@ class SmsSendBaseView(EnvelopeMixin, APIView):
         return recipients
 
     def _handle(self, request):
-        from academics.models import Unit
         from core.school import alias_params
         from students.models import Student
 
@@ -367,15 +367,18 @@ class SmsSendBaseView(EnvelopeMixin, APIView):
                     {"success": False, "message": "Exam not found", "errors": {}},
                     status=HTTP_400_BAD_REQUEST,
                 )
-        created = []
-        failed = []
+        # Resolve every recipient before writing anything: the phone decides
+        # whether a message goes out, and the count of messages that will
+        # actually go out decides whether the balance can cover the send.
         # Per-student data variables (roll, className, dueAmount, absentDate,
         # feeName, paidAmount) resolve from records — never hand-typed per
         # recipient. One query per source, not per recipient.
         data_vars = _student_data_vars(
             [str((r or {}).get("recipientId") or "") for r in (recipients or [])]
         )
-        for index, recipient in enumerate(recipients or []):
+        prepared = []
+        failed = []
+        for recipient in recipients or []:
             recipient_id = str(recipient.get("recipientId") or "")
             recipient_type = str(recipient.get("recipientType") or "guardian")
             student = Student.find(recipient_id)
@@ -404,17 +407,48 @@ class SmsSendBaseView(EnvelopeMixin, APIView):
                 **(recipient.get("variables") or {}),
                 "studentName": student_name,
             }
-            message = render_body(base_body, variables)
+            prepared.append(
+                {
+                    "recipientId": recipient_id,
+                    "recipientType": recipient_type,
+                    "recipientName": student_name,
+                    "phone": phone,
+                    "message": render_body(base_body, variables),
+                }
+            )
 
+        # Hard credit check: a send that needs more messages than the balance
+        # has left is refused whole. Sending it through and letting `used`
+        # overshoot `total` is how the school ends up paying for messages it
+        # was never shown; the counter is the quota, not a tally. No row at
+        # all means no quota was set up (the school seed creates one), so an
+        # unseeded install stays usable instead of locking itself out.
+        balance = SmsBalance.objects.first()
+        remaining = max(0, balance.total - balance.used) if balance else 0
+        if balance and remaining < len(prepared):
+            return Response(
+                {
+                    "success": False,
+                    "message": (
+                        f"Not enough SMS balance: this send needs {len(prepared)} "
+                        f"message(s) but only {remaining} credit(s) remain."
+                    ),
+                    "errors": {},
+                },
+                status=HTTP_400_BAD_REQUEST,
+            )
+
+        created = []
+        for item in prepared:
             sms = SmsMessage.objects.create(
                 template=template,
                 template_name=template.name if template else "Custom",
                 template_type=template.type if template else "general",
-                recipient_type=recipient_type,
-                recipient_id=recipient_id,
-                recipient_name=student_name,
-                phone=phone,
-                message=message,
+                recipient_type=item["recipientType"],
+                recipient_id=item["recipientId"],
+                recipient_name=item["recipientName"],
+                phone=item["phone"],
+                message=item["message"],
                 exam=exam,
                 status=SmsMessage.Status.SENT,
             )
@@ -426,21 +460,18 @@ class SmsSendBaseView(EnvelopeMixin, APIView):
                     "templateId": template_id or "",
                     "templateName": template.name if template else "Custom",
                     "templateType": template.type if template else "general",
-                    "recipientType": recipient_type,
-                    "recipientId": recipient_id,
-                    "recipientName": student_name,
-                    "phone": phone,
-                    "message": message,
+                    "recipientType": item["recipientType"],
+                    "recipientId": item["recipientId"],
+                    "recipientName": item["recipientName"],
+                    "phone": item["phone"],
+                    "message": item["message"],
                     "status": "sent",
                     "sentAt": as_datetime_iso(sms.sent_at),
                 }
             )
-        if created:
-            balance = SmsBalance.objects.first()
-            if balance:
-                balance.used = balance.used + len(created)
-                balance.save()
-        balance = SmsBalance.objects.first()
+        if created and balance:
+            balance.used = balance.used + len(created)
+            balance.save()
         total = balance.total if balance else 0
         used = balance.used if balance else 0
         return ok(
@@ -452,11 +483,6 @@ class SmsSendBaseView(EnvelopeMixin, APIView):
             },
             message="SMS sent",
         )
-
-
-class SmsSendView(SmsSendBaseView):
-    def post(self, request):
-        return self._handle(request)
 
 
 class SmsBulkView(SmsSendBaseView):

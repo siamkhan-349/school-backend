@@ -59,7 +59,6 @@ from sms.frontend_views import (
     SmsBalanceView,
     SmsBulkView,
     SmsMessageView,
-    SmsSendView,
     SmsTemplateViewSet,
 )
 from staff.frontend_views import (
@@ -209,13 +208,10 @@ urlpatterns = [
     path("sms/templates", SmsTemplateViewSet.as_view({"get": "list", "post": "create"}), name="sms-templates-list"),
     path("sms/templates/<str:public_id>", SmsTemplateViewSet.as_view(template_detail), name="sms-templates-detail"),
     path("sms/messages", SmsMessageView.as_view(), name="sms-messages"),
-    path("sms/send", SmsSendView.as_view(), name="sms-send"),
     path("sms/bulk", SmsBulkView.as_view(), name="sms-bulk"),
     # Events
     path("events", EventViewSet.as_view({"get": "list", "post": "create"}), name="events-list"),
     path("events/<int:pk>", EventViewSet.as_view(event_detail), name="events-detail"),
-    path("events/<int:pk>/publish", EventViewSet.as_view({"post": "publish"}), name="events-publish"),
-    path("events/<int:pk>/archive", EventViewSet.as_view({"post": "archive"}), name="events-archive"),
     # Core platform
     path("filter-options", FilterOptionsView.as_view(), name="filter-options"),
     path("filter-options/<str:public_id>", FilterOptionsView.as_view(), name="filter-options-detail"),

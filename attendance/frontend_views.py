@@ -130,6 +130,12 @@ def maybe_tap_sms(kind, student, when_hhmm, day_iso):
             "exitTime": when_hhmm if kind == "exit" else "",
             "absentDate": day_iso,
         }
+        balance = SmsBalance.objects.first()
+        if balance and balance.total - balance.used < 1:
+            # Same credit rule as the bulk send: no message goes out past the
+            # purchased quota. The tap itself still succeeds — a card tap must
+            # never fail because of SMS, it just stops alerting.
+            return
         sms = SmsMessage.objects.create(
             template=template,
             template_name=template.name,
@@ -145,7 +151,6 @@ def maybe_tap_sms(kind, student, when_hhmm, day_iso):
 
         sms.sent_at = _tz.now()
         sms.save(update_fields=["sent_at"])
-        balance = SmsBalance.objects.first()
         if balance:
             balance.used = balance.used + 1
             balance.save()

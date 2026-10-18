@@ -1044,7 +1044,7 @@ class ParentDashboardView(EnvelopeMixin, APIView):
 
         recent_news = [
             {"id": str(e.pk), "title": e.title, "eventDate": e.event_date.isoformat()}
-            for e in Event.objects.filter(status=Event.Status.PUBLISHED, audience__in=["all", "parents", "students"]).order_by("-event_date")[:3]
+            for e in Event.objects.filter(status=Event.Status.PUBLISHED, audience__in=["all", "parents"]).order_by("-event_date")[:3]
         ]
 
         notifications = []

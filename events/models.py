@@ -18,7 +18,6 @@ class Event(TimeStampedModel):
         NOTICE = "notice", "Notice"
 
     class Audience(models.TextChoices):
-        STUDENTS = "students", "Students"
         TEACHERS = "teachers", "Teachers"
         PARENTS = "parents", "Parents"
         ALL = "all", "All"

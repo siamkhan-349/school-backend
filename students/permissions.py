@@ -24,6 +24,20 @@ class IsManagementStaffOrReadOnly(BasePermission):
         return _has_role(request.user, MANAGEMENT_ROLES)
 
 
+class IsManagementRole(BasePermission):
+    """Only superadmin/admin/accountant — for reads and writes alike.
+
+    The "or read-only" classes leave reads open to every signed-in account;
+    endpoints using this class carry records (SMS history, balances) that
+    should not leave the management accounts at all.
+    """
+
+    message = "This is available to management staff only."
+
+    def has_permission(self, request, view):
+        return _has_role(request.user, MANAGEMENT_ROLES)
+
+
 class IsAdminWriteOrReadOnly(BasePermission):
     """Superadmin/Admin may write; everyone else read-only."""
 
