@@ -5,18 +5,24 @@ resolves numbers too, and two copies of this would be two chances for them to
 disagree about who gets texted.
 """
 
-from decimal import Decimal, InvalidOperation
-
-
 def _as_number(value):
-    """Numbers are stored as decimals but travel as whatever JSON made of them."""
+    """The stored number as text.
+
+    Phones travel as strings ('017...') and must stay exactly that: they are
+    not numbers. Anything numeric-looking (a JSON number, a float that lost its
+    integer shape) is stringified so a client that sent one still works, but
+    the text is never re-interpreted — a previous Decimal round-trip dropped
+    the leading zero from '01710000080' and turned a number ending in zero
+    into scientific notation ('1.71000008E+9'), which is a different phone.
+    """
 
     if value is None or value == "":
         return ""
-    try:
-        return str(Decimal(str(value)).normalize())
-    except (InvalidOperation, TypeError, ValueError):
-        return ""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    if isinstance(value, int):
+        return str(value)
+    return str(value).strip()
 
 
 def guardian_phone(student, recipient_type="guardian"):

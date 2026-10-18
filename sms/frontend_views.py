@@ -69,8 +69,17 @@ class SmsTemplateViewSet(EnvelopeMixin, ModelViewSet):
     def create(self, request, *args, **kwargs):
         payload = request.data
         body = str(payload.get("body") or "")
+        name = str(payload.get("name") or "Untitled Template")
+        # `name` is unique; without this check the duplicate reaches the database
+        # and the unique constraint answers with a 500 instead of a message a
+        # super admin can act on.
+        if SmsTemplate.objects.filter(name=name).exists():
+            return Response(
+                {"success": False, "message": "A template with this name already exists.", "errors": {}},
+                status=HTTP_400_BAD_REQUEST,
+            )
         template = SmsTemplate.objects.create(
-            name=str(payload.get("name") or "Untitled Template"),
+            name=name,
             type=str(payload.get("type") or "others"),
             body=body,
             variables=derive_variables(body),
@@ -81,6 +90,14 @@ class SmsTemplateViewSet(EnvelopeMixin, ModelViewSet):
         template = self.get_object()
         payload = request.data
         if "name" in payload:
+            if (
+                payload["name"] != template.name
+                and SmsTemplate.objects.filter(name=payload["name"]).exclude(pk=template.pk).exists()
+            ):
+                return Response(
+                    {"success": False, "message": "A template with this name already exists.", "errors": {}},
+                    status=HTTP_400_BAD_REQUEST,
+                )
             template.name = payload["name"]
         if "type" in payload:
             template.type = payload["type"]
@@ -162,7 +179,7 @@ class SmsMessageView(EnvelopeMixin, APIView):
                 Q(recipient_name__icontains=search)
                 | Q(phone__icontains=search)
                 | Q(message__icontains=search)
-                | Q(exam__exam_name__icontains=search)
+                | Q(exam__name__icontains=search)
             )
         if request.query_params.get("from"):
             qs = qs.filter(sent_at__date__gte=request.query_params["from"])

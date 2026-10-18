@@ -97,6 +97,12 @@ class EventViewSet(EnvelopeMixin, ModelViewSet):
         for key, attr in mapline.items():
             if key in payload:
                 setattr(event, attr, payload[key])
+        # Publishing through the status field (the UI's path) must stamp the
+        # publish date exactly like the dedicated publish action does, or the
+        # same button leaves different data behind depending on which endpoint
+        # the client happened to call.
+        if payload.get("status") == Event.Status.PUBLISHED and "publishDate" not in payload:
+            event.publish_date = date.today()
         event.save()
         return ok(EventFrontSerializer(event).data, message="Event updated")
 
