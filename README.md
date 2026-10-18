@@ -50,6 +50,7 @@ Full A-Z form/flow verification (real DB, running server) — scripts in `tools/
 python tools/phase12_check.py   # cross-cutting: permissions, sessions, print/export feeds
 python tools/phase11_check.py   # parent + teacher panels
 python tools/phase10_check.py   # dashboards/reports/settings/system/modules
+python tools/phase6_check.py    # fees/payments QA sandbox (64 checks)
 python tools/phase1_check.py    # class lifecycle E2E
 python manage.py test           # 61 unit tests
 ```
