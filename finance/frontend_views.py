@@ -1,6 +1,7 @@
 """Frontend-facing payments + salary API (bare routes, envelope-wrapped)."""
 
 from datetime import date
+from decimal import Decimal, InvalidOperation
 
 from django.db.models import Count, Q, Sum
 from rest_framework import serializers
@@ -1099,7 +1100,13 @@ class SalaryViewSet(EnvelopeMixin, ModelViewSet):
                 if year_value:
                     salary.year = year_value
             elif key in ("basic", "allowance", "deduction", "bonus"):
-                setattr(salary, key, value)
+                # JSON numbers arrive as int/float; mixing them with the Decimal
+                # values already stored on the row breaks the gross/net
+                # arithmetic in SalaryRecord.save() — coerce before assigning.
+                try:
+                    setattr(salary, key, Decimal(str(value or 0)))
+                except (InvalidOperation, TypeError, ValueError):
+                    return error(f"Invalid amount for {key}.", status=400)
             elif key == "status":
                 salary.status = value
             elif key in ("attendanceDays", "presentDays", "absentDays", "lateDays"):

@@ -506,6 +506,15 @@ class LeaveFrontSerializer(serializers.Serializer):
     def get_resolvedAt(self, obj):
         return as_datetime_iso(obj.resolved_at)
 
+    def validate(self, attrs):
+        # A reversed range would compute negative `days` (Leave.save) and blow
+        # up on the model's positive-days check constraint as a 500.
+        start = attrs.get("start_date", getattr(self.instance, "start_date", None))
+        end = attrs.get("end_date", getattr(self.instance, "end_date", None))
+        if start and end and end < start:
+            raise serializers.ValidationError("End date cannot be before start date.")
+        return attrs
+
     def create(self, validated_data):
         return Leave.objects.create(**validated_data)
 
