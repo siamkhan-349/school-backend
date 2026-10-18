@@ -18,6 +18,7 @@ MODULE_PATH_PREFIXES = [
     ("/parent", "parent"),
     ("/school", None),
     ("/students", "students"),
+    ("/teacher-exams", "exam_result"),
     ("/teachers", None),
     ("/staff", None),
     ("/employees", None),

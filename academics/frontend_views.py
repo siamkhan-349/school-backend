@@ -2,8 +2,8 @@
 
 from datetime import datetime
 
-from django.db import IntegrityError
-from django.db.models import Q
+from django.db import IntegrityError, transaction
+from django.db.models import F, Q
 from rest_framework import serializers
 from rest_framework.response import Response
 from rest_framework.status import HTTP_400_BAD_REQUEST
@@ -11,8 +11,10 @@ from rest_framework.views import APIView
 from rest_framework.viewsets import ModelViewSet
 
 from core.api import EnvelopeMixin, as_datetime_iso, ok
+from core.permissions import ModuleGatePermission
 from core.school import alias_params, error
 from staff.models import Teacher
+from students.permissions import IsManagementStaffOrReadOnly
 
 from .models import AcademicSession, Section, Department, Unit, Routine, Subject
 
@@ -57,10 +59,24 @@ def format_time(value):
     return datetime(2000, 1, 1, value.hour, value.minute).strftime("%I:%M %p")
 
 
-def find_clash(unit, section, day, start, end, room, teachers, routine_type, exclude=None):
+def parse_hours(payload):
+    """(start, end, error) from startTime/endTime keys — blank clears a side."""
+    start_raw = str(payload.get("startTime") or "").strip()
+    end_raw = str(payload.get("endTime") or "").strip()
+    start_t = parse_time(start_raw) if start_raw else None
+    end_t = parse_time(end_raw) if end_raw else None
+    if start_raw and not start_t:
+        return None, None, "Start time must be HH:MM."
+    if end_raw and not end_t:
+        return None, None, "End time must be HH:MM."
+    return start_t, end_t, ""
+
+
+def find_clash(unit, section, day, start, end, room, teachers, routine_type, exclude=None, date=None):
     # Room/teacher clash is physical: a class period and an exam sitting can
-    # never share a room or a teacher at overlapping times, so both types
-    # are checked together (routine_type kept in the signature for callers).
+    # never share a room or a teacher at overlapping times. Exam sittings sit
+    # on one concrete date, so two exam rows only clash when their dates match
+    # — the same weekday next week is a different sitting, not a double booking.
     qs = Routine.objects.filter(unit=unit, day=day, status="active")
     if exclude is not None:
         qs = qs.exclude(pk=exclude.pk)
@@ -69,25 +85,86 @@ def find_clash(unit, section, day, start, end, room, teachers, routine_type, exc
         estart, eend = existing.start_time, existing.end_time
         if not estart or not eend:
             continue
-        if not (end <= estart or eend <= start):
-            same_room = bool(room and existing.room and room.strip().lower() == existing.room.strip().lower())
-            busy_ids = {existing.teacher_id} | set(existing.extra_teachers or [])
-            # extra_teachers stores public ids while teacher_id is numeric: compare
-            # both ways so a clash is caught whichever side the id sits on.
-            same_teacher = bool(new_ids) and (
-                existing.teacher_id in new_ids
-                or busy_ids & {t.public_id for t in teachers if t is not None}
+        if end <= estart or eend <= start:
+            continue
+        if (
+            routine_type == "exam"
+            and existing.routine_type == "exam"
+            and date
+            and existing.date
+            and existing.date != date
+        ):
+            continue
+        same_room = bool(room and existing.room and room.strip().lower() == existing.room.strip().lower())
+        same_section = bool(section and existing.section_id == section.pk)
+        busy_ids = {existing.teacher_id} | set(existing.extra_teachers or [])
+        # extra_teachers stores public ids while teacher_id is numeric: compare
+        # both ways so a clash is caught whichever side the id sits on.
+        same_teacher = bool(new_ids) and (
+            existing.teacher_id in new_ids
+            or busy_ids & {t.public_id for t in teachers if t is not None}
+        )
+        if same_section:
+            return (
+                f"Section already has a class on {DAY_MAP_REV.get(day, day).title()} "
+                f"from {format_time(estart)}–{format_time(eend)} ({existing.subject.label})."
             )
-            if same_room or same_teacher:
-                if same_room:
-                    return (
-                        f'Room "{room}" is already booked on {DAY_MAP_REV.get(day, day)} '
-                        f"from {format_time(estart)}–{format_time(eend)} ({existing.subject.label})."
-                    )
-                return (
-                    f"Teacher already has a class on {DAY_MAP_REV.get(day, day)} "
-                    f"from {format_time(estart)}–{format_time(eend)} ({existing.subject.label})."
-                )
+        if same_room:
+            return (
+                f'Room "{room}" is already booked on {DAY_MAP_REV.get(day, day).title()} '
+                f"from {format_time(estart)}–{format_time(eend)} ({existing.subject.label})."
+            )
+        if same_teacher:
+            return (
+                f"Teacher is already booked on {DAY_MAP_REV.get(day, day).title()} "
+                f"from {format_time(estart)}–{format_time(eend)} ({existing.subject.label})."
+            )
+    return ""
+
+
+def teacher_public_ids(fields):
+    """Every teacher a built routine row covers — primary + extra, as public ids."""
+    ids = set(fields.get("extra_teachers") or [])
+    teacher = fields.get("teacher")
+    if teacher is not None:
+        ids.add(teacher.public_id)
+    return ids
+
+
+def find_batch_clash(fields, built):
+    """Two rows saved in one batch must not double-book each other.
+
+    The DB checks run each payload against rows already saved, so rows inside
+    one batch would otherwise slip through: the first is not saved yet when
+    the second is validated.
+    """
+    for index, old in enumerate(built):
+        if (
+            fields["routine_type"] == "exam"
+            and old["routine_type"] == "exam"
+            and fields.get("date")
+            and old.get("date")
+            and fields["date"] != old["date"]
+        ):
+            continue
+        if fields["day"] != old["day"]:
+            continue
+        if fields["end_time"] <= old["start_time"] or old["end_time"] <= fields["start_time"]:
+            continue
+        reasons = []
+        if (
+            fields["room"]
+            and old["room"]
+            and fields["room"].strip().lower() == old["room"].strip().lower()
+        ):
+            reasons.append("same room")
+        if fields["section"] and old["section"] and fields["section"].pk == old["section"].pk:
+            reasons.append("same section")
+        new_ids = teacher_public_ids(fields)
+        if new_ids and new_ids & teacher_public_ids(old):
+            reasons.append("same teacher")
+        if reasons:
+            return f"overlaps row {index + 1} in this batch ({', '.join(reasons)})."
     return ""
 
 
@@ -168,6 +245,7 @@ class RoutineViewSet(EnvelopeMixin, ModelViewSet):
     queryset = Routine.objects.select_related("unit", "section", "subject", "teacher")
     serializer_class = RoutineFrontSerializer
     lookup_field = "public_id"
+    permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
 
     def get_queryset(self):
         qs = self.queryset.all()
@@ -226,7 +304,7 @@ class RoutineViewSet(EnvelopeMixin, ModelViewSet):
         # so an empty list is a slot waiting for teachers, not an error.
         pids = payload.get("teacherIds")
         if not isinstance(pids, list) or not pids:
-            single = str(payload.get("teacherId", "")).strip()
+            single = str(payload.get("teacherId") or "").strip()
             pids = [single] if single else []
         seen_pids = []
         for pid in pids:
@@ -243,7 +321,7 @@ class RoutineViewSet(EnvelopeMixin, ModelViewSet):
         extra_teacher_ids = [t.public_id for t in teachers[1:]]
         labels = payload.get("subjects")
         if not isinstance(labels, list) or not labels:
-            single = str(payload.get("subject", "")).strip()
+            single = str(payload.get("subject") or "").strip()
             labels = [single] if single else []
         labels = [str(label).strip() for label in labels if str(label).strip()]
         if not labels:
@@ -270,35 +348,44 @@ class RoutineViewSet(EnvelopeMixin, ModelViewSet):
         day = parse_day(day_override) if day_override else parse_day(payload.get("day"))
         start = parse_time(payload.get("startTime"))
         end = parse_time(payload.get("endTime"))
-        if not day or not start:
-            return None, "Day and start time are required."
+        if not start:
+            return None, "Start time is required."
         if not end:
             return None, "End time is required."
         if end <= start:
             return None, "End time must be after start time."
-        room = str(payload.get("room", "")).strip()
-        routine_type = str(payload.get("routineType", "class")).strip().lower()
+        room = str(payload.get("room") or "").strip()
+        routine_type = str(payload.get("routineType") or "class").strip().lower()
         if routine_type not in ("class", "exam"):
             return None, "routineType must be class or exam."
-        if routine_type == "class":
-            # Class periods live inside school hours (Settings). Exams can
-            # run past them (evening/model-test sittings), so only class rows
-            # are fenced in.
-            from attendance.holidays import school_times
-            s_raw, e_raw = school_times()
-            s_lim, e_lim = parse_time(s_raw), parse_time(e_raw)
-            if s_lim and start < s_lim:
-                return None, f"Class starts {s_raw}: period cannot begin before school time."
-            if e_lim and end > e_lim:
-                return None, f"School ends {e_raw}: period cannot run past school time."
-        status_value = str(payload.get("status", "active")).strip().lower()
+        status_value = str(payload.get("status") or "active").strip().lower()
         if status_value not in ("active", "inactive"):
             return None, "status must be active or inactive."
         title = str(payload.get("title", "") or "").strip()
         exam_date = None
-        if routine_type == "exam":
+        if routine_type == "class":
+            if not day:
+                return None, "Day is required."
+            # Class periods live inside the class's own hours (falling back to
+            # the school-wide timings in Settings). Exams can run past them
+            # (evening/model-test sittings), so only class rows are fenced in.
+            from attendance.holidays import class_times
+
+            s_raw, e_raw = class_times(unit)
+            s_lim, e_lim = parse_time(s_raw), parse_time(e_raw)
+            if s_lim and start < s_lim:
+                return None, f"Class starts {s_raw}: period cannot begin before that."
+            if e_lim and end > e_lim:
+                return None, f"Class ends {e_raw}: period cannot run past that."
+        else:
             if not title:
                 return None, "Exam name is required."
+            if len(seen) > 1:
+                from core.models import SystemConfig
+
+                config = SystemConfig.objects.filter(pk=1).first()
+                if not bool(getattr(config, "exam_combined_sitting", False)):
+                    return None, "Combined sittings are off: keep one subject per exam sitting."
             raw_date = str(payload.get("date", "") or "").strip()[:10]
             if not raw_date:
                 return None, "Exam date is required."
@@ -307,14 +394,13 @@ class RoutineViewSet(EnvelopeMixin, ModelViewSet):
                 exam_date = _date.fromisoformat(raw_date)
             except ValueError:
                 return None, "Exam date must be YYYY-MM-DD."
-            # Weekday always follows the date — a hand-passed day that
-            # disagrees with it is a typo, not a second opinion.
-            derived = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][exam_date.weekday()]
-            if day and day != derived:
-                return None, f"Day mismatch: {raw_date} is a {DAY_MAP_REV.get(derived, derived)}."
-            day = derived
+            # The date is the single source of truth for an exam sitting: the
+            # weekday always follows it and the payload's day is ignored, so a
+            # stale form value can never block a legitimate date.
+            day = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][exam_date.weekday()]
         clash = find_clash(
-            unit, section, day, start, end, room, teachers, routine_type, exclude=instance
+            unit, section, day, start, end, room, teachers, routine_type,
+            exclude=instance, date=exam_date,
         )
         if clash:
             return None, clash
@@ -338,37 +424,86 @@ class RoutineViewSet(EnvelopeMixin, ModelViewSet):
 
     def create(self, request, *args, **kwargs):
         payload = request.data if isinstance(request.data, dict) else {}
-        raw_days = payload.get("days")
-        if isinstance(raw_days, list) and raw_days:
-            # One class held on several weekdays, same time/teacher/room: save
-            # once, fan out to one row per day. Validate everything first so a
-            # clash on one day does not leave a half-saved set behind.
-            seen_days: list[str] = []
-            for raw in raw_days:
-                parsed = parse_day(raw)
-                if parsed and parsed not in seen_days:
-                    seen_days.append(parsed)
-            if not seen_days:
+        if "entries" in payload:
+            # Exam routine builder: one payload carries every sitting of the
+            # series. Each row is validated against the DB and then against
+            # the rows already built in this batch, and all are saved
+            # atomically so a bad last row cannot leave half a routine behind.
+            entries = payload.get("entries")
+            routine_type = str(payload.get("routineType") or "class").strip().lower()
+            if routine_type != "exam":
                 return Response(
-                    {"success": False, "message": "Pick at least one day.", "errors": {}},
+                    {
+                        "success": False,
+                        "message": "Batch entries are only supported for exam routines.",
+                        "errors": {},
+                    },
+                    status=HTTP_400_BAD_REQUEST,
+                )
+            if not isinstance(entries, list) or not entries:
+                return Response(
+                    {"success": False, "message": "At least one exam row is required.", "errors": {}},
                     status=HTTP_400_BAD_REQUEST,
                 )
             built: list[dict] = []
-            for day in seen_days:
-                fields, clash = self._build_from_payload(payload, day_override=day)
-                if clash:
-                    day_label = DAY_MAP_REV.get(day, day)
+            for index, entry in enumerate(entries):
+                if not isinstance(entry, dict):
                     return Response(
-                        {
-                            "success": False,
-                            "message": f"{day_label}: {clash}",
-                            "errors": {},
-                        },
+                        {"success": False, "message": f"Row {index + 1}: invalid entry.", "errors": {}},
                         status=HTTP_400_BAD_REQUEST,
                     )
-            built.append(fields)
+                merged = {**payload, **entry}
+                merged.pop("entries", None)
+                fields, clash = self._build_from_payload(merged)
+                if not clash:
+                    clash = find_batch_clash(fields, built)
+                if clash:
+                    return Response(
+                        {"success": False, "message": f"Row {index + 1}: {clash}", "errors": {}},
+                        status=HTTP_400_BAD_REQUEST,
+                    )
+                built.append(fields)
+        else:
+            raw_days = payload.get("days")
+            if isinstance(raw_days, list) and raw_days:
+                # One class held on several weekdays, same time/teacher/room:
+                # save once, fan out to one row per day. Validate everything
+                # first so a clash on one day does not leave a half-saved set.
+                seen_days: list[str] = []
+                for raw in raw_days:
+                    parsed = parse_day(raw)
+                    if parsed and parsed not in seen_days:
+                        seen_days.append(parsed)
+                if not seen_days:
+                    return Response(
+                        {"success": False, "message": "Pick at least one day.", "errors": {}},
+                        status=HTTP_400_BAD_REQUEST,
+                    )
+                built = []
+                for day in seen_days:
+                    fields, clash = self._build_from_payload(payload, day_override=day)
+                    if clash:
+                        day_label = DAY_MAP_REV.get(day, day)
+                        return Response(
+                            {
+                                "success": False,
+                                "message": f"{day_label}: {clash}",
+                                "errors": {},
+                            },
+                            status=HTTP_400_BAD_REQUEST,
+                        )
+                    built.append(fields)
+            else:
+                fields, clash = self._build_from_payload(payload)
+                if clash:
+                    return Response(
+                        {"success": False, "message": clash, "errors": {}},
+                        status=HTTP_400_BAD_REQUEST,
+                    )
+                built = [fields]
         try:
-            objs = [Routine.objects.create(**fields) for fields in built]
+            with transaction.atomic():
+                objs = [Routine.objects.create(**fields) for fields in built]
         except IntegrityError:
             return Response(
                 {"success": False, "message": "This slot is already taken (same class, room, day and start).", "errors": {}},
@@ -379,20 +514,6 @@ class RoutineViewSet(EnvelopeMixin, ModelViewSet):
             message=f"{len(objs)} routine entries created",
             status=201,
         )
-        fields, clash = self._build(request)
-        if clash:
-            return Response(
-                {"success": False, "message": clash, "errors": {}},
-                status=HTTP_400_BAD_REQUEST,
-            )
-        try:
-            obj = Routine.objects.create(**fields)
-        except IntegrityError:
-            return Response(
-                {"success": False, "message": "This slot is already taken (same class, room, day and start).", "errors": {}},
-                status=HTTP_400_BAD_REQUEST,
-            )
-        return ok(RoutineFrontSerializer(obj).data, message="Routine created", status=201)
 
     def update(self, request, *args, **kwargs):
         instance = self.get_object()
@@ -432,7 +553,10 @@ def serialize_class(unit):
         "id": unit.public_id,
         "sessionId": unit_session_id(unit),
         "label": unit.label,
+        "sortOrder": unit.sort_order,
         "hasDepartments": unit.has_departments,
+        "startTime": unit.start_time.strftime("%H:%M") if unit.start_time else "",
+        "endTime": unit.end_time.strftime("%H:%M") if unit.end_time else "",
     }
 
 
@@ -478,7 +602,6 @@ def serialize_session(session):
         "label": session.label,
         "startDate": as_date_iso(session.start_date),
         "endDate": as_date_iso(session.end_date),
-        "isActive": session.is_active,
     }
 
 
@@ -487,22 +610,143 @@ class MetaClassesView(EnvelopeMixin, APIView):
     per year. A stray sessionId in the query/body is ignored (kept accepted so
     older clients do not break)."""
 
+    permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
+
     def get(self, request):
         qs = Unit.objects.all()
-        return ok([serialize_class(c) for c in qs.order_by("label")], message="Classes retrieved")
+        return ok(
+            [serialize_class(c) for c in qs.order_by("sort_order", "label")],
+            message="Classes retrieved",
+        )
 
-    def post(self, request):
+    @staticmethod
+    def _move(request, public_id):
+        unit = Unit.objects.filter(public_id=public_id).first()
+        if not unit:
+            return error("Class not found.", status=404)
+        direction = str((request.data or {}).get("direction") or "").strip().lower()
+        if direction not in ("up", "down"):
+            return error("Direction must be 'up' or 'down'.")
+        with transaction.atomic():
+            ordered = list(Unit.objects.order_by("sort_order", "label"))
+            index = next(i for i, u in enumerate(ordered) if u.pk == unit.pk)
+            target = index - 1 if direction == "up" else index + 1
+            if target < 0:
+                return ok(serialize_class(unit), message="Already at the top")
+            if target >= len(ordered):
+                return ok(serialize_class(unit), message="Already at the bottom")
+            ordered[index], ordered[target] = ordered[target], ordered[index]
+            for position, u in enumerate(ordered, start=1):
+                if u.sort_order != position:
+                    u.sort_order = position
+                    u.save(update_fields=["sort_order"])
+        return ok(serialize_class(unit), message="Class moved")
+
+    @staticmethod
+    def _reorder(request):
+        ids = (request.data or {}).get("ids")
+        if not isinstance(ids, list) or not ids:
+            return error("ids must be a non-empty list.")
+        ids = [str(i) for i in ids]
+        units = {u.public_id: u for u in Unit.objects.filter(public_id__in=ids)}
+        if len(units) != len(set(ids)):
+            return error("One or more classes not found.", status=404)
+        with transaction.atomic():
+            for position, pid in enumerate(ids, start=1):
+                unit = units[pid]
+                if unit.sort_order != position:
+                    unit.sort_order = position
+                    unit.save(update_fields=["sort_order"])
+            position = len(ids)
+            for unit in Unit.objects.exclude(public_id__in=ids).order_by("sort_order", "label"):
+                position += 1
+                if unit.sort_order != position:
+                    unit.sort_order = position
+                    unit.save(update_fields=["sort_order"])
+        return ok(
+            [serialize_class(c) for c in Unit.objects.order_by("sort_order", "label")],
+            message="Classes reordered",
+        )
+
+    def post(self, request, public_id=None):
+        if public_id == "reorder":
+            return self._reorder(request)
+        if public_id:
+            return self._move(request, public_id)
         payload = alias_params(request.data)
         label = str(payload.get("label") or "").strip()
         if not label:
             return error("Class label is required.")
         if Unit.objects.filter(label__iexact=label).exists():
             return error("This class already exists.")
-        unit = Unit.objects.create(
-            label=label,
-            public_id=_new_public_id("cls"),
-            has_departments=bool(payload.get("hasDepartments")),
-        )
+        sort_order = None
+        if payload.get("sortOrder") not in (None, ""):
+            try:
+                sort_order = int(payload["sortOrder"])
+            except (TypeError, ValueError):
+                return error("Sort order must be a number.")
+            if sort_order < 0:
+                return error("Sort order must be a number.")
+        explicit_order = sort_order is not None
+        if sort_order is None:
+            # No explicit position: append at the end of the ladder.
+            last = (
+                Unit.objects.order_by("-sort_order")
+                .values_list("sort_order", flat=True)
+                .first()
+                or 0
+            )
+            sort_order = last + 1
+        raw_sections = payload.get("sections")
+        section_names = []
+        if raw_sections not in (None, ""):
+            if not isinstance(raw_sections, list):
+                return error("Sections must be a list of names.")
+            seen = set()
+            for raw in raw_sections:
+                name = str(raw or "").strip()
+                if not name or name.lower() in seen:
+                    continue
+                seen.add(name.lower())
+                section_names.append(name)
+        raw_departments = payload.get("departments")
+        department_names = []
+        if raw_departments not in (None, ""):
+            if not isinstance(raw_departments, list):
+                return error("Departments must be a list of names.")
+            seen = set()
+            for raw in raw_departments:
+                name = str(raw or "").strip()
+                if not name or name.lower() in seen:
+                    continue
+                seen.add(name.lower())
+                department_names.append(name)
+        start_t = end_t = None
+        if "startTime" in payload or "endTime" in payload:
+            start_t, end_t, err = parse_hours(payload)
+            if err:
+                return error(err)
+            if start_t and end_t and end_t <= start_t:
+                return error("End time must be after start time.")
+        with transaction.atomic():
+            if explicit_order:
+                # Picked position = insert: classes at/below the spot step one
+                # rung down so the new class takes the slot.
+                Unit.objects.filter(sort_order__gte=sort_order).update(
+                    sort_order=F("sort_order") + 1
+                )
+            unit = Unit.objects.create(
+                label=label,
+                public_id=_new_public_id("cls"),
+                sort_order=sort_order,
+                has_departments=bool(payload.get("hasDepartments")) or bool(department_names),
+                start_time=start_t,
+                end_time=end_t,
+            )
+            for name in section_names:
+                Section.objects.create(unit=unit, label=name)
+            for name in department_names:
+                Department.objects.create(unit=unit, label=name)
         return ok(serialize_class(unit), message="Class created", status=201)
 
     def put(self, request, public_id=None):
@@ -517,8 +761,26 @@ class MetaClassesView(EnvelopeMixin, APIView):
             if Unit.objects.filter(label__iexact=label).exclude(pk=unit.pk).exists():
                 return error("This class already exists.")
             unit.label = label
+        if "sortOrder" in payload:
+            try:
+                sort_order = int(payload["sortOrder"])
+            except (TypeError, ValueError):
+                return error("Sort order must be a number.")
+            if sort_order < 0:
+                return error("Sort order must be a number.")
+            unit.sort_order = sort_order
         if "hasDepartments" in payload:
             unit.has_departments = bool(payload["hasDepartments"])
+        if "startTime" in payload or "endTime" in payload:
+            start_t, end_t, err = parse_hours(payload)
+            if err:
+                return error(err)
+            eff_start = start_t if "startTime" in payload else unit.start_time
+            eff_end = end_t if "endTime" in payload else unit.end_time
+            if eff_start and eff_end and eff_end <= eff_start:
+                return error("End time must be after start time.")
+            unit.start_time = eff_start
+            unit.end_time = eff_end
         unit.save()
         return ok(serialize_class(unit), message="Class updated")
 
@@ -535,6 +797,8 @@ class MetaClassesView(EnvelopeMixin, APIView):
 
 class MetaDepartmentsView(EnvelopeMixin, APIView):
     """Departments/groups inside one class (Science, Arts, Commerce)."""
+
+    permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
 
     def get(self, request):
         params = alias_params(request.query_params)
@@ -572,26 +836,10 @@ class MetaDepartmentsView(EnvelopeMixin, APIView):
         return ok(None, message="Department removed")
 
 
-class MetaBatchesView(EnvelopeMixin, APIView):
-    def get(self, request):
-        include_inactive = request.query_params.get("includeInactive") == "true"
-        qs = Section.objects.select_related("unit").filter(is_active=True)
-        if include_inactive:
-            qs = Section.objects.select_related("unit").all()
-        data = [
-            {
-                "id": s.public_id,
-                "name": s.label,
-                "unitId": s.unit.public_id if s.unit else "",
-                "isActive": s.is_active,
-            }
-            for s in qs
-        ]
-        return ok(data, message="Sections retrieved")
-
-
 class MetaSectionsView(EnvelopeMixin, APIView):
-    """Sections of a class (A, B, C…)."""
+    """Sections of a class (A, B, C… or themed names like Rose)."""
+
+    permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
 
     def get(self, request):
         params = alias_params(request.query_params)
@@ -615,7 +863,7 @@ class MetaSectionsView(EnvelopeMixin, APIView):
         unit = Unit.objects.filter(public_id=str(payload.get("unitId") or "")).first()
         if not unit:
             return error("Class not found.")
-        if Section.objects.filter(unit=unit, label=label).exists():
+        if Section.objects.filter(unit=unit, label__iexact=label).exists():
             return error("This section already exists in the class.")
         section = Section.objects.create(unit=unit, label=label, is_active=True)
         return ok(serialize_section(section), message="Section created", status=201)
@@ -631,6 +879,8 @@ class MetaSectionsView(EnvelopeMixin, APIView):
 
 
 class MetaSessionsView(EnvelopeMixin, APIView):
+    permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
+
     def get(self, request):
         return ok(
             [serialize_session(s) for s in AcademicSession.objects.all()],
@@ -648,7 +898,6 @@ class MetaSessionsView(EnvelopeMixin, APIView):
             label=label,
             start_date=payload.get("startDate") or None,
             end_date=payload.get("endDate") or None,
-            is_active=False,
         )
         return ok(serialize_session(session), message="Session created", status=201)
 
@@ -682,6 +931,8 @@ class MetaSessionsView(EnvelopeMixin, APIView):
 
 
 class MetaSubjectsView(EnvelopeMixin, APIView):
+    permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
+
     def get(self, request):
         """Every subject, carrying the class it belongs to.
 

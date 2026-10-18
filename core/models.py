@@ -57,6 +57,22 @@ class SystemConfig(TimeStampedModel):
         AFTER_PUBLISH = "after_publish", "After publish"
         PER_STUDENT = "per_student", "Per student"
 
+    class ExamEntryMode(models.TextChoices):
+        """Who fills each exam subject's numbers (category + CQ/MCQ bars).
+
+        ``admin`` is the classic flow: the admin types every subject while
+        creating the exam. ``teacher`` lets the admin publish only the exam
+        shell and each subject's assigned teacher fills their own row from the
+        teacher panel. ``marks`` keeps the admin typing subjects (higher bars,
+        full-marks setup) but hands only the student marks entry to each
+        subject's teacher. Per-institute, super-admin only; the default keeps
+        the old behaviour so existing exams are untouched.
+        """
+
+        ADMIN = "admin", "Admin"
+        TEACHER = "teacher", "Teacher"
+        MARKS = "marks", "Teacher (marks only)"
+
     platform_name = models.CharField(max_length=255)
     school_address = models.CharField(max_length=512, blank=True, default="")
     school_phone = models.CharField(max_length=64, blank=True, default="")
@@ -103,6 +119,15 @@ class SystemConfig(TimeStampedModel):
     # page in the admin panel at all — then only the super admin can reach it.
     # On by default so existing installs keep the page they already have.
     admin_filters_enabled = models.BooleanField(default=True)
+    exam_entry_mode = models.CharField(
+        max_length=20,
+        choices=ExamEntryMode.choices,
+        default=ExamEntryMode.ADMIN,
+    )
+    # Exam routine entry style. Off (default) = the standard school routine:
+    # one subject per sitting. On = a sitting may cover several subjects
+    # (oral/mixed sittings), which the exam form then offers as chips.
+    exam_combined_sitting = models.BooleanField(default=False)
 
     class Meta:
         verbose_name = "System Config"

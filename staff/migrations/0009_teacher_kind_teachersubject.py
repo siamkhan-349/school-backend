@@ -5,6 +5,9 @@ class Migration(migrations.Migration):
 
     dependencies = [
         ('staff', '0008_remove_teacher_tax_percent'),
+        # TeacherSubject FK points at academics.subject — without this edge a
+        # fresh (test) database can replay staff.0009 before Subject exists.
+        ('academics', '0001_initial'),
     ]
 
     operations = [

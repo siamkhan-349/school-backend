@@ -201,6 +201,8 @@ class SystemConfigView(EnvelopeMixin, APIView):
             "entrySmsEnabled": bool(getattr(config, "entry_sms_enabled", False)),
             "exitSmsEnabled": bool(getattr(config, "exit_sms_enabled", False)),
             "adminFiltersEnabled": config.admin_filters_enabled,
+            "examEntryMode": getattr(config, "exam_entry_mode", "admin"),
+            "examCombinedSitting": bool(getattr(config, "exam_combined_sitting", False)),
             "enabledModules": enabled,
             "updatedAt": as_datetime_iso(config.updated_at),
         }
@@ -342,6 +344,27 @@ class SystemConfigView(EnvelopeMixin, APIView):
             config.result_sms_template_id = str(payload["resultSmsTemplateId"] or "")
         if "adminFiltersEnabled" in payload:
             config.admin_filters_enabled = bool(payload["adminFiltersEnabled"])
+        # Super-admin only (not in ADMIN_WRITABLE_CONFIG_FIELDS): who fills
+        # each exam subject's numbers — the admin (classic), its teacher
+        # (shell + fill), or the admin fills bars while the teacher enters marks.
+        if "examEntryMode" in payload:
+            valid_entry_modes = {value for value, _ in SystemConfig.ExamEntryMode.choices}
+            if payload["examEntryMode"] not in valid_entry_modes:
+                return Response(
+                    {
+                        "success": False,
+                        "message": "examEntryMode must be admin, teacher or marks.",
+                        "errors": {},
+                    },
+                    status=http_status.HTTP_400_BAD_REQUEST,
+                )
+            config.exam_entry_mode = payload["examEntryMode"]
+        # Combined exam sittings (super-admin only — not in
+        # ADMIN_WRITABLE_CONFIG_FIELDS): off keeps the standard one-subject
+        # sitting; on lets the exam routine builder put several subjects into
+        # one sitting (oral/mixed exams).
+        if "examCombinedSitting" in payload:
+            config.exam_combined_sitting = bool(payload["examCombinedSitting"])
         # Tap auto-SMS toggles (super-admin only — not in ADMIN_WRITABLE_CONFIG_FIELDS).
         if "entrySmsEnabled" in payload:
             config.entry_sms_enabled = bool(payload["entrySmsEnabled"])
@@ -371,9 +394,12 @@ class SchoolModulesView(EnvelopeMixin, APIView):
     def get(self, request):
         sub = active_subscription()
         enabled = resolve_enabled_modules(sub.enabled_modules if sub else all_module_keys())
+        config = SystemConfig.objects.filter(pk=1).first()
         return ok(
             {
                 "modules": enabled,
+                "examEntryMode": getattr(config, "exam_entry_mode", "admin"),
+                "examCombinedSitting": bool(getattr(config, "exam_combined_sitting", False)),
             },
             message="Modules",
         )

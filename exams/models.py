@@ -74,6 +74,17 @@ class ExamSubject(TimeStampedModel):
     exam = models.ForeignKey(
         Exam, on_delete=models.CASCADE, related_name="subjects", db_index=True
     )
+    # The academics subject this row belongs to (auto-created rows always
+    # carry it). Null on hand-typed rows — teacher ownership then falls back
+    # to matching the name against the class's TeacherSubject mappings.
+    subject = models.ForeignKey(
+        "academics.Subject",
+        on_delete=models.SET_NULL,
+        related_name="exam_subjects",
+        null=True,
+        blank=True,
+        db_index=True,
+    )
     name = models.CharField(max_length=255, db_index=True)
     full_marks = models.DecimalField(max_digits=8, decimal_places=2, default=100)
     pass_marks = models.DecimalField(max_digits=8, decimal_places=2, default=33)

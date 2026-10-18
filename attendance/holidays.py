@@ -73,3 +73,23 @@ def late_threshold():
     if not cfg:
         return ""
     return cfg.late_time or cfg.school_start_time or ""
+
+
+def class_times(unit):
+    """(start "HH:MM", end "HH:MM") for ``unit`` — the class's own hours when
+    set, else the school-wide timings. Each side falls back independently."""
+    s_raw, e_raw = school_times()
+    if unit is None:
+        return s_raw, e_raw
+    return (
+        unit.start_time.strftime("%H:%M") if unit.start_time else s_raw,
+        unit.end_time.strftime("%H:%M") if unit.end_time else e_raw,
+    )
+
+
+def class_late_threshold(unit):
+    """Late cutoff for a class: its own start time when set, else the
+    school-wide rule (explicit late time, else school start)."""
+    if unit is not None and unit.start_time:
+        return unit.start_time.strftime("%H:%M")
+    return late_threshold()

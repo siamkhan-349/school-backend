@@ -38,12 +38,14 @@ def day_subjects(label, day_index):
         return [pool[(day_index + p) % len(pool)] for p in range(len(PERIODS))]
     return SUBJECTS_BY_DAY[["Sat", "Sun", "Mon", "Tue", "Wed", "Thu"][day_index]]
 EXAM_ROWS = [
-    # date, start, end, subjects
-    ("2026-12-13", "10:00", "13:00", ["Bangla 1st Paper"]),
-    ("2026-12-14", "10:00", "13:00", ["English 1st Paper"]),
-    ("2026-12-15", "10:00", "13:00", ["Mathematics"]),
-    ("2026-12-16", "10:00", "13:00", ["Science", "Bangladesh and Global Studies"]),
-    ("2026-12-17", "10:00", "12:00", ["Religion", "ICT"]),
+    # date, start, end, subject — one subject per sitting (school standard)
+    ("2026-12-13", "10:00", "13:00", "Bangla 1st Paper"),
+    ("2026-12-14", "10:00", "13:00", "English 1st Paper"),
+    ("2026-12-15", "10:00", "13:00", "Mathematics"),
+    ("2026-12-16", "10:00", "12:00", "Science"),
+    ("2026-12-16", "12:30", "13:30", "Bangladesh and Global Studies"),
+    ("2026-12-17", "10:00", "11:00", "Religion"),
+    ("2026-12-17", "11:30", "12:30", "ICT"),
 ]
 
 
@@ -85,22 +87,16 @@ class Command(BaseCommand):
                         status="active", routine_type="class",
                     )
                     n += 1
-        for raw_date, start, end, subs in EXAM_ROWS:
+        for raw_date, start, end, sub in EXAM_ROWS:
             d = _date.fromisoformat(raw_date)
             day = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][d.weekday()]
             for label, unit in units.items():
                 existing = {s.label for s in Subject.objects.filter(unit=unit)}
-                subs_t = [s for s in subs if s in existing]
-                if not subs_t:
+                if sub not in existing:
                     continue
-                first = None
-                for sub in subs_t:
-                    subject = pick_subject(unit, sub)
-                    if first is None:
-                        first = subject
+                subject = pick_subject(unit, sub)
                 Routine.objects.create(
-                    unit=unit, section=None, subject=first,
-                    extra_subjects=[s for s in subs if s != first.label],
+                    unit=unit, section=None, subject=subject,
                     teacher=teachers[0] if teachers else None,
                     extra_teachers=[t.public_id for t in teachers[1:3] if t.public_id],
                     room="Exam Hall", title="Annual Exam 2026",

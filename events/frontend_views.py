@@ -9,6 +9,8 @@ from rest_framework.status import HTTP_400_BAD_REQUEST
 from rest_framework.viewsets import ModelViewSet
 
 from core.api import EnvelopeMixin, as_datetime_iso, ok
+from core.permissions import ModuleGatePermission
+from students.permissions import IsManagementStaffOrReadOnly
 
 from .models import Event
 
@@ -54,6 +56,7 @@ class EventViewSet(EnvelopeMixin, ModelViewSet):
     serializer_class = EventFrontSerializer
     lookup_field = "pk"
     pagination_class = None
+    permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
 
     def get_queryset(self):
         return apply_event_filters(self.queryset.all(), self.request.query_params)

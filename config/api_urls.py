@@ -16,7 +16,6 @@ from accounts.frontend_views import (
     CoachingUserView,
 )
 from academics.frontend_views import (
-    MetaBatchesView,
     MetaClassesView,
     MetaDepartmentsView,
     MetaSectionsView,
@@ -42,6 +41,7 @@ from core.frontend_views import (
 )
 from events.frontend_views import EventViewSet
 from exams.school_views import ParentResultsView, SchoolResultViewSet
+from exams.teacher_views import TeacherExamViewSet
 from finance.frontend_views import (
     FeeCatalogOverviewView,
     FeeCatalogView,
@@ -91,17 +91,26 @@ urlpatterns = [
         StudentViewSet.as_view({"post": "bulk_status"}),
         name="students-bulk-status",
     ),
-    path("students/demo", StudentViewSet.as_view({"get": "demo"}), name="students-demo"),
     path("students/<int:pk>", StudentViewSet.as_view(student_detail), name="students-detail"),
     path(
         "students/<int:pk>/payments",
         StudentViewSet.as_view({"get": "payments"}),
         name="students-payments",
     ),
+    path(
+        "students/<int:pk>/photo",
+        StudentViewSet.as_view({"post": "photo", "delete": "photo"}),
+        name="students-photo",
+    ),
     # Teachers / staff / employees / leaves
     path("teachers", TeacherViewSet.as_view({"get": "list", "post": "create"}), name="teachers-list"),
     path("teachers/me", TeacherViewSet.as_view({"get": "me"}), name="teachers-me"),
     path("teachers/<str:public_id>", TeacherViewSet.as_view(teacher_detail), name="teachers-detail"),
+    path(
+        "teachers/<str:public_id>/photo",
+        TeacherViewSet.as_view({"post": "photo", "delete": "photo"}),
+        name="teachers-photo",
+    ),
     path("teacher-subjects", TeacherSubjectViewSet.as_view({"get": "list", "post": "create"}), name="teacher-subjects-list"),
     path("teacher-subjects/<str:public_id>", TeacherSubjectViewSet.as_view({"delete": "destroy"}), name="teacher-subjects-detail"),
     path("salary-types", SalaryTypeViewSet.as_view({"get": "list", "post": "create"}), name="salary-types-list"),
@@ -137,8 +146,6 @@ urlpatterns = [
     path("meta/sections/<str:public_id>", MetaSectionsView.as_view(), name="meta-sections-detail"),
     path("meta/sessions", MetaSessionsView.as_view(), name="meta-sessions"),
     path("meta/sessions/<str:public_id>", MetaSessionsView.as_view(), name="meta-sessions-detail"),
-    path("meta/sessions/<str:public_id>", MetaSessionsView.as_view(), name="meta-sessions-detail"),
-    path("meta/batches", MetaBatchesView.as_view(), name="meta-batches"),
     path("meta/subjects", MetaSubjectsView.as_view(), name="meta-subjects"),
     path("meta/subjects/<str:public_id>", MetaSubjectsView.as_view(), name="meta-subjects-detail"),
     # Exams / results (school shape, no OMR)
@@ -153,6 +160,24 @@ urlpatterns = [
         "results/<int:pk>/results",
         SchoolResultViewSet.as_view({"get": "results"}),
         name="results-computed",
+    ),
+    path(
+        "results/<int:pk>/subjects/<int:subject_id>",
+        SchoolResultViewSet.as_view({"put": "patch_subject", "patch": "patch_subject"}),
+        name="results-subject",
+    ),
+    # Teacher panel: own subject config + marks entry (teacher-entry mode only)
+    path("teacher-exams", TeacherExamViewSet.as_view({"get": "list"}), name="teacher-exams-list"),
+    path("teacher-exams/<int:pk>", TeacherExamViewSet.as_view({"get": "retrieve"}), name="teacher-exams-detail"),
+    path(
+        "teacher-exams/<int:pk>/subjects/<int:subject_id>",
+        TeacherExamViewSet.as_view({"put": "patch_subject", "patch": "patch_subject"}),
+        name="teacher-exams-subject",
+    ),
+    path(
+        "teacher-exams/<int:pk>/marks",
+        TeacherExamViewSet.as_view({"post": "save_marks"}),
+        name="teacher-exams-marks",
     ),
     # Finance (dues + deductions ride before the detail catch-alls)
     path("payments", PaymentViewSet.as_view({"get": "list", "post": "create"}), name="payments-list"),

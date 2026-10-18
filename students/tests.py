@@ -28,7 +28,7 @@ class BulkStudentTestsBase(TestCase):
             status=Module.Status.ACTIVE,
         )
         Subscription.objects.create(
-            status=Subscription.Status.ACTIVE, enabled_modules=["core"]
+            status=Subscription.Status.ACTIVE, enabled_modules=["core", "students"]
         )
         self.admin = User.objects.create_user(
             "boss", "pw", name="Boss", role=User.Role.ADMIN
@@ -322,13 +322,11 @@ class StudentCreateTests(BulkStudentTestsBase):
 class StudentChargingTests(BulkStudentTestsBase):
     """An admission form and the server agree on what a student owes.
 
-    `Subject` holds the subjects a class teaches and the fees charged at
-    admission in one table, and a student's relation reaches both. The fee is
-    priced; the subjects are not, because a subject the student studies is not
-    a debt. So the API reads a {label: amount} map as the charge, and a bare
-    list of names — which is how the form says "these, and no money" — as no
-    charge at all. Getting this wrong is what turned a ৳20,000 course into a
-    ৳22,400 bill for four subjects nobody was asked to pay for.
+    The bill is the class/department fee structure: the form sends a totalAmount
+    plus one feeDues row per charge. Per-subject amounts are a study-time
+    snapshot and never money owed — reading the {label: amount} subject map as
+    the charge is what turned a ৳20,000 course into a ৳22,400 bill for four
+    subjects nobody was asked to pay for.
     """
 
     def _create(self, **extra):
@@ -361,12 +359,16 @@ class StudentChargingTests(BulkStudentTestsBase):
             label="Course", status=Subject.FeeType.ADMISSION, amount=20000
         )
 
-        response = self._create(subjects={"Bangla": 0, "Physics": 0, "Course": 20000})
+        response = self._create(
+            subjects={"Bangla": 0, "Physics": 0, "Course": 20000},
+            feeDues=[{"name": "Course", "amount": 20000}],
+            totalAmount=20000,
+        )
 
         self.assertEqual(response.status_code, 201, response.data)
         student = Student.objects.get(name="Nadia")
         # The subjects are still on the record — they are what the student
-        # studies — but only the fee is money owed.
+        # studies — but their catalogue prices never become money owed.
         self.assertEqual(
             sorted(ss.subject.label for ss in student.studentsubjects.all()),
             ["Bangla", "Course", "Physics"],
@@ -379,7 +381,11 @@ class StudentChargingTests(BulkStudentTestsBase):
         Subject.objects.create(
             label="Course", status=Subject.FeeType.ADMISSION, amount=20000
         )
-        self._create(subjects={"Bangla": 0, "Course": 20000})
+        self._create(
+            subjects={"Bangla": 0, "Course": 20000},
+            feeDues=[{"name": "Course", "amount": 20000}],
+            totalAmount=20000,
+        )
         student = Student.objects.get(name="Nadia")
 
         response = self.client.put(
@@ -390,6 +396,8 @@ class StudentChargingTests(BulkStudentTestsBase):
                 "status": "active",
                 "unitId": self.unit.public_id,
                 "subjects": {"Bangla": 0, "Course": 15000},
+                "feeDues": [{"name": "Course", "amount": 15000}],
+                "totalAmount": 15000,
             },
             format="json",
         )
@@ -397,3 +405,4 @@ class StudentChargingTests(BulkStudentTestsBase):
         self.assertEqual(response.status_code, 200, response.data)
         student.refresh_from_db()
         self.assertEqual(float(student.total_amount), 15000)
+        self.assertEqual(float(student.due_amount), 15000)

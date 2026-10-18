@@ -10,7 +10,6 @@ urlpatterns = [
     path('test/', ApiListView.as_view(), name='api-test'),
     path('admin/', admin.site.urls),
     path('api/auth/', include('accounts.urls')),
-    path('api/', include('students.urls')),
 ]
 
 if settings.DEBUG:

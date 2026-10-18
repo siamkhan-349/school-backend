@@ -9,6 +9,8 @@ from rest_framework.views import APIView
 from rest_framework.viewsets import ModelViewSet
 
 from core.api import EnvelopeMixin, as_datetime_iso, ok
+from core.permissions import ModuleGatePermission
+from students.permissions import IsManagementStaffOrReadOnly
 
 from accounts.permissions import IsSuperAdminOrReadOnly
 
@@ -264,6 +266,8 @@ def _student_data_vars(recipient_ids):
 
 
 class SmsSendBaseView(EnvelopeMixin, APIView):
+    permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
+
     @staticmethod
     def _audience_recipients(audience, unit_id):
         """Recipients for a school audience + class.

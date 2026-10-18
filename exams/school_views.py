@@ -5,17 +5,166 @@ with none of the coaching template/OMR machinery. Lives beside the coaching
 ``ResultViewSet`` so old data keeps working while the school UI uses this.
 """
 
+from django.db.models import Q
 from rest_framework.decorators import action
 from rest_framework.viewsets import ModelViewSet
 
 from core.api import EnvelopeMixin, EnvelopePagination, as_date_iso, ok
+from core.models import SystemConfig
+from core.permissions import ModuleGatePermission
 from core.school import alias_params, error, grade_from_marks
+from staff.models import TeacherSubject
 from students.models import Student
 
 from .models import ExamSubject, Exam, ResultEntry
+from .permissions import IsAdminOrSuperadmin
 
 
-def serialize_subject(s):
+def exam_entry_mode():
+    """Who fills subject rows institute-wide (super-admin switch).
+
+    ``admin`` (default) keeps the classic flow; ``teacher`` lets the admin
+    publish only the shell and each subject's teacher fills their own row;
+    ``marks`` keeps the admin doing the subject setup and gives only the
+    student marks entry to each subject's teacher.
+    """
+    config = SystemConfig.objects.filter(pk=1).first()
+    if config:
+        return config.exam_entry_mode
+    return SystemConfig.ExamEntryMode.ADMIN
+
+
+def _as_bool(value, default=True):
+    """JSON booleans arrive as bools; tolerate string forms too."""
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() not in ("false", "0", "no", "")
+    return bool(value)
+
+
+def _link_subject(unit, name):
+    """The class's academics subject a hand-typed row refers to (best effort)."""
+    from academics.models import Subject
+
+    if not unit or not name:
+        return None
+    return (
+        Subject.objects.filter(
+            unit=unit, label__iexact=name.strip(), category="subject", is_active=True
+        )
+        .order_by("pk")
+        .first()
+    )
+
+
+def _auto_subjects(unit, department, include_common=True):
+    """Class subjects a teacher-mode shell starts with (same scoping as the
+    create form: department rows, optionally plus the common ones, deduped by
+    label)."""
+    from academics.models import Subject
+
+    if unit is None:
+        return []
+    qs = (
+        Subject.objects.filter(
+            unit=unit,
+            is_active=True,
+            category="subject",
+            status=Subject.FeeType.SUBJECT,
+        )
+        .select_related("department")
+        .order_by("label")
+    )
+    if department is not None:
+        if include_common:
+            qs = qs.filter(Q(department=department) | Q(department__isnull=True))
+        else:
+            qs = qs.filter(department=department)
+    seen = set()
+    out = []
+    for s in qs:
+        key = (s.label or "").strip().lower()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(s)
+    return out
+
+
+def subject_teachers(exam):
+    """exam-subject pk -> assigned teachers (via the TeacherSubject mapping).
+
+    Linked rows match on the academics subject FK; rows typed by hand fall
+    back to name matching inside the exam's class.
+    """
+    subs = list(exam.subjects.all())
+    out = {}
+    linked = {s.pk: s.subject_id for s in subs if s.subject_id}
+    if linked:
+        by_subject = {}
+        for r in (
+            TeacherSubject.objects.filter(subject_id__in=set(linked.values()))
+            .select_related("teacher")
+            .order_by("teacher__name")
+        ):
+            by_subject.setdefault(r.subject_id, {})[r.teacher_id] = r.teacher
+        for pk, subject_id in linked.items():
+            out[pk] = list(by_subject.get(subject_id, {}).values())
+    unlinked = [s for s in subs if not s.subject_id]
+    if unlinked:
+        by_label = {}
+        for r in (
+            TeacherSubject.objects.filter(subject__unit=exam.unit)
+            .select_related("teacher", "subject")
+            .order_by("teacher__name")
+        ):
+            label = (r.subject.label or "").strip().lower()
+            by_label.setdefault(label, {})[r.teacher_id] = r.teacher
+        for s in unlinked:
+            out[s.pk] = list(by_label.get(s.name.strip().lower(), {}).values())
+    return out
+
+
+def pending_subjects(exam):
+    """Names of subject rows not configured yet (teacher-entry mode)."""
+    return [s.name for s in exam.subjects.all() if float(s.full_marks or 0) <= 0]
+
+
+def pending_message(names):
+    return (
+        "Subject setup is incomplete: "
+        + ", ".join(names)
+        + ". Assign teachers or fill the subjects from the exam page first."
+    )
+
+
+def _save_subject_config(exam, sub, payload):
+    """Validate + save one subject row (shared by admin and teacher paths)."""
+    if exam.status == Exam.Status.PUBLISHED:
+        return None, "Published exams are locked. Unpublish first."
+    merged = {
+        "name": sub.name,
+        "fullMarks": payload.get("fullMarks", sub.full_marks),
+        "passMarks": payload.get("passMarks", sub.pass_marks),
+        "cqFull": payload.get("cqFull", sub.cq_full),
+        "cqPass": payload.get("cqPass", sub.cq_pass),
+        "mcqFull": payload.get("mcqFull", sub.mcq_full),
+        "mcqPass": payload.get("mcqPass", sub.mcq_pass),
+        "passRule": payload.get("passRule", sub.pass_rule),
+    }
+    cleaned, err = _clean_subjects([merged])
+    if err:
+        return None, err
+    for k, v in cleaned[0].items():
+        setattr(sub, k, v)
+    sub.save()
+    _rollup(exam)
+    return sub, None
+
+
+def serialize_subject(s, owners=None):
+    teachers = (owners or {}).get(s.pk, [])
     return {
         "id": str(s.pk),
         "name": s.name,
@@ -27,11 +176,19 @@ def serialize_subject(s):
         "mcqPass": float(s.mcq_pass or 0),
         "passRule": s.pass_rule,
         "hasSplit": s.has_split,
+        # Teacher-entry support: ``configured`` false while a row waits for
+        # its subject teacher; teacher* say who owns it right now.
+        "configured": float(s.full_marks or 0) > 0,
+        "subjectId": s.subject.public_id if s.subject_id else "",
+        "teacherId": teachers[0].public_id if teachers else "",
+        "teacherName": teachers[0].name if teachers else "",
+        "teacherCount": len(teachers),
     }
 
 
 def serialize_exam(exam):
-    subjects = [serialize_subject(s) for s in exam.subjects.all()]
+    owners = subject_teachers(exam)
+    subjects = [serialize_subject(s, owners) for s in exam.subjects.all()]
     return {
         "id": str(exam.pk),
         "name": exam.name,
@@ -118,6 +275,7 @@ class SchoolResultViewSet(EnvelopeMixin, ModelViewSet):
     queryset = Exam.objects.select_related("unit", "section", "department").all()
     pagination_class = EnvelopePagination
     lookup_field = "pk"
+    permission_classes = [IsAdminOrSuperadmin, ModuleGatePermission]
 
     def get_queryset(self):
         from academics.models import Department, Section, Unit
@@ -171,9 +329,35 @@ class SchoolResultViewSet(EnvelopeMixin, ModelViewSet):
                 return error("Department not found.")
             if department.unit_id != unit.id:
                 return error("Department does not belong to this class.")
-        subjects, err = _clean_subjects(payload.get("subjects"))
-        if err:
-            return error(err)
+        if exam_entry_mode() == SystemConfig.ExamEntryMode.TEACHER:
+            # Shell-only create: every class subject becomes a pending row
+            # (full_marks 0) that its assigned teacher fills in later.
+            subjects = [
+                {
+                    "name": s.label,
+                    "full_marks": 0,
+                    "pass_marks": 0,
+                    "cq_full": 0,
+                    "cq_pass": 0,
+                    "mcq_full": 0,
+                    "mcq_pass": 0,
+                    "pass_rule": ExamSubject.PassRule.SEPARATE,
+                    "subject": s,
+                }
+                for s in _auto_subjects(
+                    unit, department, include_common=_as_bool(payload.get("includeCommon"))
+                )
+            ]
+            if not subjects:
+                return error(
+                    "No subjects found for this class. Add them from Academics first."
+                )
+        else:
+            subjects, err = _clean_subjects(payload.get("subjects"))
+            if err:
+                return error(err)
+            for s in subjects:
+                s["subject"] = _link_subject(unit, s["name"])
         exam = Exam.objects.create(
             name=name,
             exam_date=payload.get("examDate"),
@@ -195,6 +379,10 @@ class SchoolResultViewSet(EnvelopeMixin, ModelViewSet):
             valid = {value for value, _ in Exam.Status.choices}
             if status_value not in valid:
                 return error("Invalid status.")
+            if status_value in ("active", "published"):
+                pending = pending_subjects(exam)
+                if pending:
+                    return error(pending_message(pending))
             exam.status = status_value
             exam.save(update_fields=["status"])
             message = "Result published" if status_value == "published" else "Exam updated"
@@ -206,6 +394,15 @@ class SchoolResultViewSet(EnvelopeMixin, ModelViewSet):
                 setattr(exam, attr, payload[key])
         if "status" in payload:
             exam.status = payload["status"]
+        # Teacher-entry: an exam cannot go live while any subject still waits
+        # for its teacher (rows with full_marks 0). A payload that replaces the
+        # subjects list outright is always fully configured, so only guard the
+        # path that keeps the existing rows.
+        new_status = str(payload.get("status") or exam.status)
+        if new_status in ("active", "published") and "subjects" not in payload:
+            pending = pending_subjects(exam)
+            if pending:
+                return error(pending_message(pending))
         if "subjects" in payload:
             subjects, err = _clean_subjects(payload.get("subjects"))
             if err:
@@ -218,10 +415,13 @@ class SchoolResultViewSet(EnvelopeMixin, ModelViewSet):
                     old.delete()
                 else:
                     row = wanted.pop(old.name.lower())
+                    if old.subject_id is None:
+                        row["subject"] = _link_subject(exam.unit, row["name"])
                     for k, v in row.items():
                         setattr(old, k, v)
                     old.save()
             for s in wanted.values():
+                s["subject"] = _link_subject(exam.unit, s["name"])
                 ExamSubject.objects.create(exam=exam, **s)
         exam.save()
         _rollup(exam)
@@ -230,6 +430,24 @@ class SchoolResultViewSet(EnvelopeMixin, ModelViewSet):
     def destroy(self, request, *args, **kwargs):
         self.get_object().delete()
         return ok(None, message="Exam removed")
+
+    @action(detail=True, methods=["patch", "put"], url_path=r"subjects/(?P<subject_id>\d+)")
+    def patch_subject(self, request, pk=None, subject_id=None):
+        """Admin: fill/replace one subject row in place.
+
+        Teacher-entry mode blocks publish until every row carries numbers;
+        the admin can fill the rows whose teacher is missing right from the
+        exam page. Doubles as the classic-mode per-row edit.
+        """
+        exam = self.get_object()
+        sub = exam.subjects.filter(pk=subject_id).first()
+        if sub is None:
+            return error("Subject not found.", status=404)
+        payload = alias_params(request.data) if isinstance(request.data, dict) else {}
+        sub, err = _save_subject_config(exam, sub, payload)
+        if err:
+            return error(err)
+        return ok(serialize_subject(sub), message="Subject saved")
 
     @action(detail=True, methods=["get", "post"], url_path="entries")
     def entries(self, request, pk=None):

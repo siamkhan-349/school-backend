@@ -13,9 +13,11 @@ from rest_framework.viewsets import ModelViewSet
 
 from core.api import EnvelopeMixin, as_date_iso, as_datetime_iso, ok
 from core.models import PaymentMethod
+from core.permissions import ModuleGatePermission
 from core.school import alias_params, error, paginated_list
 from staff.models import Employee, Leave, Teacher
 from students.models import Student, student_pks
+from students.permissions import IsManagementStaffOrReadOnly
 
 from .models import FeeHead, FeeStructure, LedgerHead, LedgerTransaction, Payment, SalaryRecord
 
@@ -183,6 +185,7 @@ class PaymentViewSet(EnvelopeMixin, ModelViewSet):
     filter_backends = [OrderingFilter]
     ordering_fields = ["payment_date", "amount", "paid"]
     ordering = ["-payment_date"]
+    permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
 
     def get_queryset(self):
         return apply_payment_filters(self.queryset.all(), self.request.query_params)
@@ -377,6 +380,8 @@ def active_fee_types():
 class FeeHeadView(EnvelopeMixin, APIView):
     """Fee heads managed in Academic Setup (one school, its own heads)."""
 
+    permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
+
     def get(self, request):
         heads = FeeHead.objects.all().order_by("label")
         return ok(
@@ -420,6 +425,8 @@ class FeeStructureOverviewView(EnvelopeMixin, APIView):
     all-zero overview would bury the configured classes).
     """
 
+    permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
+
     def get(self, request):
         rows = (
             FeeStructure.objects.select_related("unit", "department")
@@ -451,6 +458,8 @@ class FeeStructureView(EnvelopeMixin, APIView):
     department would slip past a plain unique constraint, so the dedupe
     lives here, not in the model).
     """
+
+    permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
 
     def _scope(self, payload):
         from academics.models import Department, Unit
@@ -546,6 +555,8 @@ class FeeCatalogView(EnvelopeMixin, APIView):
     creates, missing rows are left alone (delete is explicit per id).
     DELETE ?id= deactivates when dues/payments exist, else deletes.
     """
+
+    permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
 
     def _scope(self, payload):
         from academics.models import Department, Unit
@@ -698,6 +709,8 @@ class FeeCatalogView(EnvelopeMixin, APIView):
 class FeeCatalogOverviewView(EnvelopeMixin, APIView):
     """Every active catalog fee in one call — the Fee page overview."""
 
+    permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
+
     def get(self, request):
         from .models import FeeItem
 
@@ -715,6 +728,8 @@ class GenerateDuesView(EnvelopeMixin, APIView):
 
     POST {classId?, asOf?: YYYY-MM-DD} → {created, students}.
     """
+
+    permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
 
     def post(self, request):
         import datetime
@@ -881,6 +896,7 @@ class SalaryViewSet(EnvelopeMixin, ModelViewSet):
     queryset = SalaryRecord.objects.select_related("employee", "teacher")
     serializer_class = SalaryFrontSerializer
     lookup_field = "public_id"
+    permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
 
     def get_queryset(self):
         return apply_salary_filters(self.queryset.all(), self.request.query_params)
@@ -1396,6 +1412,7 @@ def serialize_txn(row):
 class LedgerHeadViewSet(EnvelopeMixin, ModelViewSet):
     queryset = LedgerHead.objects.order_by("kind", "name")
     lookup_field = "pk"
+    permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
 
     def list(self, request, *args, **kwargs):
         qs = self.queryset.all()
@@ -1443,6 +1460,7 @@ class LedgerHeadViewSet(EnvelopeMixin, ModelViewSet):
 class LedgerViewSet(EnvelopeMixin, ModelViewSet):
     queryset = LedgerTransaction.objects.order_by("-date", "-id")
     lookup_field = "public_id"
+    permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
 
     def get_queryset(self):
         qs = self.queryset.all()

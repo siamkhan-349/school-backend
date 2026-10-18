@@ -41,8 +41,11 @@ class StudentAttendance(TimeStampedModel, PublicIdModel):
     class Meta:
         ordering = ("date",)
         constraints = [
+            # One row per student per day: the morning card tap and the
+            # evening roster save share the row; `section` is a snapshot of
+            # the student's section at write time.
             models.UniqueConstraint(
-                fields=("student", "unit", "section", "date"),
+                fields=("student", "unit", "date"),
                 name="unique_student_attendance",
             )
         ]

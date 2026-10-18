@@ -68,14 +68,14 @@ class PaymentListTests(TestCase):
         response = self.client.get("/payments", {"studentId": str(self.asha.pk)})
 
         self.assertEqual(response.status_code, 200, response.data)
-        receipts = [row["receiptNumber"] for row in response.data["data"]]
+        receipts = [row["receiptNumber"] for row in response.data["data"]["items"]]
         self.assertEqual(receipts, ["RCP-1"])
 
     def test_a_search_of_the_whole_ledger_still_happens_without_the_filter(self):
         response = self.client.get("/payments")
 
         self.assertEqual(response.status_code, 200, response.data)
-        self.assertEqual(len(response.data["data"]), 2)
+        self.assertEqual(len(response.data["data"]["items"]), 2)
 
     def test_a_student_who_has_paid_nothing_is_given_an_empty_history(self):
         third = Student.objects.create(
@@ -85,16 +85,16 @@ class PaymentListTests(TestCase):
         response = self.client.get("/payments", {"studentId": str(third.pk)})
 
         self.assertEqual(response.status_code, 200, response.data)
-        self.assertEqual(response.data["data"], [])
+        self.assertEqual(response.data["data"]["items"], [])
 
     def test_an_id_that_names_nobody_is_not_read_as_a_wildcard(self):
         response = self.client.get("/payments", {"studentId": "999999"})
 
         self.assertEqual(response.status_code, 200, response.data)
-        self.assertEqual(response.data["data"], [])
+        self.assertEqual(response.data["data"]["items"], [])
 
     def test_a_non_numeric_id_is_an_empty_answer_rather_than_a_crash(self):
         response = self.client.get("/payments", {"studentId": "stu_abc"})
 
         self.assertEqual(response.status_code, 200, response.data)
-        self.assertEqual(response.data["data"], [])
+        self.assertEqual(response.data["data"]["items"], [])

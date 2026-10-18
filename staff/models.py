@@ -97,6 +97,9 @@ class TeacherSubject(TimeStampedModel, PublicIdModel):
     """Direct teacher-subject mapping (which teacher teaches which subject).
 
     Separate from Routine — subjects can be assigned without building one.
+    One teacher per subject: a class-subject never has two teachers at once
+    (Bangladesh school norm), so assigning a new teacher means unassigning
+    the old one first.
     """
 
     object_prefix = "tsb"
@@ -114,9 +117,7 @@ class TeacherSubject(TimeStampedModel, PublicIdModel):
     class Meta:
         ordering = ("subject__label",)
         constraints = [
-            models.UniqueConstraint(
-                fields=["teacher", "subject"], name="unique_teacher_subject"
-            )
+            models.UniqueConstraint(fields=["subject"], name="unique_subject_teacher")
         ]
 
     def __str__(self):

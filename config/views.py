@@ -66,16 +66,6 @@ DESCRIPTIONS = {
     "auth-refresh": 'POST {refresh} → rotated {access, refresh, user}',
     "auth-logout": "POST {refresh} → blacklist refresh (needs Bearer access)",
     "auth-me": "GET → signed-in user profile",
-        "student-list": "GET list (filters: q, classroom, section, status) / POST create (nested guardian + subjects)",
-    "student-detail": "Student by id — GET / PUT / PATCH / DELETE",
-    "student-student-attendance": "GET history (?from, ?to) / POST {date, status} mark",
-    "student-student-attendance-summary": "GET counts by status in range",
-    "student-student-fees": "GET fee breakdown by fee type",
-    "student-student-payments": "GET history / POST create (management only)",
-    "student-student-results": "GET published results (staff sees drafts)",
-    "student-student-omr-marks": "GET OMR scores",
-    "student-student-routine": "GET class routine (SAT→FRI order)",
-    "student-student-overview": "GET one-call dashboard (profile + fees + recent)",
 }
 
 STYLE = """

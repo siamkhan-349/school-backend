@@ -5,18 +5,19 @@ from decimal import Decimal
 
 from django.db.models import Q
 from rest_framework import serializers, status as http_status
-from rest_framework.decorators import action, permission_classes
+from rest_framework.decorators import action
 from rest_framework.filters import OrderingFilter
 from rest_framework.parsers import FormParser, MultiPartParser
-from rest_framework.permissions import AllowAny
 from rest_framework.viewsets import ModelViewSet
 
 from academics.models import Section, Unit, Subject
 from core.api import (EnvelopeMixin, EnvelopePagination, as_datetime_iso, ok)
+from core.permissions import ModuleGatePermission
 from core.photos import delete_photo, photo_url, save_photo
 from core.school import alias_params, error, paginated_list, unit_session_id
 
 from .models import Guardian, Student, StudentFee, StudentSubject, student_pks
+from .permissions import IsAdminWriteOrReadOnly, IsManagementStaffOrReadOnly
 
 
 def resolve_subject(label, unit=None):
@@ -324,6 +325,43 @@ class StudentFrontSerializer(serializers.Serializer):
             raise serializers.ValidationError("This card ID is already assigned.")
         return text
 
+    def validate(self, attrs):
+        """One roll per class + section (the DB constraint is the last line).
+
+        Without this check the unique (unit, section, roll) constraint turns a
+        duplicate into an unhandled IntegrityError (500); the caller deserves
+        the same 400 it gets for a duplicate card.
+        """
+        instance = self.instance
+        unit_obj = instance.unit if instance is not None else None
+        section_obj = instance.section if instance is not None else None
+        if "unitId" in attrs:
+            unit_obj = Unit.objects.filter(public_id=attrs.get("unitId")).first()
+        if "batchId" in attrs:
+            section_id = attrs.get("batchId")
+            section_obj = (
+                Section.objects.filter(public_id=section_id).first()
+                if section_id
+                else None
+            )
+        elif "unitId" in attrs:
+            # update() drops the section when the class changes without one.
+            section_obj = None
+        roll = attrs.get("roll") if "roll" in attrs else (
+            instance.roll if instance is not None else None
+        )
+        if unit_obj and section_obj and roll:
+            qs = Student.objects.filter(
+                unit=unit_obj, section=section_obj, roll=roll
+            )
+            if instance is not None:
+                qs = qs.exclude(pk=instance.pk)
+            if qs.exists():
+                raise serializers.ValidationError(
+                    {"roll": f"Roll {roll} is already taken in this class and section."}
+                )
+        return attrs
+
     def _unit_section(self, unit_id, section_id):
         unit = Unit.objects.filter(public_id=unit_id).first()
         if not unit:
@@ -496,15 +534,30 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
     lookup_field = "pk"
     # Newest-first for the dashboard's "recent students" (`?ordering=-created_at`).
     # Without the param the queryset's own order (class, section, roll) stands,
-    # so the students list page is untouched.
+    # so the students list page is untouched. list() must run the queryset
+    # through filter_queryset for OrderingFilter to see the param.
     filter_backends = [OrderingFilter]
     ordering_fields = ["created_at", "name", "roll", "due_amount"]
+
+    def get_permissions(self):
+        # Deletes are admin-only (the UI hides the button from the accountant);
+        # adds/edits are the accountant's daily work.
+        if self.action == "destroy":
+            return [IsAdminWriteOrReadOnly(), ModuleGatePermission()]
+        if self.action in ("create", "update", "photo", "bulk", "bulk_status"):
+            return [IsManagementStaffOrReadOnly(), ModuleGatePermission()]
+        return super().get_permissions()
 
     def get_queryset(self):
         return apply_student_filters(self.queryset.all(), self.request.query_params)
 
     def list(self, request, *args, **kwargs):
-        return paginated_list(self, self.get_queryset(), StudentFrontSerializer, message="Students fetched")
+        return paginated_list(
+            self,
+            self.filter_queryset(self.get_queryset()),
+            StudentFrontSerializer,
+            message="Students fetched",
+        )
 
     @staticmethod
     def _apply_fee_totals(obj, payload):
@@ -805,18 +858,3 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
         if section_id:
             queryset = queryset.filter(section__public_id=section_id)
         return list(queryset)
-
-    @action(detail=False, methods=["get"], permission_classes=[AllowAny])
-    def demo(self, request):
-        self.raw_response = True
-        students = self.queryset[:6]
-        from rest_framework.response import Response
-
-        return Response(
-            {
-                "message": "This is a demo data",
-                "students": [
-                    {"id": str(s.pk), "name": s.name, "photo": s.photo or "", "photoUrl": photo_url(s.photo or "")} for s in students
-                ],
-            }
-        )

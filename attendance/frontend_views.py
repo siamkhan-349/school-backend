@@ -6,12 +6,37 @@ from rest_framework import serializers
 from rest_framework.decorators import action
 from rest_framework.viewsets import GenericViewSet, ModelViewSet
 
-from academics.models import Section, Unit
+from academics.models import Unit
 from core.api import EnvelopeMixin, EnvelopePagination, as_date_iso, as_datetime_iso, ok
+from core.permissions import ModuleGatePermission
 from core.school import alias_params, error, paginated_list
 from students.models import Student, student_pks
+from students.permissions import IsAdminWriteOrReadOnly, IsStaffWriteOrReadOnly
 
 from .models import StaffAttendance, StudentAttendance
+
+
+def student_day_record(student, day, unit=None):
+    """The single daily row for a student, shared by taps and sheet saves.
+
+    The card reader and the roster save both key on (student, date) — with
+    ``section`` stored purely as the student's snapshot — so a morning punch
+    and a later "All sections" sheet save always merge into one row.
+    """
+    record = (
+        StudentAttendance.objects.filter(student=student, date=day)
+        .order_by("pk")
+        .first()
+    )
+    if record is None:
+        record = StudentAttendance.objects.create(
+            student=student,
+            unit=unit or student.unit,
+            section=student.section,
+            date=day,
+            status=StudentAttendance.Status.PRESENT,
+        )
+    return record
 
 
 class StudentAttendanceFrontSerializer(serializers.Serializer):
@@ -135,6 +160,15 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
     serializer_class = StudentAttendanceFrontSerializer
     lookup_field = "public_id"
 
+    def get_permissions(self):
+        # Card taps come from the RFID agent (front-office tool, staff token);
+        # roster saves and day closing are the admin attendance screens.
+        if self.action == "tap":
+            return [IsStaffWriteOrReadOnly(), ModuleGatePermission()]
+        if self.action in ("bulk", "create", "close_day", "update", "destroy"):
+            return [IsAdminWriteOrReadOnly(), ModuleGatePermission()]
+        return super().get_permissions()
+
     def get_queryset(self):
         qs = self.queryset.all()
         params = alias_params(self.request.query_params)
@@ -219,9 +253,7 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
         payload = alias_params(payload)
         date = payload.get("date")
         unit_id = payload.get("unitId")
-        section_id = payload.get("batchId")
         unit = Unit.objects.filter(public_id=unit_id).first()
-        section = Section.objects.filter(public_id=section_id).first() if section_id else None
         if not unit:
             return error("Class not found.")
         entries = payload.get("marks") or payload.get("records") or []
@@ -255,13 +287,10 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
                 exit_time = _parse_time(entry.get("exitTime"))
                 if exit_time is not None:
                     defaults["exit_time"] = exit_time
-            record, _ = StudentAttendance.objects.update_or_create(
-                student=student,
-                unit=unit,
-                section=section,
-                date=date,
-                defaults=defaults,
-            )
+            record = student_day_record(student, date, unit=unit)
+            for field, value in defaults.items():
+                setattr(record, field, value)
+            record.save()
             created.append(record)
         message = "Attendance saved"
         if forced_holiday and not payload.get("force"):
@@ -282,7 +311,7 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
         """
         import datetime as _dt
 
-        from .holidays import holiday_on, late_threshold, school_times
+        from .holidays import class_late_threshold, class_times, holiday_on
 
         payload = request.data if isinstance(request.data, dict) else {}
         card = str(payload.get("cardId") or "").strip()
@@ -321,16 +350,10 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
             return error(f"{label} — no attendance today.", status=400)
         raw_at = str(payload.get("at") or "").strip()
         now_time = _parse_time(raw_at) or _dt.datetime.now().time().replace(second=0, microsecond=0)
-        start, end = school_times()
-        late_mark = late_threshold()
+        start, end = class_times(student.unit)
+        late_mark = class_late_threshold(student.unit)
         late = bool(late_mark) and now_time.strftime("%H:%M") >= late_mark
-        record, _ = StudentAttendance.objects.get_or_create(
-            student=student,
-            unit=student.unit,
-            section=student.section,
-            date=day.isoformat(),
-            defaults={"status": StudentAttendance.Status.PRESENT},
-        )
+        record = student_day_record(student, day.isoformat(), unit=student.unit)
         entry_hhmm = record.entry_time.strftime("%H:%M") if record.entry_time else ""
         exit_hhmm = record.exit_time.strftime("%H:%M") if record.exit_time else ""
         base_student = {
@@ -655,6 +678,13 @@ class StaffAttendanceViewSet(EnvelopeMixin, GenericViewSet):
         "date"
     )
     serializer_class = StaffAttendanceFrontSerializer
+
+    def get_permissions(self):
+        if self.action == "tap":
+            return [IsStaffWriteOrReadOnly(), ModuleGatePermission()]
+        if self.action == "bulk":
+            return [IsAdminWriteOrReadOnly(), ModuleGatePermission()]
+        return super().get_permissions()
 
     def list(self, request, *args, **kwargs):
         from staff.models import Teacher

@@ -1,4 +1,5 @@
 from django.db import models
+from django.db.models.functions import Coalesce
 
 from core.models import PublicIdModel, StatusModel, TimeStampedModel
 
@@ -11,7 +12,6 @@ class AcademicSession(TimeStampedModel, PublicIdModel):
     label = models.CharField(max_length=255, unique=True)
     start_date = models.DateField(null=True, blank=True)
     end_date = models.DateField(null=True, blank=True)
-    is_active = models.BooleanField(default=False, db_index=True)
 
     class Meta:
         ordering = ("-start_date", "label")
@@ -31,17 +31,27 @@ class Unit(TimeStampedModel):
 
     label = models.CharField(max_length=255)
     public_id = models.CharField(max_length=64, unique=True, db_index=True)
+    # Position on the class ladder (PG=1, Nursery=2, KG=3, Class 1=4 …).
+    # Alphabetical label order put "Class 10" before "Class 2" and PG at the
+    # end; the admin sets this explicitly (auto-appended on create).
+    sort_order = models.PositiveIntegerField(default=0, db_index=True)
     # Whether this class splits into departments (Science / Arts / Commerce,
     # typically Class 9-10). Switched on at class creation; when on, the class
     # gets a Departments block in Academic Setup and students of the class
     # pick a department at admit time.
     has_departments = models.BooleanField(default=False, db_index=True)
+    # Daily school hours for this class (e.g. 08:00–12:40) — set per class, not
+    # per section. Used as the late cutoff for this class's attendance taps and
+    # as the fence for its class-type routine periods; blank falls back to the
+    # school-wide timings in Settings.
+    start_time = models.TimeField(null=True, blank=True)
+    end_time = models.TimeField(null=True, blank=True)
 
     class Meta:
         # The model was ClassRoom once, and the table it lived in was renamed
         # with it rather than left behind under the old name.
         db_table = "academics_class"
-        ordering = ("label",)
+        ordering = ("sort_order", "label")
 
     def __str__(self):
         return self.label
@@ -53,6 +63,10 @@ class Section(TimeStampedModel, PublicIdModel):
     Like departments, sections belong to exactly one class. Unlike
     departments they are not opt-in: every admitted student sits in one
     (default A), and a null section on a row means "the whole class".
+
+    Labels are free text, so a class that runs shifts simply has sections
+    named "1st Shift" / "2nd Shift" (Play Group, Nursery) while others use
+    plain or themed names (A/B/C, Rose, Marigold…).
     """
 
     object_prefix = "sec"
@@ -222,10 +236,29 @@ class Routine(TimeStampedModel, PublicIdModel):
     class Meta:
         ordering = ("day", "start_time")
         constraints = [
+            # One class period per (class, section, room, day, start). Sections
+            # are coalesced so section-less whole-class periods are protected
+            # too (SQL treats NULL sections as always distinct).
             models.UniqueConstraint(
-                fields=("unit", "section", "room", "day", "start_time"),
-                name="unique_routine_slot",
-            )
+                models.F("unit"),
+                Coalesce("section_id", models.Value(0)),
+                models.F("room"),
+                models.F("day"),
+                models.F("start_time"),
+                condition=models.Q(routine_type="class"),
+                name="unique_routine_class_slot",
+            ),
+            # Exam sittings are dated: the same weekday next week is a new
+            # sitting, so the exam slot key carries the date, not the weekday.
+            models.UniqueConstraint(
+                models.F("unit"),
+                Coalesce("section_id", models.Value(0)),
+                models.F("room"),
+                models.F("date"),
+                models.F("start_time"),
+                condition=models.Q(routine_type="exam"),
+                name="unique_routine_exam_slot",
+            ),
         ]
 
     @property

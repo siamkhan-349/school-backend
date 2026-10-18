@@ -2,7 +2,7 @@ from django.test import TestCase
 from rest_framework.test import APIClient
 
 from accounts.models import User
-from academics.models import Subject, Unit
+from academics.models import Department, Subject, Unit
 from core.models import Module, Subscription
 
 
@@ -47,28 +47,28 @@ class MetaSubjectsViewTests(TestCase):
         self._subject("English", unit=self.ka_unit)
         row = self._rows()[0]
         self.assertEqual(row["label"], "English")
-        self.assertEqual(row["unitName"], "KA Unit")
-        self.assertEqual(row["unitId"], "cls_ka")
+        self.assertEqual(row["classId"], "cls_ka")
 
     def test_the_same_subject_in_two_classes_comes_back_twice_with_different_classes(self):
         self._subject("English", unit=self.ka_unit)
         self._subject("English", unit=self.ga_unit)
         rows = self._rows()
         self.assertEqual(len(rows), 2)
-        self.assertEqual({row["unitName"] for row in rows}, {"KA Unit", "GA Unit"})
+        self.assertEqual({row["classId"] for row in rows}, {"cls_ka", "cls_ga"})
 
     def test_a_subject_with_no_class_is_still_listed(self):
         # Dropping it would quietly remove a subject an admin can no longer pick.
         self._subject("Elective English", unit=None, unit_name="")
         rows = self._rows()
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["unitName"], "")
-        self.assertEqual(rows[0]["unitId"], "")
+        self.assertIsNone(rows[0]["classId"])
 
-    def test_the_class_name_falls_back_to_the_stored_text(self):
-        # Seeded rows carry the class name as text, which is all there is to show.
-        self._subject("Bangla", unit=None, unit_name="KHA Unit")
-        self.assertEqual(self._rows()[0]["unitName"], "KHA Unit")
+    def test_a_subject_carries_its_department(self):
+        department = Department.objects.create(unit=self.ka_unit, label="Science")
+        self._subject("Physics", unit=self.ka_unit, department=department)
+        row = self._rows()[0]
+        self.assertEqual(row["departmentId"], department.public_id)
+        self.assertEqual(row["department"], "Science")
 
     def test_inactive_and_non_subject_rows_are_left_out(self):
         self._subject("Retired", unit=self.ka_unit, is_active=False)

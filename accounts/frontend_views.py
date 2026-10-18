@@ -28,9 +28,9 @@ ALLOWED_ROLES = ("teacher", "parent", "accountant")
 
 # Which subscription module opens each login panel. Creating (or moving) an
 # account into a locked panel must be refused: the login could never be used.
+# Teacher and accountant panels are part of the school build itself (no
+# subscription module owns them), so only the parent portal has a gate here.
 ROLE_PANEL_MODULE = {
-    "teacher": "teacher",
-    "accountant": "account",
     "parent": "parent",
 }
 
@@ -317,6 +317,18 @@ class CoachingUserView(EnvelopeMixin, APIView):
             if not has_link:
                 return Response(
                     {"success": False, "message": "Link a teacher/staff profile — teacher logins require one", "errors": {}},
+                    status=HTTP_400_BAD_REQUEST,
+                )
+        # A parent login with no child lands on an empty portal — the create
+        # path refuses this, so moving an account INTO the parent role (or
+        # clearing its children here) must be refused too. Older childless
+        # parents stay editable for anything that does not touch role/children.
+        if ("role" in payload or "children" in payload) and user.role == "parent":
+            incoming = payload["children"] if "children" in payload else (user.children_refs or [])
+            parsed = incoming if isinstance(incoming, list) else []
+            if not [c for c in parsed if (c if isinstance(c, str) else c.get("id"))]:
+                return Response(
+                    {"success": False, "message": "Link at least one child — a parent with no child sees nothing", "errors": {}},
                     status=HTTP_400_BAD_REQUEST,
                 )
         if "status" in payload:

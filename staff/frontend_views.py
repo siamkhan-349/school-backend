@@ -10,8 +10,14 @@ from rest_framework.response import Response
 from rest_framework.viewsets import ModelViewSet
 
 from core.api import EnvelopeMixin, EnvelopePagination, as_date_iso, as_datetime_iso, ok
+from core.permissions import ModuleGatePermission
 from core.photos import delete_photo, save_photo
 from core.school import error
+from students.permissions import (
+    IsAdminWriteOrReadOnly,
+    IsManagementStaffOrReadOnly,
+    IsStaffWriteOrReadOnly,
+)
 
 from .models import Employee, Leave, SalaryType, Teacher, TeacherSubject
 
@@ -249,6 +255,13 @@ class TeacherViewSet(EnvelopeMixin, ModelViewSet):
     pagination_class = EnvelopePagination
     lookup_field = "public_id"
 
+    def get_permissions(self):
+        # Teacher records are admin work; teachers themselves only read their
+        # own profile (/teachers/me).
+        if self.action in ("create", "update", "destroy", "photo"):
+            return [IsAdminWriteOrReadOnly(), ModuleGatePermission()]
+        return super().get_permissions()
+
     @action(detail=False, methods=["get"], url_path="me")
     def me(self, request):
         """The signed-in teacher/staff member's own profile.
@@ -291,6 +304,15 @@ class TeacherViewSet(EnvelopeMixin, ModelViewSet):
 
     def destroy(self, request, *args, **kwargs):
         instance = self.get_object()
+        # A deleted teacher's login must not keep working — its token would
+        # still read data. Deactivate the linked account; the admin decides
+        # to reactivate or remove it from the Users page.
+        from accounts.models import User
+
+        linked = getattr(instance, "user", None)
+        if linked is not None:
+            linked.status = User.Status.INACTIVE
+            linked.save(update_fields=["status"])
         instance.delete()
         return ok(None, message="Teacher deleted successfully")
 
@@ -356,6 +378,11 @@ class SalaryTypeViewSet(EnvelopeMixin, ModelViewSet):
     pagination_class = EnvelopePagination
     lookup_field = "public_id"
 
+    def get_permissions(self):
+        if self.action in ("create", "update", "destroy"):
+            return [IsAdminWriteOrReadOnly(), ModuleGatePermission()]
+        return super().get_permissions()
+
     def list(self, request, *args, **kwargs):
         return ok(
             SalaryTypeFrontSerializer(self.get_queryset(), many=True).data,
@@ -401,6 +428,11 @@ class StaffViewSet(EnvelopeMixin, ModelViewSet):
     pagination_class = EnvelopePagination
     lookup_field = "public_id"
 
+    def get_permissions(self):
+        if self.action in ("create", "update", "destroy"):
+            return [IsAdminWriteOrReadOnly(), ModuleGatePermission()]
+        return super().get_permissions()
+
     def get_queryset(self):
         qs = Employee.objects.filter(type="staff").select_related("teacher", "user")
         return apply_employee_filters(qs, self.request.query_params)
@@ -428,6 +460,11 @@ class EmployeeViewSet(EnvelopeMixin, ModelViewSet):
     queryset = Employee.objects.select_related("teacher", "user").order_by("name")
     serializer_class = EmployeeFrontSerializer
     lookup_field = "public_id"
+
+    def get_permissions(self):
+        if self.action in ("create", "update", "destroy"):
+            return [IsAdminWriteOrReadOnly(), ModuleGatePermission()]
+        return super().get_permissions()
 
     def list(self, request, *args, **kwargs):
         qs = apply_employee_filters(self.get_queryset(), request.query_params)
@@ -483,6 +520,15 @@ class LeaveViewSet(EnvelopeMixin, ModelViewSet):
     queryset = Leave.objects.select_related("teacher").order_by("-start_date")
     serializer_class = LeaveFrontSerializer
     lookup_field = "public_id"
+
+    def get_permissions(self):
+        # Teachers file their own leave requests; approving, editing and
+        # deleting stay on the payroll screen (management only).
+        if self.action == "create":
+            return [IsStaffWriteOrReadOnly(), ModuleGatePermission()]
+        if self.action in ("update", "destroy", "approve", "reject"):
+            return [IsManagementStaffOrReadOnly(), ModuleGatePermission()]
+        return super().get_permissions()
 
     def get_queryset(self):
         qs = self.queryset.all()
@@ -554,6 +600,7 @@ def serialize_teacher_subject(row):
     return {
         "id": row.public_id,
         "teacherId": row.teacher.public_id if row.teacher else "",
+        "teacherName": row.teacher.name if row.teacher else "",
         "subjectId": subject.public_id if subject else "",
         "subjectLabel": subject.label if subject else "",
         "classId": unit.public_id if unit else None,
@@ -564,6 +611,11 @@ def serialize_teacher_subject(row):
 
 class TeacherSubjectViewSet(EnvelopeMixin, ModelViewSet):
     """Direct teacher-subject mapping (assignable without a routine)."""
+
+    def get_permissions(self):
+        if self.action in ("create", "update", "destroy"):
+            return [IsAdminWriteOrReadOnly(), ModuleGatePermission()]
+        return super().get_permissions()
 
     queryset = TeacherSubject.objects.select_related(
         "teacher", "subject__unit", "subject__department"
@@ -604,6 +656,19 @@ class TeacherSubjectViewSet(EnvelopeMixin, ModelViewSet):
         ).first()
         if not subject:
             return error("Invalid subject.")
+        # One teacher per subject: a subject that already has a (different)
+        # teacher must be unassigned before it can be handed to someone else.
+        existing = (
+            TeacherSubject.objects.filter(subject=subject)
+            .exclude(teacher=teacher)
+            .select_related("teacher")
+            .first()
+        )
+        if existing:
+            return error(
+                f"{subject.label} already has a teacher ({existing.teacher.name}). "
+                "Remove that assignment first."
+            )
         row, _ = TeacherSubject.objects.get_or_create(
             teacher=teacher, subject=subject
         )
