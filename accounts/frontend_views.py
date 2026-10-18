@@ -1,7 +1,7 @@
 """Frontend-facing accounts API (bare routes, envelope-wrapped).
 
-Mirrors mock ``/auth/change-password``, ``/admin/credentials`` and
-``/coaching/users`` while reusing the real ``User`` model.
+Mirrors mock ``/auth/change-password`` and ``/coaching/users`` while reusing
+the real ``User`` model.
 """
 
 import re
@@ -20,9 +20,8 @@ from rest_framework.views import APIView
 from core.api import EnvelopeMixin, as_datetime_iso, ok
 
 from .models import User
-from .permissions import IsInstituteAdmin, IsSuperAdmin
+from .permissions import IsInstituteAdmin
 
-EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 ALLOWED_ROLES = ("teacher", "parent", "accountant")
 
@@ -366,60 +365,6 @@ class CoachingUserView(EnvelopeMixin, APIView):
             )
         user.delete()
         return ok(None, message="User deleted")
-
-
-class AdminCredentialsView(EnvelopeMixin, APIView):
-    """The institute admin's own login, read and replaced by a super admin.
-
-    Gated because this is the one endpoint that hands over the whole system: it
-    sets the admin's password outright, without the current one. Every signed-in
-    user could reach it before, so a parent's session was enough to take the
-    institute over.
-    """
-
-    permission_classes = [IsSuperAdmin]
-
-    def _admin(self):
-        admin = (
-            User.objects.filter(role=User.Role.ADMIN)
-            .exclude(is_superuser=True)
-            .order_by("pk")
-            .first()
-        )
-        if not admin:
-            admin = User.objects.filter(role=User.Role.SUPERADMIN).first()
-        return admin
-
-    def get(self, request):
-        admin = self._admin()
-        email = (admin.username if admin else "").lower()
-        return ok({"email": email, "hasPassword": bool(admin and admin.password)}, message="Admin credentials retrieved")
-
-    def post(self, request):
-        email = str(request.data.get("email") or "").lower().strip()
-        password = str(request.data.get("password") or "")
-        if not email or not EMAIL_PATTERN.match(email):
-            return Response(
-                {"success": False, "message": "A valid admin email is required", "errors": {}},
-                status=HTTP_400_BAD_REQUEST,
-            )
-        if len(password) < 6:
-            return Response(
-                {"success": False, "message": "Password must be at least 6 characters", "errors": {}},
-                status=HTTP_400_BAD_REQUEST,
-            )
-        admin = self._admin()
-        if admin is None:
-            admin = User.objects.create(
-                username=email,
-                name="Admin",
-                role=User.Role.ADMIN,
-                status=User.Status.ACTIVE,
-            )
-        admin.username = email
-        admin.set_password(password)
-        admin.save()
-        return ok({"email": email}, message="Admin credentials updated", status=HTTP_200_OK)
 
 
 class ChangePasswordView(EnvelopeMixin, APIView):

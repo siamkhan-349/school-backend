@@ -38,7 +38,18 @@ def note(text):
     print(f"NOTE {text}")
 
 
-def api(method, path, token=None, body=None, params=None):
+class _NoRedirect(urlrequest.HTTPRedirectHandler):
+    """A 3xx stays a 3xx: removed-route probes should see the jump itself,
+    not land on whatever page the redirect leads to."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+NO_REDIRECT_OPENER = urlrequest.build_opener(_NoRedirect())
+
+
+def api(method, path, token=None, body=None, params=None, follow=True):
     url = BASE + path
     if params:
         cleaned = {k: v for k, v in params.items() if v is not None and v != ""}
@@ -50,9 +61,15 @@ def api(method, path, token=None, body=None, params=None):
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     try:
-        with urlrequest.urlopen(req, timeout=30) as resp:
+        opener = urlrequest.urlopen if follow else NO_REDIRECT_OPENER.open
+        with opener(req, timeout=30) as resp:
             raw = resp.read()
-            return resp.status, (json.loads(raw) if raw else None)
+            try:
+                return resp.status, (json.loads(raw) if raw else None)
+            except ValueError:
+                # Non-JSON body (e.g. Django's HTML error/login pages): the
+                # status code is the signal, the body is not ours to parse.
+                return resp.status, None
     except HTTPError as exc:
         raw = exc.read()
         try:
@@ -328,9 +345,7 @@ def phase_10_4(superadmin, admin, teacher, parent):
     st, res = api("PATCH", "/system/config", superadmin, body={"resultSmsMode": "per_student"})
     check("10.4.2 resultSmsMode per_student read-back", st == 200 and (data_of(res) or {}).get("resultSmsMode") == "per_student", f"{st}")
     st, res = api("PATCH", "/system/config", superadmin, body={"resultSmsMode": "bogus"})
-    check("10.4.3 invalid resultSmsMode ignored (kept per_student)",
-          st == 200 and (data_of(res) or {}).get("resultSmsMode") == "per_student", f"{st}")
-    note("resultSmsMode: invalid value silently ignored (200) — UI only offers the two valid options")
+    check("10.4.3 invalid resultSmsMode -> 400 (H16c)", st == 400, f"{st} {res}")
 
     st, res = api("PATCH", "/system/config", superadmin, body={"examEntryMode": "marks"})
     check("10.4.4 examEntryMode marks read-back", st == 200 and (data_of(res) or {}).get("examEntryMode") == "marks", f"{st}")
@@ -347,9 +362,9 @@ def phase_10_4(superadmin, admin, teacher, parent):
     st, res = api("PATCH", "/system/config", superadmin, body={"cardCooldownMinutes": 0})
     check("10.4.9 cardCooldown 0 read-back", st == 200 and (data_of(res) or {}).get("cardCooldownMinutes") == 0, f"{st}")
     st, res = api("PATCH", "/system/config", superadmin, body={"cardCooldownMinutes": "abc"})
-    check("10.4.10 non-numeric cooldown ignored (kept 0)",
-          st == 200 and (data_of(res) or {}).get("cardCooldownMinutes") == 0, f"{st}")
-    note("cardCooldownMinutes: non-numeric silently ignored (200) — UI uses a number input")
+    check("10.4.10 non-numeric cooldown -> 400 (H16c)", st == 400, f"{st} {res}")
+    st, res = api("PATCH", "/system/config", superadmin, body={"cardCooldownMinutes": -1})
+    check("10.4.10b negative cooldown -> 400 (H16c)", st == 400, f"{st} {res}")
 
     st, res = api("PATCH", "/system/config", superadmin, body={"entrySmsEnabled": True, "exitSmsEnabled": True})
     back = data_of(res) or {}
@@ -589,6 +604,9 @@ def phase_10_5(superadmin, admin):
     d = data_of(res) or {}
     check("10.5.11 empty list accepted + suspended flag",
           st == 200 and d.get("enabledModules") == [] and d.get("suspended") is True, json.dumps(d))
+    st, res = api("GET", "/school/modules", admin)
+    check("10.5.11b /school/modules empty while suspended (H16a aligned)",
+          (data_of(res) or {}).get("modules") == [], json.dumps(data_of(res)))
     st, res = api("GET", "/students", admin)
     check("10.5.12 admin /students -> 403 while students module off", st == 403, f"{st}")
     st, res = api("GET", "/students", superadmin)
@@ -640,29 +658,28 @@ def phase_10_6(superadmin, admin):
     check("10.6.5 settings enabledModules count == baseline",
           set(enabled) == set(STATE["mods0"]), json.dumps(enabled))
 
-    # endpoint probes (hygiene: no UI consumer for these)
+    # H16b applied: UI-unused platform endpoints removed — the routes must 404.
     st, res = api("GET", "/super-admin/dashboard", superadmin)
-    d = data_of(res) or {}
-    check("10.6.6 /super-admin/dashboard 200 (superadmin)",
-          st == 200 and (d.get("totals") or {}).get("students") == students_total
-          and isinstance(d.get("moduleStatus"), list) and isinstance(d.get("health"), list), f"{st}")
+    check("10.6.6 /super-admin/dashboard removed (404, superadmin)", st == 404, f"{st}")
     st, res = api("GET", "/super-admin/dashboard", admin)
-    check("10.6.7 /super-admin/dashboard admin -> 403", st == 403, f"{st}")
-    note("/super-admin/dashboard: no UI consumer (SuperDashboardView composes students/teachers/payments/settings) — unused-endpoint candidate")
+    check("10.6.7 /super-admin/dashboard removed (404, admin)", st == 404, f"{st}")
 
     st, res = api("GET", "/modules", admin)
-    d = data_of(res)
-    check("10.6.8 /modules catalog read open (200)", st == 200 and isinstance(d, list) and len(d) > 0, f"{st}")
-    st, res = api("PUT", "/modules/core", admin, body={"basePrice": 1})
-    check("10.6.9 /modules write by admin -> 403", st == 403, f"{st}")
-    note("/modules + /modules/<key>: platform pricing catalog, no UI consumer — unused-endpoint candidate")
+    check("10.6.8 /modules removed (404)", st == 404, f"{st}")
+    st, res = api("PUT", "/modules/core", superadmin, body={"basePrice": 1})
+    check("10.6.9 /modules/<key> removed (404, superadmin)", st == 404, f"{st}")
 
-    st, res = api("GET", "/admin/credentials", superadmin)
-    check("10.6.10 /admin/credentials superadmin 200", st == 200 and "email" in (data_of(res) or {}), f"{st}")
-    st, res = api("GET", "/admin/credentials", admin)
-    check("10.6.11 /admin/credentials admin -> 403", st == 403, f"{st}")
-    note("/admin/credentials: no UI consumer — unused-endpoint candidate")
-    note("/coach-admins/password: alias of /auth/change-password (UI uses the latter)")
+    st, res = api("GET", "/admin/credentials", superadmin, follow=False)
+    check("10.6.10 /admin/credentials removed (302 admin slash-redirect, not followed)",
+          st in (302, 404), f"{st}")
+    st, res = api("POST", "/admin/credentials", superadmin, body={"email": "qa@example.com", "password": "secret123"}, follow=False)
+    check("10.6.11 /admin/credentials POST removed (no API: 302/403/404)",
+          st in (302, 403, 404), f"{st}")
+    st, res = api("POST", "/coach-admins/password", superadmin, body={"currentPassword": "x", "newPassword": "y"})
+    check("10.6.12 /coach-admins/password alias removed (404)", st == 404, f"{st}")
+    note("H16b applied: removed routes 404; /admin/credentials path now falls into Django admin's "
+         "catch-all (302 slash-redirect, 403 CSRF on raw POST) — no longer an API surface; "
+         "/auth/change-password + /coaching/modules remain (covered above)")
 
 
 # --------------------------------------------------------------------------

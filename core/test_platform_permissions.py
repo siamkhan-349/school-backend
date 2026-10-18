@@ -1,11 +1,11 @@
 """The platform settings must not be reachable by simply being signed in.
 
-These three screens set the admin's own password, rewrite which paid modules the
-institute has, and report platform-wide counts. All three live in the super-admin
-area of the frontend, which is a client and can be skipped, and all three sit on
-paths the module gate maps to "no module" -- because they are platform screens
-rather than a locked feature. So the only thing between a signed-in parent and
-the institute's admin password was the ``IsAuthenticated`` default.
+These screens rewrite which paid modules the institute has and change the
+signed-in user's own password. Both live in areas of the frontend that are only
+a client, and both sit on paths the module gate maps to "no module" -- because
+they are platform screens rather than a locked feature. So the only thing
+between a signed-in parent and the institute's entitlements was the
+``IsAuthenticated`` default.
 
 Each test below is a specific way in, and each one asserts what the fix bought:
 the wrong role is refused, and the right role still gets through.
@@ -15,9 +15,7 @@ from django.test import TestCase
 from rest_framework.test import APIClient
 
 from accounts.models import User
-from academics.models import Unit
 from core.models import Module, Subscription
-from exams.models import Exam
 
 
 class PlatformPermissionTestBase(TestCase):
@@ -51,79 +49,6 @@ class PlatformPermissionTestBase(TestCase):
     def as_user(self, user):
         self.client.force_authenticate(user)
         return self.client
-
-
-class AdminCredentialsGateTests(PlatformPermissionTestBase):
-    """The endpoint that hands over the whole system."""
-
-    def test_a_parent_cannot_replace_the_admin_password(self):
-        response = self.as_user(self.parent).post(
-            "/admin/credentials",
-            {"email": "attacker@example.com", "password": "new-password"},
-            format="json",
-        )
-        self.assertEqual(response.status_code, 403)
-        # The one thing that must not have happened.
-        self.assertNotEqual(
-            User.objects.filter(role=User.Role.ADMIN).first().username,
-            "attacker@example.com",
-        )
-
-    def test_a_teacher_cannot_replace_the_admin_password(self):
-        response = self.as_user(self.teacher).post(
-            "/admin/credentials",
-            {"email": "attacker@example.com", "password": "new-password"},
-            format="json",
-        )
-        self.assertEqual(response.status_code, 403)
-
-    def test_an_accountant_cannot_replace_the_admin_password(self):
-        response = self.as_user(self.accountant).post(
-            "/admin/credentials",
-            {"email": "attacker@example.com", "password": "new-password"},
-            format="json",
-        )
-        self.assertEqual(response.status_code, 403)
-
-    def test_even_the_institute_admin_cannot_replace_the_admin_login_here(self):
-        # Deliberate. The super-admin screen is the only way in, so a compromised
-        # institute admin cannot use this to entrench itself, and there is no
-        # ordinary "forgot my admin password" path to reason about here.
-        response = self.as_user(self.admin).post(
-            "/admin/credentials",
-            {"email": "boss@example.com", "password": "new-password"},
-            format="json",
-        )
-        self.assertEqual(response.status_code, 403)
-
-    def test_a_superadmin_still_can(self):
-        response = self.as_user(self.superadmin).post(
-            "/admin/credentials",
-            {"email": "boss@example.com", "password": "new-password"},
-            format="json",
-        )
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(
-            User.objects.get(role=User.Role.ADMIN).username, "boss@example.com"
-        )
-
-    def test_a_signed_out_caller_cannot(self):
-        response = self.client.post(
-            "/admin/credentials",
-            {"email": "attacker@example.com", "password": "new-password"},
-            format="json",
-        )
-        self.assertIn(response.status_code, (401, 403))
-
-    def test_reading_the_admin_login_is_gated_the_same_way(self):
-        # Not a secret worth much on its own, but it is the same screen and the
-        # same disclosure: if the read is open, the endpoint is not really
-        # platform-only, and the next change to add a field to it will not be
-        # reviewed as carefully.
-        self.assertEqual(self.as_user(self.parent).get("/admin/credentials").status_code, 403)
-        self.assertEqual(
-            self.as_user(self.superadmin).get("/admin/credentials").status_code, 200
-        )
 
 
 class ModuleEntitlementGateTests(PlatformPermissionTestBase):
@@ -165,25 +90,6 @@ class ModuleEntitlementGateTests(PlatformPermissionTestBase):
         self.assertEqual(response.status_code, 200)
         self.subscription.refresh_from_db()
         self.assertIn("payment", self.subscription.enabled_modules)
-
-
-class PlatformDashboardGateTests(PlatformPermissionTestBase):
-    def test_a_parent_cannot_read_platform_wide_counts(self):
-        # Student, teacher and staff totals are the whole platform's, not this
-        # institute's. One coach counting another's roll is a small thing to hand
-        # out by accident, and the screen it belongs on already says super admin.
-        response = self.as_user(self.parent).get("/super-admin/dashboard")
-        self.assertEqual(response.status_code, 403)
-
-    def test_an_accountant_cannot_either(self):
-        self.assertEqual(
-            self.as_user(self.accountant).get("/super-admin/dashboard").status_code, 403
-        )
-
-    def test_a_superadmin_can(self):
-        self.assertEqual(
-            self.as_user(self.superadmin).get("/super-admin/dashboard").status_code, 200
-        )
 
 
 class ChangePasswordScopeTests(PlatformPermissionTestBase):
@@ -246,4 +152,55 @@ class ChangePasswordScopeTests(PlatformPermissionTestBase):
         )
         self.assertEqual(response.status_code, 400)
         self.assertTrue(User.objects.get(username="mum").check_password("pw-long-enough"))
+
+
+class RemovedPlatformSurfaceTests(PlatformPermissionTestBase):
+    """The UI-unused platform endpoints stay removed (H16b, session 10).
+
+    /super-admin/dashboard (the super-admin screen composes its numbers from
+    the regular students/teachers/payments endpoints), /modules + /modules/<key>
+    (the pricing catalog the school UI never read), /admin/credentials (admin
+    login replacement with no caller) and the /coach-admins/password alias were
+    removed. This guards against them coming back in a merge by accident.
+    """
+
+    def test_removed_routes_are_gone(self):
+        user = self.superadmin
+        self.assertEqual(
+            self.as_user(user).get("/super-admin/dashboard").status_code, 404
+        )
+        self.assertEqual(self.as_user(user).get("/modules").status_code, 404)
+        self.assertEqual(
+            self.as_user(user)
+            .put("/modules/core", {"basePrice": 1}, format="json")
+            .status_code,
+            404,
+        )
+        # /admin/credentials sits under the Django admin mount, so with our
+        # route gone the admin's own machinery answers: a slash redirect for
+        # the bare path, a 404 once followed. A re-added route (superadmin
+        # only, so `user` would get 200) fails this immediately.
+        self.assertIn(
+            self.as_user(user).get("/admin/credentials").status_code, (302, 404)
+        )
+        self.assertIn(
+            self.as_user(user)
+            .post(
+                "/admin/credentials",
+                {"email": "a@b.co", "password": "secret123"},
+                format="json",
+            )
+            .status_code,
+            (302, 403, 404),  # slash redirect / admin CSRF refusal / gone
+        )
+        self.assertEqual(
+            self.as_user(user)
+            .post(
+                "/coach-admins/password",
+                {"currentPassword": "x", "newPassword": "y"},
+                format="json",
+            )
+            .status_code,
+            404,
+        )
 

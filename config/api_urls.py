@@ -11,7 +11,6 @@ No OMR / scanning / template routes: the school build does not scan.
 from django.urls import path
 
 from accounts.frontend_views import (
-    AdminCredentialsView,
     ChangePasswordView,
     CoachingUserView,
 )
@@ -29,13 +28,11 @@ from attendance.frontend_views import (
 )
 from core.frontend_views import (
     FilterOptionsView,
-    ModulesView,
     ParentChildrenView,
     ParentDashboardView,
     ParentFeesView,
     ReportsOverviewView,
     SchoolModulesView,
-    SuperAdminDashboardView,
     SubscriptionModulesView,
     SystemConfigView,
 )
@@ -218,18 +215,13 @@ urlpatterns = [
     # Core platform
     path("filter-options", FilterOptionsView.as_view(), name="filter-options"),
     path("filter-options/<str:public_id>", FilterOptionsView.as_view(), name="filter-options-detail"),
-    path("super-admin/dashboard", SuperAdminDashboardView.as_view(), name="super-admin-dashboard"),
-    path("modules", ModulesView.as_view(), name="modules"),
-    path("modules/<str:key>", ModulesView.as_view(), name="modules-detail"),
     path("system/config", SystemConfigView.as_view(), name="system-config"),
     path("school/modules", SchoolModulesView.as_view(), name="school-modules"),
     path("coaching/modules", SubscriptionModulesView.as_view(), name="coaching-modules"),
-    path("admin/credentials", AdminCredentialsView.as_view(), name="admin-credentials"),
     path("coaching/users", CoachingUserView.as_view(), name="coaching-users"),
     path("coaching/users/<str:public_id>", CoachingUserView.as_view(), name="coaching-users-detail"),
     # Accounts
     path("auth/change-password", ChangePasswordView.as_view(), name="auth-change-password"),
-    path("coach-admins/password", ChangePasswordView.as_view(), name="coach-admins-password"),
     # Parent panel
     path("parent/children", ParentChildrenView.as_view(), name="parent-children"),
     path("parent/dashboard", ParentDashboardView.as_view(), name="parent-dashboard"),

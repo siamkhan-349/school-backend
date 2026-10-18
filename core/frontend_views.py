@@ -11,7 +11,6 @@ from rest_framework.views import APIView
 
 from academics.models import Section, Unit, Subject
 from accounts.permissions import (
-    IsSuperAdmin,
     IsSuperAdminOrAdminWriteOrReadOnly,
     IsSuperAdminOrReadOnly,
 )
@@ -50,6 +49,23 @@ def all_module_keys():
     return list(Module.objects.values_list("key", flat=True))
 
 
+def enabled_module_keys():
+    """The subscription's module list, or every catalog key with none yet.
+
+    No subscription row (or a null list) means a fresh install: fail open so
+    the first admin can get in and seed. An existing subscription's list is
+    the truth even when it is empty — [] means every module is off
+    ("suspended"). The old ``or keys`` fallback used to flip that state back
+    to "everything enabled" at the API while /coaching/modules was already
+    reporting the empty list, so the screen said locked and the gate said
+    open. The gate and the screen now read the same list.
+    """
+    sub = active_subscription()
+    if sub is None or sub.enabled_modules is None:
+        return all_module_keys()
+    return list(sub.enabled_modules)
+
+
 def module_enabled(key):
     keys = all_module_keys()
     if not keys:
@@ -57,88 +73,7 @@ def module_enabled(key):
         # fills the catalog; until then every module reads as enabled so the
         # first admin can get in and seed.
         return True
-    sub = active_subscription()
-    raw = (sub.enabled_modules if sub else keys) or keys
-    return key in resolve_enabled_modules(raw)
-
-
-def module_status_value(module):
-    return "available" if module.status == Module.Status.ACTIVE else "deprecated"
-
-
-def serialize_module(module):
-    return {
-        "key": module.key,
-        "name": module.name,
-        "description": module.description,
-        "category": module.category,
-        "basePrice": float(module.base_price),
-        "discountPercent": float(module.discount_percent),
-        "isMandatory": module.is_mandatory,
-        "status": module_status_value(module),
-        "dependencies": module.dependencies or [],
-        "updatedAt": as_datetime_iso(module.updated_at),
-    }
-
-
-class SuperAdminDashboardView(EnvelopeMixin, APIView):
-    """Platform-wide counts: every student, teacher and employee on the install.
-
-    Gated because these are not this institute's numbers but the whole platform's,
-    and one coach counting another's roll is a small thing to hand out by
-    accident. The frontend keeps this on the super-admin screen; the class is what
-    makes that true at the API.
-    """
-
-    permission_classes = [IsSuperAdmin]
-
-    def get(self, request):
-        from staff.models import Employee, Teacher
-        from students.models import Student
-
-        students = Student.objects.count()
-        teachers = Teacher.objects.count()
-        staff = Employee.objects.filter(type="staff").count()
-
-        enabled = resolve_enabled_modules(active_subscription().enabled_modules if active_subscription() else all_module_keys())
-        module_status = [
-            {"key": m.key, "name": m.name, "enabled": m.key in enabled}
-            for m in Module.objects.order_by("pk")
-        ]
-        health = [
-            {"key": "core-service", "label": "Core Service", "status": "ok", "detail": "All mock endpoints operational"},
-            {"key": "sms-gateway", "label": "SMS Gateway", "status": "ok", "detail": "SMS balance available"},
-            {"key": "payment-gateway", "label": "Payment Gateway", "status": "ok", "detail": "Mock payment processing online"},
-            {"key": "storage", "label": "Storage", "status": "ok", "detail": "96% storage available across volumes"},
-        ]
-        return ok(
-            {"totals": {"students": students, "teachers": teachers, "staff": staff}, "moduleStatus": module_status, "health": health},
-            message="Platform dashboard retrieved",
-        )
-
-
-class ModulesView(EnvelopeMixin, APIView):
-    """Platform module catalog (pricing). Reads are open; writes are super-admin only."""
-
-    permission_classes = [IsSuperAdminOrReadOnly]
-
-    def get(self, request):
-        data = [serialize_module(m) for m in Module.objects.order_by("pk")]
-        return ok(data, message="Modules retrieved")
-
-    def put(self, request, key=None):
-        module = Module.objects.filter(key=key).first()
-        if not module:
-            return ok(None, message="Module not found")
-        payload = request.data
-        base_price = payload.get("basePrice")
-        discount = payload.get("discountPercent")
-        if isinstance(base_price, (int, float)) and base_price >= 0:
-            module.base_price = base_price
-        if isinstance(discount, (int, float)) and 0 <= discount <= 100:
-            module.discount_percent = discount
-        module.save()
-        return ok(serialize_module(module), message="Module updated")
+    return key in resolve_enabled_modules(enabled_module_keys())
 
 
 # Fields the institute admin may edit from its own Settings page: the
@@ -179,8 +114,7 @@ class SystemConfigView(EnvelopeMixin, APIView):
         return config
 
     def _data(self, config):
-        sub = active_subscription()
-        enabled = resolve_enabled_modules(sub.enabled_modules if sub else all_module_keys())
+        enabled = resolve_enabled_modules(enabled_module_keys())
         return {
             "platformName": config.platform_name,
             "schoolName": config.platform_name,
@@ -333,13 +267,22 @@ class SystemConfigView(EnvelopeMixin, APIView):
             config.invite_only = bool(payload["inviteOnly"])
         if "maintenanceMode" in payload:
             config.maintenance_mode = bool(payload["maintenanceMode"])
-        # Validated against the choices rather than stored as given: a mode that
-        # is not one of the two would leave every send reading an unknown mode,
-        # and the safe reading of an unknown mode is not to send at all.
+        # Validated against the choices instead of stored as given: an unknown
+        # mode would leave every send reading garbage. Refused with a 400
+        # rather than silently dropped, so the caller learns the write did not
+        # happen.
         if "resultSmsMode" in payload:
             valid_modes = {value for value, _ in SystemConfig.ResultSmsMode.choices}
-            if payload["resultSmsMode"] in valid_modes:
-                config.result_sms_mode = payload["resultSmsMode"]
+            if payload["resultSmsMode"] not in valid_modes:
+                return Response(
+                    {
+                        "success": False,
+                        "message": "resultSmsMode must be one of: " + ", ".join(sorted(valid_modes)) + ".",
+                        "errors": {},
+                    },
+                    status=http_status.HTTP_400_BAD_REQUEST,
+                )
+            config.result_sms_mode = payload["resultSmsMode"]
         if "resultSmsTemplateId" in payload:
             config.result_sms_template_id = str(payload["resultSmsTemplateId"] or "")
         if "adminFiltersEnabled" in payload:
@@ -375,10 +318,18 @@ class SystemConfigView(EnvelopeMixin, APIView):
         if "cardCooldownMinutes" in payload:
             try:
                 minutes = int(payload["cardCooldownMinutes"])
-                if minutes >= 0:
-                    config.card_cooldown_minutes = minutes
             except (TypeError, ValueError):
-                pass
+                minutes = -1
+            if minutes < 0:
+                return Response(
+                    {
+                        "success": False,
+                        "message": "cardCooldownMinutes must be a whole number (0 or more).",
+                        "errors": {},
+                    },
+                    status=http_status.HTTP_400_BAD_REQUEST,
+                )
+            config.card_cooldown_minutes = minutes
         config.save()
         # NOTE: enabledModules is deliberately NOT handled here. Module
         # entitlements are changed only via SubscriptionModulesView
@@ -392,8 +343,7 @@ class SchoolModulesView(EnvelopeMixin, APIView):
     """Tenant bootstrap for the Vue frontend: enabled modules."""
 
     def get(self, request):
-        sub = active_subscription()
-        enabled = resolve_enabled_modules(sub.enabled_modules if sub else all_module_keys())
+        enabled = resolve_enabled_modules(enabled_module_keys())
         config = SystemConfig.objects.filter(pk=1).first()
         return ok(
             {
@@ -425,8 +375,7 @@ class SubscriptionModulesView(EnvelopeMixin, APIView):
         return {"enabledModules": enabled, "suspended": "core" not in enabled}
 
     def get(self, request):
-        sub = active_subscription()
-        enabled = resolve_enabled_modules(sub.enabled_modules if sub else all_module_keys())
+        enabled = resolve_enabled_modules(enabled_module_keys())
         return ok(self._data(enabled), message="Module entitlement retrieved")
 
     def put(self, request):
