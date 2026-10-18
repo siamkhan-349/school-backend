@@ -50,6 +50,7 @@ python tools/phase12_check.py   # cross-cutting: permissions, sessions, print/ex
 python tools/phase11_check.py   # parent + teacher panels
 python tools/phase10_check.py   # dashboards/reports/settings/system/modules
 python tools/phase6_check.py    # fees/payments QA sandbox (64 checks)
+python tools/modules_check.py   # module entitlement gates (toggles + auto-restores)
 python tools/phase1_check.py    # class lifecycle E2E
 python manage.py test           # 61 unit tests
 ```
