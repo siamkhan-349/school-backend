@@ -22,6 +22,14 @@ from .models import FilterOption, Module, PaymentMethod, Subscription, SystemCon
 MONTH_LABELS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 
+# Base modules that ship with every non-empty plan: the platform shell
+# (core), the student spine, the academic master data every other page reads,
+# and the free SMS module. The Modules UI locks them; the resolver re-adds
+# them on every write so a raw API call cannot switch them off, while an
+# empty list stays empty — that is the suspended / total-lockout state.
+CORE_INCLUDED_MODULES = ("core", "students", "academics", "sms")
+
+
 def module_dependencies():
     return {
         "payroll": ("students",),
@@ -31,6 +39,8 @@ def module_dependencies():
 def resolve_enabled_modules(enabled):
     deps = module_dependencies()
     result = set(enabled or [])
+    if result:
+        result.update(CORE_INCLUDED_MODULES)
     changed = True
     while changed:
         changed = False

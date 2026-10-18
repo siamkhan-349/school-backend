@@ -11,14 +11,14 @@ from django.core.management.base import BaseCommand
 
 MODULES = [
     ("core", "Core", "Core platform", "admin", True),
-    ("students", "Students", "Admissions, profiles, guardians", "academic", False),
-    ("academics", "Academic Setup", "Sessions, classes, sections, subjects", "academic", False),
+    ("students", "Students", "Admissions, profiles, guardians", "admin", True),
+    ("academics", "Academic Setup", "Sessions, classes, sections, subjects", "admin", True),
     ("attendance", "Attendance", "Student + staff attendance", "academic", False),
     ("routine", "Routine", "Weekly class timetable", "academic", False),
     ("exam_result", "Exam & Result", "Exams, marks, merit, report cards", "academic", False),
     ("payment", "Fees & Payments", "Fee collection, dues, receipts", "finance", False),
     ("payroll", "Payroll", "Salary sheets, leave approval", "finance", False),
-    ("sms", "SMS", "Templates + bulk messaging", "communication", False),
+    ("sms", "SMS", "Templates + bulk messaging", "admin", True),
     ("notice", "Notice & Events", "News, events, notices", "communication", False),
     ("parent", "Parent Portal", "Guardian + student panels", "admin", False),
 ]

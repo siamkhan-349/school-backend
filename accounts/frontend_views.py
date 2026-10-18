@@ -41,9 +41,18 @@ def normalize_phone(value):
     return digits
 
 
+# Base modules that ship with every non-empty plan: the platform shell
+# (core), the student spine, the academic master data every page reads, and
+# the free SMS module. Mirrors core.frontend_views.CORE_INCLUDED_MODULES —
+# keep the two resolvers in sync. [] stays [] (suspended / total lockout).
+CORE_INCLUDED_MODULES = ("core", "students", "academics", "sms")
+
+
 def resolve_enabled_modules(enabled):
     deps = {"payroll": ("students",)}
     result = set(enabled or [])
+    if result:
+        result.update(CORE_INCLUDED_MODULES)
     changed = True
     while changed:
         changed = False

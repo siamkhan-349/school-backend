@@ -7,16 +7,16 @@ rows are created; the only mutation is the temporary entitlement flip, which
 the script verifies it has undone before exiting.
 
 Findings pinned by this script:
-  * every toggleable module except ``academics`` is enforced at the API while
-    locked — gated endpoints answer 403 "This feature is not enabled for your
-    institute.", the admin token is refused and the super admin bypasses;
-  * ``academics`` locks the UI only — /meta/* master data stays reachable
-    because students/attendance/routine pages read it too;
-  * ``payroll`` implies ``students`` (dependency resolve on write);
+  * base modules — core, students, academics, sms — cannot be switched off:
+    every non-empty write re-adds them, and a raw attempt to drop them is
+    ignored; an empty list is the suspended / total-lockout state;
+  * each add-on (attendance, routine, exam_result, payment, payroll, notice,
+    parent) is enforced at the API while locked — gated endpoints answer 403
+    "This feature is not enabled for your institute.", the admin token is
+    refused and the super admin bypasses;
+  * payroll still implies students (dependency resolve on write);
   * writes are super-admin only (admin/parent/teacher 403); reads are open to
-    any signed-in user (the shell fetches entitlements on load);
-  * an empty list means suspended: gated endpoints 403 while platform
-    endpoints and the super admin stay reachable.
+    any signed-in user (the shell fetches entitlements on load).
 
 Usage:
     python manage.py runserver            # shell 1 (port 8000)
@@ -31,6 +31,7 @@ from urllib.parse import urlencode
 
 BASE = "http://127.0.0.1:8000"
 GATE_MESSAGE = "This feature is not enabled for your institute."
+BASE_MODULES = {"core", "students", "academics", "sms"}
 
 PASS = 0
 FAIL = 0
@@ -136,8 +137,8 @@ def main():
     )
     canonical = original
     try:
-        canonical = set_modules(super_t, sorted(original))  # normalise: adds deps if any
-        check("A1b write works + dependency-closed", canonical >= original, str(canonical))
+        canonical = set_modules(super_t, sorted(original))  # normalise (adds deps/base if any)
+        check("A1b base modules present in canonical", BASE_MODULES <= canonical, str(canonical))
 
         # reads are open to any signed-in role (the shell fetches this on load)
         check("A2 admin reads entitlements", api("GET", "/coaching/modules", token=admin_t)[0] == 200)
@@ -166,11 +167,15 @@ def main():
         )
         check("B3 teacher write refused 403", status == 403, f"{status} {res}")
 
-        # dependency: payroll implies students
+        # base modules ride with every non-empty list and cannot be dropped
+        base_only = set_modules(super_t, ["core"])
+        check("C1 core only -> full base set", base_only == BASE_MODULES, str(base_only))
+        attempt = set_modules(super_t, sorted(canonical - BASE_MODULES))
+        check("C2 base cannot be dropped (auto re-added)", attempt == canonical, str(attempt))
         dep = set_modules(super_t, ["core", "payroll"])
-        check("C1 payroll pulls students in", dep == {"core", "payroll", "students"}, str(dep))
+        check("C3 payroll dependency keeps students", "students" in dep and "payroll" in dep, str(dep))
         set_modules(super_t, sorted(canonical))
-        check("C2 restored after dependency probe", set(modules_of(super_t)["enabledModules"]) == canonical)
+        check("C4 restored after base probes", set(modules_of(super_t)["enabledModules"]) == canonical)
 
         # capture a seeded parent login while the parent module is on
         status, res = api("GET", "/coaching/users", token=admin_t, params={"role": "parent"})
@@ -179,46 +184,34 @@ def main():
         check("P0 seeded parent login listed while parent module on", bool(parent_id), f"{status} {res}")
 
         reps = {
-            "students": ["/students"],
             "attendance": ["/attendance", "/staff-attendance"],
             "routine": ["/routines"],
             "exam_result": ["/results"],
             "payment": ["/payments", "/payment-methods", "/fees/heads"],
             "payroll": ["/salary", "/leaves"],
-            "sms": ["/sms/messages", "/sms/balance"],
             "notice": ["/events"],
             "parent": ["/parent/results"],
-            "academics": ["/meta/classes"],
         }
         controls = ["/school/modules", "/meta/classes", "/reports/overview"]
 
         for module, paths in reps.items():
             target = canonical - {module}
-            if module == "students":
-                target -= {"payroll"}  # dependency: payroll would pull students back
             locked = set_modules(super_t, sorted(target))
             check(f"D[{module}] removed from list", module not in locked, str(locked))
 
             for p in paths:
                 status, res = api("GET", p, token=admin_t)
-                if module == "academics":
-                    check(
-                        f"D[academics] {p} stays open (UI-only lock)",
-                        status != 403,
-                        f"{status} {res}",
-                    )
-                else:
-                    check(
-                        f"D[{module}] {p} -> 403 gate message",
-                        status == 403 and GATE_MESSAGE in msg_of(res),
-                        f"{status} {msg_of(res)}",
-                    )
+                check(
+                    f"D[{module}] {p} -> 403 gate message",
+                    status == 403 and GATE_MESSAGE in msg_of(res),
+                    f"{status} {msg_of(res)}",
+                )
             for c in controls:
                 status, res = api("GET", c, token=admin_t)
                 check(f"D[{module}] control {c} open", status == 200, f"{status} {res}")
-            if module == "students":
-                status, res = api("GET", "/students", token=super_t)
-                check("D[students] superadmin bypasses the gate", status == 200, f"{status} {res}")
+            if module == "attendance":
+                status, res = api("GET", "/attendance", token=super_t)
+                check("D[attendance] superadmin bypasses the gate", status == 200, f"{status} {res}")
             if module == "parent" and parent_id:
                 status, res = api("GET", "/coaching/users", token=admin_t, params={"role": "parent"})
                 check(
@@ -252,7 +245,7 @@ def main():
         check("E3 /school/modules -> []", status == 200 and mods == [], f"{status} {mods}")
         status, res = api("GET", "/students", token=admin_t)
         check(
-            "E4 admin gated endpoint 403 while suspended",
+            "E4 base endpoint 403 while suspended",
             status == 403 and GATE_MESSAGE in msg_of(res),
             f"{status} {msg_of(res)}",
         )
@@ -266,7 +259,11 @@ def main():
             status == 200 and ((res or {}).get("data") or {}).get("suspended") is True,
             f"{status} {res}",
         )
-        print("NOTE suspended: the Vue router sends non-superadmin sessions to /suspended (code-read, H16a).")
+        print(
+            "NOTE suspended: the Vue router sends non-superadmin sessions to "
+            "/suspended; base modules are locked in the Modules UI so [] is "
+            "reachable only through the API (code-read)."
+        )
 
         set_modules(super_t, sorted(canonical))
         final = modules_of(super_t)
