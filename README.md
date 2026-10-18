@@ -14,7 +14,7 @@ psql -U postgres -c "CREATE DATABASE school_management;"
 pip install -r requirements.txt
 copy .env.example .env   # then fill DB_PASSWORD etc.
 
-# 3. Migrate + seed (11 school modules, active subscription, demo logins)
+# 3. Migrate + seed (16 school modules, active subscription, demo logins)
 python manage.py migrate
 python manage.py seed_school
 
@@ -50,9 +50,9 @@ python tools/phase12_check.py   # cross-cutting: permissions, sessions, print/ex
 python tools/phase11_check.py   # parent + teacher panels
 python tools/phase10_check.py   # dashboards/reports/settings/system/modules
 python tools/phase6_check.py    # fees/payments QA sandbox (64 checks)
-python tools/modules_check.py   # module entitlement gates (toggles + auto-restores)
+python tools/modules_check.py   # module entitlement gates (toggles, panels, dependencies + auto-restores)
 python tools/phase1_check.py    # class lifecycle E2E
-python manage.py test           # 61 unit tests
+python manage.py test           # 68 unit tests
 ```
 
 `DB_ENGINE=sqlite` is local-verify only — production always PostgreSQL.

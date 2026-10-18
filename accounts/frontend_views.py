@@ -18,6 +18,7 @@ from rest_framework.status import (
 from rest_framework.views import APIView
 
 from core.api import EnvelopeMixin, as_datetime_iso, ok
+from core.permissions import ModuleGatePermission
 
 from .models import User
 from .permissions import IsInstituteAdmin
@@ -27,10 +28,13 @@ ALLOWED_ROLES = ("teacher", "parent", "accountant")
 
 # Which subscription module opens each login panel. Creating (or moving) an
 # account into a locked panel must be refused: the login could never be used.
-# Teacher and accountant panels are part of the school build itself (no
-# subscription module owns them), so only the parent portal has a gate here.
+# Monitor logins are not created through this API, but the map still records
+# which module owns that panel (the shell block is the Vue router's).
 ROLE_PANEL_MODULE = {
+    "teacher": "teacher",
     "parent": "parent",
+    "accountant": "accountant",
+    "monitor": "monitor",
 }
 
 
@@ -42,16 +46,15 @@ def normalize_phone(value):
 
 
 def resolve_enabled_modules(enabled):
-    """The base set rides in one key: every non-empty list carries ``core``.
+    """Same resolution as the core mirror: base key + dependency closure.
 
-    ``core`` is the whole base — platform shell, students, academic setup and
-    free SMS. Mirrors core.frontend_views.resolve_enabled_modules — keep the
-    two resolvers in sync. [] stays [] (suspended / total lockout).
+    Delegates instead of copying so the two resolvers cannot drift apart — a
+    drift here would make a panel look locked while the gate disagrees.
+    Imported lazily to avoid an import cycle at module load.
     """
-    result = set(enabled or [])
-    if result:
-        result.add("core")
-    return list(result)
+    from core.frontend_views import resolve_enabled_modules as resolve
+
+    return resolve(enabled)
 
 
 def enabled_module_keys():
@@ -60,8 +63,9 @@ def enabled_module_keys():
     # Fallback mirrors the seeded catalog (core.management.commands.seed_school);
     # used only when no active Subscription row exists (unseeded database).
     modules = [
-        "core", "attendance", "routine", "exam_result", "payment", "payroll",
-        "notice", "parent",
+        "core", "attendance", "routine", "exam_result", "staff", "payment",
+        "payroll", "accounts", "notice", "teacher", "accountant", "monitor",
+        "parent", "reports", "users", "settings",
     ]
     sub = Subscription.objects.filter(status=Subscription.Status.ACTIVE).first()
     raw = sub.enabled_modules if sub else modules
@@ -169,8 +173,9 @@ class CoachingUserFrontSerializer(serializers.Serializer):
 
 class CoachingUserView(EnvelopeMixin, APIView):
     # Usernames, phones and roles are not for teachers/parents to browse —
-    # only the institute admin (or super admin) manages logins.
-    permission_classes = [IsInstituteAdmin]
+    # only the institute admin (or super admin) manages logins. The module
+    # gate rides along: the Users module owns this screen wholesale.
+    permission_classes = [IsInstituteAdmin, ModuleGatePermission]
 
     def _filter_queryset(self):
         qs = User.objects.all().order_by("created_at", "pk")

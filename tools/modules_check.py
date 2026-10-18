@@ -12,9 +12,15 @@ Findings pinned by this script:
     write re-adds it and a raw attempt to drop it is ignored; an empty list
     is the suspended / total-lockout state;
   * each add-on (attendance, routine, exam_result, payment, payroll, notice,
-    parent) is enforced at the API while locked — gated endpoints answer 403
-    "This feature is not enabled for your institute.", the admin token is
-    refused and the super admin bypasses;
+    parent, staff, accounts, users) is enforced at the API while locked —
+    gated endpoints answer 403 "This feature is not enabled for your
+    institute.", the admin token is refused and the super admin bypasses;
+  * the login panels (teacher, parent, accountant) refuse new accounts of
+    their role while locked — the shell block itself is the Vue router;
+  * dependencies close on resolution: attendance/routine/exam_result/payroll/
+    notice/users pull ``staff``, and ``monitor`` pulls attendance (and staff);
+  * the read-open paths (/system/config, /salary-types, /filter-options) keep
+    answering reads while locked and gate only their writes;
   * base endpoints (/students) stay open while an add-on is locked;
   * writes are super-admin only (admin/parent/teacher 403); reads are open to
     any signed-in user (the shell fetches entitlements on load).
@@ -174,7 +180,11 @@ def main():
         attempt = set_modules(super_t, sorted(canonical - {"core"}))
         check("C2 core cannot be dropped (auto re-added)", attempt == canonical, str(attempt))
         addon = set_modules(super_t, ["notice"])
-        check("C3 add-on write pulls core", addon == {"core", "notice"}, str(addon))
+        check(
+            "C3 add-on write pulls core + dependencies",
+            addon == {"core", "notice", "staff"},
+            str(addon),
+        )
         set_modules(super_t, sorted(canonical))
         check("C4 restored after base probes", set(modules_of(super_t)["enabledModules"]) == canonical)
 
@@ -185,18 +195,24 @@ def main():
         check("P0 seeded parent login listed while parent module on", bool(parent_id), f"{status} {res}")
 
         reps = {
-            "attendance": ["/attendance", "/staff-attendance"],
-            "routine": ["/routines"],
-            "exam_result": ["/results"],
-            "payment": ["/payments", "/payment-methods", "/fees/heads"],
-            "payroll": ["/salary", "/leaves"],
-            "notice": ["/events"],
-            "parent": ["/parent/results"],
+            "attendance": (["/attendance", "/staff-attendance"], ["monitor"]),
+            "routine": (["/routines"], []),
+            "exam_result": (["/results", "/teacher-exams"], []),
+            "payment": (["/payments", "/payment-methods", "/fees/heads"], []),
+            "payroll": (["/salary", "/leaves"], []),
+            "notice": (["/events"], []),
+            "parent": (["/parent/results"], []),
+            "staff": (
+                ["/teachers", "/staff", "/employees", "/teacher-subjects"],
+                ["attendance", "routine", "exam_result", "payroll", "notice", "users", "monitor"],
+            ),
+            "accounts": (["/ledger", "/ledger/summary", "/ledger-heads"], []),
+            "users": (["/coaching/users"], []),
         }
         controls = ["/school/modules", "/meta/classes", "/reports/overview", "/students"]
 
-        for module, paths in reps.items():
-            target = canonical - {module}
+        for module, (paths, also_off) in reps.items():
+            target = canonical - {module} - set(also_off)
             locked = set_modules(super_t, sorted(target))
             check(f"D[{module}] removed from list", module not in locked, str(locked))
 
@@ -213,6 +229,37 @@ def main():
             if module == "attendance":
                 status, res = api("GET", "/attendance", token=super_t)
                 check("D[attendance] superadmin bypasses the gate", status == 200, f"{status} {res}")
+            if module == "staff":
+                # The teacher's own profile stays readable while the records
+                # screen is locked (404 just means this login is unlinked).
+                status, res = api("GET", "/teachers/me", token=teacher_t)
+                check(
+                    "D[staff] /teachers/me stays open for the teacher",
+                    status in (200, 404),
+                    f"{status} {msg_of(res)}",
+                )
+                status, res = api("POST", "/teachers", token=admin_t, body={"name": "QA Probe"})
+                check(
+                    "D[staff] teacher create refused",
+                    status == 403 and GATE_MESSAGE in msg_of(res),
+                    f"{status} {msg_of(res)}",
+                )
+            if module == "payroll":
+                # Read-open, write-gated: the teacher form's salary-type
+                # picker keeps reading while the module is locked.
+                status, res = api("GET", "/salary-types", token=admin_t)
+                check("D[payroll] /salary-types read stays open", status == 200, f"{status} {res}")
+                status, res = api("POST", "/salary-types", token=admin_t, body={"name": "QA Probe Type"})
+                check(
+                    "D[payroll] /salary-types write refused",
+                    status == 403 and GATE_MESSAGE in msg_of(res),
+                    f"{status} {msg_of(res)}",
+                )
+            if module == "users":
+                # The entitlements read must not be swallowed by the users
+                # prefix: /coaching/modules belongs to no module.
+                status, res = api("GET", "/coaching/modules", token=admin_t)
+                check("D[users] /coaching/modules stays open", status == 200, f"{status} {res}")
             if module == "parent" and parent_id:
                 status, res = api("GET", "/coaching/users", token=admin_t, params={"role": "parent"})
                 check(
@@ -231,6 +278,120 @@ def main():
             if module == "parent" and parent_id:
                 status, res = api("GET", f"/coaching/users/{parent_id}", token=admin_t)
                 check("D[parent] parent login visible again", status == 200, f"{status} {res}")
+
+        # Login panels: a locked panel refuses new accounts of its role — the
+        # login would have no shell to sign into. The shell block itself is
+        # the Vue router; this pins the server side.
+        for panel in ("teacher", "parent", "accountant"):
+            locked = set_modules(super_t, sorted(canonical - {panel}))
+            check(f"M[{panel}] removed from list", panel not in locked, str(locked))
+            status, res = api(
+                "POST", "/coaching/users", token=admin_t,
+                body={
+                    "username": f"qa_panel_{panel}",
+                    "name": "QA Panel Probe",
+                    "password": "probepass123",
+                    "role": panel,
+                },
+            )
+            check(
+                f"M[{panel}] create into locked panel refused",
+                status == 403 and "locked" in msg_of(res).lower(),
+                f"{status} {msg_of(res)}",
+            )
+            status, res = api(
+                "GET", "/coaching/users", token=admin_t,
+                params={"search": f"qa_panel_{panel}"},
+            )
+            check(
+                f"M[{panel}] no account was written",
+                status == 200 and items_of(res) == [],
+                f"{status} {res}",
+            )
+            set_modules(super_t, sorted(canonical))
+            check(
+                f"M[{panel}] restored",
+                set(modules_of(super_t)["enabledModules"]) == canonical,
+            )
+        print(
+            "NOTE monitor: display-screen logins are not created through "
+            "/coaching/users, so its panel gate is the Vue router; the module's "
+            "server side is the Attendance dependency (see K[monitor])."
+        )
+
+        # Dependency closure: a dependent module cannot resolve without its
+        # data module — adding one key pulls the rest along.
+        closure_cases = {
+            "routine": (["core", "routine"], {"core", "routine", "staff"}),
+            "users": (["core", "users"], {"core", "users", "staff"}),
+            "attendance": (["core", "attendance"], {"core", "attendance", "staff"}),
+            "monitor": (
+                ["core", "monitor"],
+                {"core", "monitor", "attendance", "staff"},
+            ),
+            "staff": (["core", "staff"], {"core", "staff"}),
+        }
+        for label, (requested, expected) in closure_cases.items():
+            resolved = set_modules(super_t, requested)
+            check(f"K[{label}] closure {sorted(expected)}", resolved == expected, str(resolved))
+        attempt = set_modules(super_t, sorted(canonical - {"staff"}))
+        check("K[staff] pulled back while dependents are on", attempt == canonical, str(attempt))
+        set_modules(super_t, sorted(canonical))
+
+        # Settings: reads stay open while the module is locked — the shell
+        # shows the school name on every screen and the forms read the
+        # timings — and the writes are the lock. Filter option reads stay
+        # open too, with their write check living in the view so the fee-only
+        # rows stay writable for the fee setup.
+        locked = set_modules(super_t, sorted(canonical - {"settings"}))
+        check("S1 settings removed from list", "settings" not in locked, str(locked))
+        status, res = api("GET", "/system/config", token=admin_t)
+        school_name = ((res or {}).get("data") or {}).get("schoolName") if status == 200 else None
+        check("S2 config read stays open while locked", status == 200, f"{status} {res}")
+        status, res = api(
+            "PATCH", "/system/config", token=admin_t,
+            body={"schoolName": "QA Probe School"},
+        )
+        check(
+            "S3 config write refused while locked",
+            status == 403 and GATE_MESSAGE in msg_of(res),
+            f"{status} {msg_of(res)}",
+        )
+        status, res = api("GET", "/system/config", token=super_t)
+        check("S4 superadmin still reads config", status == 200, f"{status} {res}")
+        status, res = api("GET", "/filter-options", token=admin_t)
+        check("S5 filter-options read stays open", status == 200, f"{status} {res}")
+        status, res = api(
+            "POST", "/filter-options", token=admin_t,
+            body={"category": "other", "label": "qa_probe_option"},
+        )
+        check(
+            "S6 filter-options write refused while locked",
+            status == 403 and "platform team" in msg_of(res).lower(),
+            f"{status} {msg_of(res)}",
+        )
+        status, res = api("GET", "/filter-options", token=admin_t)
+        labels = [str((i or {}).get("label", "")) for i in items_of(res)]
+        check("S7 no filter option was written", "qa_probe_option" not in labels, str(labels[-3:]))
+        back = set_modules(super_t, sorted(canonical))
+        check("S8 settings restored", back == canonical, str(back))
+        if school_name:
+            status, res = api(
+                "PATCH", "/system/config", token=admin_t,
+                body={"schoolName": school_name},
+            )
+            check(
+                "S10 config write accepted again after restore (same value)",
+                status == 200,
+                f"{status} {res}",
+            )
+        status, res = api("GET", "/system/config", token=admin_t)
+        now_name = ((res or {}).get("data") or {}).get("schoolName")
+        check(
+            "S9 school name untouched by the refused write",
+            now_name != "QA Probe School",
+            repr(now_name),
+        )
 
         # suspended: an existing subscription with an empty list turns everything off
         empty = set_modules(super_t, [])

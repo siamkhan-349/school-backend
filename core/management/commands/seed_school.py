@@ -14,10 +14,18 @@ MODULES = [
     ("attendance", "Attendance", "Student + staff attendance", "academic", False),
     ("routine", "Routine", "Weekly class timetable", "academic", False),
     ("exam_result", "Exam & Result", "Exams, marks, merit, report cards", "academic", False),
+    ("staff", "Teachers & Staff", "Teacher, staff & employee records", "academic", False),
     ("payment", "Fees & Payments", "Fee collection, dues, receipts", "finance", False),
     ("payroll", "Payroll", "Salary sheets, leave approval", "finance", False),
+    ("accounts", "Accounts & Ledger", "School fund income & expense ledger", "finance", False),
     ("notice", "Notice & Events", "News, events, notices", "communication", False),
+    ("teacher", "Teacher Panel", "Teacher logins — schedule, salary & marks", "admin", False),
+    ("accountant", "Accountant Panel", "Finance-staff logins — scoped admin panel", "admin", False),
+    ("monitor", "Monitor Panel", "Live display logins — card-tap screen", "admin", False),
     ("parent", "Parent Portal", "Guardian + student panels", "admin", False),
+    ("reports", "Reports", "Analytics — dues, pass rate, income vs expense", "admin", False),
+    ("users", "Users", "Login management — create & manage accounts", "admin", False),
+    ("settings", "Settings", "School profile, holidays & preferences", "admin", False),
 ]
 
 
@@ -125,7 +133,7 @@ class Command(BaseCommand):
             user.save()
 
         self.stdout.write(self.style.SUCCESS(
-            "Seeded 8 modules + active subscription + config + SMS balance.\n"
+            "Seeded 16 modules + active subscription + config + SMS balance.\n"
             "Seeded Classes 1-10 (9 & 10 with Science/Arts/Commerce departments).\n"
             "Seeded NCTB subject catalogue for every class.\n"
             "Logins: superadmin/super123, admin/admin123, accountant/account123, teacher/teacher123, parent/parent123"

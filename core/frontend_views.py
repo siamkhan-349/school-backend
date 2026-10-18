@@ -15,11 +15,26 @@ from accounts.permissions import (
     IsSuperAdminOrReadOnly,
 )
 from core.api import EnvelopeMixin, as_datetime_iso, ok
+from core.permissions import ModuleGatePermission
 from students.permissions import IsManagementRole
 
 from .models import FilterOption, Module, PaymentMethod, Subscription, SystemConfig
 
 MONTH_LABELS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+
+# A module's screens read records another module owns, so enabling the first
+# pulls the second in automatically. The Modules page can drop any key, but
+# resolution re-adds a dependency while a dependent is still on.
+MODULE_DEPENDENCIES = {
+    "attendance": {"staff"},   # staff attendance lists the teacher/staff records
+    "routine": {"staff"},      # the routine builder picks subject teachers
+    "exam_result": {"staff"},  # exam setup picks teachers (entry modes)
+    "payroll": {"staff"},      # salary sheets list teachers/staff
+    "notice": {"staff"},       # the event audience picks teachers
+    "users": {"staff"},        # teacher-login linking needs the teacher list
+    "monitor": {"attendance"},  # the live screen streams attendance
+}
 
 
 def resolve_enabled_modules(enabled):
@@ -28,11 +43,24 @@ def resolve_enabled_modules(enabled):
     ``core`` is the whole base — the platform shell, students, academic setup
     and the free SMS module. The Modules page locks it; the resolver re-adds
     it on every write so a raw API call cannot switch the base off. An empty
-    list stays empty — that is the suspended / total-lockout state.
+    list stays empty — that is the suspended / total-lockout state, and it
+    never pulls dependencies back on.
+
+    Non-empty lists also close over MODULE_DEPENDENCIES: a dependent module
+    cannot run without its data module (the routine builder picks subject
+    teachers, the monitor screen streams attendance), so resolution re-adds
+    the dependency while a dependent is still on.
     """
     result = set(enabled or [])
-    if result:
-        result.add("core")
+    if not result:
+        return []
+    result.add("core")
+    pending = list(result)
+    while pending:
+        for dep in MODULE_DEPENDENCIES.get(pending.pop(), ()):
+            if dep not in result:
+                result.add(dep)
+                pending.append(dep)
     return list(result)
 
 
@@ -98,9 +126,15 @@ class SystemConfigView(EnvelopeMixin, APIView):
     (name, address, phone, daily timings) from the admin Settings page, while
     platform fields stay super-admin only. The admin Settings page has no
     module controls — those live on the super-admin Modules page.
+
+    The module gate rides along: the Settings module owns the writes while
+    reads stay open (see WRITE_GATED_PATHS in core.permissions) — every
+    screen shows the school name and the routine forms read the timings, but
+    editing them belongs to the Settings module (super admin still edits
+    everything, gate bypass).
     """
 
-    permission_classes = [IsSuperAdminOrAdminWriteOrReadOnly]
+    permission_classes = [IsSuperAdminOrAdminWriteOrReadOnly, ModuleGatePermission]
 
     def _config(self):
         config, created = SystemConfig.objects.get_or_create(
@@ -482,12 +516,17 @@ class FilterOptionsView(EnvelopeMixin, APIView):
         """Who may change filter options right now.
 
         Reading stays open to every signed-in user — every form in the product
-        reads these lists. Writing is the super admin's while the platform has
-        switched the admin filter page off for this centre; otherwise anyone
-        signed in may write, as before.
+        reads these lists. Writing is the super admin's while the Settings
+        module is locked or the platform has switched the admin filter page
+        off for this centre; otherwise anyone signed in may write, as before.
+        Fee-only rows bypass this check entirely (see _subject_write_exempt):
+        the fee setup edits them through this same view, so locking Settings
+        must not lock fee configuration.
         """
         if getattr(request.user, "is_superadmin", False):
             return True
+        if not module_enabled("settings"):
+            return False
         config = SystemConfig.objects.filter(pk=1).first()
         return bool(config is None or config.admin_filters_enabled)
 
@@ -868,6 +907,11 @@ class ReportsOverviewView(EnvelopeMixin, APIView):
     (teacher/parent/monitor) could read the institute's money picture by
     calling the API directly. The dashboard screens that consume it are
     management-only, so the endpoint is management-only too.
+
+    Despite the name, this endpoint feeds the admin dashboard (the Reports
+    PAGE composes the module-gated data endpoints itself), so it stays
+    outside the ``reports`` module's lock — locking Reports must not blank
+    the core dashboard.
     """
 
     permission_classes = [IsManagementRole]
