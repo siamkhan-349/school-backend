@@ -333,6 +333,9 @@ def phase_12_1(admin, teacher, parent, child, foreign):
     matrix_check("/ledger/summary (tightened)", "/ledger/summary",
                  {"admin": 200, "superadmin": 200, "accountant": 200, "teacher": 403,
                   "parent": 403, "monitor": 403})
+    matrix_check("/ledger-heads (tightened: management only)", "/ledger-heads",
+                 {"admin": 200, "superadmin": 200, "accountant": 200, "teacher": 403,
+                  "parent": 403, "monitor": 403})
 
     matrix_check("/staff-attendance (tightened: management only)", "/staff-attendance",
                  {"admin": 200, "superadmin": 200, "accountant": 200, "teacher": 403,
