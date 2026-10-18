@@ -1,4 +1,4 @@
-"""Phase 11 verification (ROADMAP) — Parent & Teacher panels A–Z.
+"""Phase 11 verification — Parent & Teacher panels A–Z.
 
 Real-server flow check for 11.1–11.5: calls exactly the endpoints the Vue
 panel pages call, then reads back. QA rows are named "QA Phase11 ..." and

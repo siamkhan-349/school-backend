@@ -1,4 +1,4 @@
-"""Phase 10 verification (ROADMAP) — Dashboard / Reports / Settings / System / Modules / Super dashboard.
+"""Phase 10 verification — Dashboard / Reports / Settings / System / Modules / Super dashboard.
 
 Real-server flow check: calls exactly the endpoints the Vue pages call, then reads
 back. Writes go through the API only and every change is restored at the end

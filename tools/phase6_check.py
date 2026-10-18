@@ -1,4 +1,4 @@
-"""Phase 6 verification (ROADMAP) — Fees & Payments + 3.4/3.12 admit flow.
+"""Phase 6 verification — Fees & Payments + 3.4/3.12 admit flow.
 
 Every flow runs through the exact endpoint the Vue page calls, inside a
 throwaway QA sandbox, so the real school data never changes: 15 real classes,

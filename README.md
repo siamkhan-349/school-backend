@@ -43,8 +43,7 @@ Wire contract = `school_frontend/src/services/index.ts`. Verify with:
 $env:DB_ENGINE='sqlite'; python smoke_check.py   # 106 checks, no server needed
 ```
 
-Full A-Z form/flow verification (real DB, running server) — scripts in `tools/`
-(tracker: `../ROADMAP.md`):
+Full A-Z form/flow verification (real DB, running server) — scripts in `tools/`:
 
 ```bash
 python tools/phase12_check.py   # cross-cutting: permissions, sessions, print/export feeds

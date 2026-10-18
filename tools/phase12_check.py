@@ -1,4 +1,4 @@
-"""Phase 12 verification (ROADMAP) — permission matrix, session scoping,
+"""Phase 12 verification — permission matrix, session scoping,
 message passthrough, print/export data.
 
 Covers the phase-12 rows that can be pinned at the API, plus the 0.2 guard
