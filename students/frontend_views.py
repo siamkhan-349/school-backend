@@ -10,6 +10,7 @@ from rest_framework.filters import OrderingFilter
 from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.viewsets import ModelViewSet
 
+from accounts.models import User
 from academics.models import Section, Unit, Subject
 from core.api import (EnvelopeMixin, EnvelopePagination, as_datetime_iso, ok)
 from core.permissions import ModuleGatePermission
@@ -549,7 +550,18 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
         return super().get_permissions()
 
     def get_queryset(self):
-        return apply_student_filters(self.queryset.all(), self.request.query_params)
+        user = getattr(self.request, "user", None)
+        if getattr(user, "role", None) == User.Role.PARENT:
+            # The parent portal reads through this endpoint (children list,
+            # child detail, payment history). Only the children linked to that
+            # login may show up; with none linked the answer is empty, never
+            # the school roster (the same contract my_students() carries).
+            from core.frontend_views import my_students
+
+            qs = self.queryset.filter(pk__in=my_students(user).values("pk"))
+        else:
+            qs = self.queryset.all()
+        return apply_student_filters(qs, self.request.query_params)
 
     def list(self, request, *args, **kwargs):
         return paginated_list(

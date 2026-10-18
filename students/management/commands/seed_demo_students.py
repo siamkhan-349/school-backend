@@ -61,6 +61,7 @@ class Command(BaseCommand):
     def handle(self, *args, **options):
         import datetime as dt
 
+        from accounts.models import User
         from academics.models import Section, Department, Subject, Unit
         from finance.cycle import catalog_for_student, generate_cycle_dues
         from finance.frontend_views import (
@@ -312,4 +313,20 @@ class Command(BaseCommand):
         self.stdout.write(
             f"Payments — full: {full}, partial: {partial}, unpaid: {unpaid}."
         )
+
+        # The demo guardian opens the parent portal on a real child: link the
+        # first seeded student unless the account already carries a link
+        # (hand-edited links must survive a re-seed).
+        if created_ids:
+            guardian = User.objects.filter(username="parent").first()
+            first_child = Student.objects.filter(pk__in=created_ids).order_by("pk").first()
+            if (
+                guardian is not None
+                and first_child is not None
+                and not (guardian.children_refs or [])
+            ):
+                guardian.children_refs = [{"id": str(first_child.pk)}]
+                guardian.save(update_fields=["children_refs"])
+                self.stdout.write(f"Linked parent login to {first_child.name}.")
+
         _ = (Decimal, FeeItem)

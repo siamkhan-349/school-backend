@@ -406,3 +406,48 @@ class StudentChargingTests(BulkStudentTestsBase):
         student.refresh_from_db()
         self.assertEqual(float(student.total_amount), 15000)
         self.assertEqual(float(student.due_amount), 15000)
+
+
+class ParentStudentScopeTests(BulkStudentTestsBase):
+    """A parent login reads its own children only through /students (H17 F1).
+
+    The portal's children list, child detail and payment history all call this
+    endpoint, so the scope lives server-side: a child linked to another family
+    must look nonexistent rather than readable.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.child = self.make_student("Mira", roll=7)
+        self.stranger = self.make_student(
+            "Farhan", roll=8, unit=self.other_unit, section=self.other_section
+        )
+        self.parent = User.objects.create_user(
+            "mama", "pw", name="Mama", role=User.Role.PARENT
+        )
+        self.parent.children_refs = [{"id": str(self.child.pk)}]
+        self.parent.save(update_fields=["children_refs"])
+        self.client.force_authenticate(self.parent)
+
+    def test_list_shows_only_linked_children(self):
+        response = self.client.get("/students")
+
+        self.assertEqual(response.status_code, 200, response.data)
+        names = [row["name"] for row in response.data["data"]["items"]]
+        self.assertEqual(names, ["Mira"])
+
+    def test_own_child_detail_and_payments_work(self):
+        detail = self.client.get(f"/students/{self.child.pk}")
+        payments = self.client.get(f"/students/{self.child.pk}/payments")
+
+        self.assertEqual(detail.status_code, 200, detail.data)
+        self.assertEqual(payments.status_code, 200, payments.data)
+        self.assertEqual(payments.data["data"], [])
+
+    def test_another_family_child_looks_nonexistent(self):
+        self.assertEqual(
+            self.client.get(f"/students/{self.stranger.pk}").status_code, 404
+        )
+        self.assertEqual(
+            self.client.get(f"/students/{self.stranger.pk}/payments").status_code, 404
+        )

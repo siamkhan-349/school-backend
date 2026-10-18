@@ -6,9 +6,11 @@ from django.db.models import Q
 from rest_framework import serializers, status as http_status
 from rest_framework.decorators import action
 from rest_framework.parsers import FormParser, MultiPartParser
+from rest_framework.permissions import BasePermission
 from rest_framework.response import Response
 from rest_framework.viewsets import ModelViewSet
 
+from accounts.models import User
 from core.api import EnvelopeMixin, EnvelopePagination, as_date_iso, as_datetime_iso, ok
 from core.permissions import ModuleGatePermission
 from core.photos import delete_photo, save_photo
@@ -529,6 +531,24 @@ class LeaveFrontSerializer(serializers.Serializer):
         return obj
 
 
+class IsLeaveReader(BasePermission):
+    """Reads follow the leave screen's audience.
+
+    Management sees every request, teachers their own (scoped in the
+    queryset); the parent portal has no leave screen, so it gets nothing.
+    """
+
+    message = "Leave records are staff business."
+
+    def has_permission(self, request, view):
+        user = getattr(request, "user", None)
+        return bool(
+            user
+            and getattr(user, "is_authenticated", False)
+            and getattr(user, "role", "") != User.Role.PARENT
+        )
+
+
 class LeaveViewSet(EnvelopeMixin, ModelViewSet):
     queryset = Leave.objects.select_related("teacher").order_by("-start_date")
     serializer_class = LeaveFrontSerializer
@@ -541,10 +561,22 @@ class LeaveViewSet(EnvelopeMixin, ModelViewSet):
             return [IsStaffWriteOrReadOnly(), ModuleGatePermission()]
         if self.action == "update":
             return [IsManagementStaffOrReadOnly(), ModuleGatePermission()]
+        if self.action in ("list", "retrieve"):
+            return [IsLeaveReader(), ModuleGatePermission()]
         return super().get_permissions()
 
     def get_queryset(self):
         qs = self.queryset.all()
+        user = getattr(self.request, "user", None)
+        if getattr(user, "role", None) == User.Role.TEACHER:
+            # A teacher's list is their own record; the payroll screen
+            # (management) keeps reading everyone's.
+            teacher = getattr(user, "profile", None)
+            if not isinstance(teacher, Teacher):
+                teacher = Teacher.objects.filter(user=user).first()
+            if teacher is None:
+                return qs.none()
+            qs = qs.filter(teacher=teacher)
         if self.request.query_params.get("teacherId"):
             qs = qs.filter(teacher__public_id=self.request.query_params["teacherId"])
         if self.request.query_params.get("status"):
@@ -552,8 +584,6 @@ class LeaveViewSet(EnvelopeMixin, ModelViewSet):
         return qs
 
     def create(self, request, *args, **kwargs):
-        from accounts.models import User
-
         user = getattr(request, "user", None)
         if getattr(user, "role", None) == User.Role.TEACHER:
             # A teacher's leave is their own record only — the payload must

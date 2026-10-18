@@ -195,7 +195,17 @@ class PaymentViewSet(EnvelopeMixin, ModelViewSet):
     permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
 
     def get_queryset(self):
-        return apply_payment_filters(self.queryset.all(), self.request.query_params)
+        qs = self.queryset.all()
+        user = getattr(self.request, "user", None)
+        if getattr(user, "role", None) == User.Role.PARENT:
+            # The parent portal reads receipt rows for its own children
+            # (/students/<id>/payments). The flat list must not become a way
+            # around that, so a parent sees only rows of the children linked
+            # to that login.
+            from core.frontend_views import my_students
+
+            qs = qs.filter(student_id__in=my_students(user).values("pk"))
+        return apply_payment_filters(qs, self.request.query_params)
 
     def list(self, request, *args, **kwargs):
         queryset = self.filter_queryset(self.get_queryset())

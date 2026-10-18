@@ -28,9 +28,6 @@ from attendance.frontend_views import (
 )
 from core.frontend_views import (
     FilterOptionsView,
-    ParentChildrenView,
-    ParentDashboardView,
-    ParentFeesView,
     ReportsOverviewView,
     SchoolModulesView,
     SubscriptionModulesView,
@@ -222,10 +219,8 @@ urlpatterns = [
     path("coaching/users/<str:public_id>", CoachingUserView.as_view(), name="coaching-users-detail"),
     # Accounts
     path("auth/change-password", ChangePasswordView.as_view(), name="auth-change-password"),
-    # Parent panel
-    path("parent/children", ParentChildrenView.as_view(), name="parent-children"),
-    path("parent/dashboard", ParentDashboardView.as_view(), name="parent-dashboard"),
-    path("parent/fees", ParentFeesView.as_view(), name="parent-fees"),
+    # Parent panel (the portal composes from /students + /students/<id>/payments
+    # + /parent/results; the UI-unused trio went with H17 F4)
     path("parent/results", ParentResultsView.as_view({"get": "list"}), name="parent-results"),
     # Reports
     path("reports/overview", ReportsOverviewView.as_view(), name="reports-overview"),

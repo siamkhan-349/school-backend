@@ -463,9 +463,9 @@ def main():
     r = get(f"/parent/results?studentId={stu_id}")
     check("parent results", r.status_code == 200 and r.json()["data"][0]["marksObtained"] == 85, r.content[:300])
     r = get("/parent/children")
-    check("parent children", r.status_code == 200, r.content[:150])
+    check("removed /parent/children", r.status_code == 404, r.content[:150])
     r = get("/parent/fees")
-    check("parent fees", r.status_code == 200, r.content[:150])
+    check("removed /parent/fees", r.status_code == 404, r.content[:150])
 
     runner.teardown_databases(old_config)
     print(f"\n{len(PASS)} passed, {len(FAIL)} failed")

@@ -204,3 +204,10 @@ class RemovedPlatformSurfaceTests(PlatformPermissionTestBase):
             404,
         )
 
+    def test_removed_parent_routes_are_gone(self):
+        """H17 F4: the scoped parent trio had no UI caller (the portal reads
+        /students, /students/<id>/payments and /parent/results instead)."""
+        user = self.superadmin
+        for path in ("/parent/children", "/parent/dashboard", "/parent/fees"):
+            self.assertEqual(self.as_user(user).get(path).status_code, 404, path)
+
