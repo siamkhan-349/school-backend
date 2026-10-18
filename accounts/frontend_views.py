@@ -41,26 +41,16 @@ def normalize_phone(value):
     return digits
 
 
-# Base modules that ship with every non-empty plan: the platform shell
-# (core), the student spine, the academic master data every page reads, and
-# the free SMS module. Mirrors core.frontend_views.CORE_INCLUDED_MODULES —
-# keep the two resolvers in sync. [] stays [] (suspended / total lockout).
-CORE_INCLUDED_MODULES = ("core", "students", "academics", "sms")
-
-
 def resolve_enabled_modules(enabled):
-    deps = {"payroll": ("students",)}
+    """The base set rides in one key: every non-empty list carries ``core``.
+
+    ``core`` is the whole base — platform shell, students, academic setup and
+    free SMS. Mirrors core.frontend_views.resolve_enabled_modules — keep the
+    two resolvers in sync. [] stays [] (suspended / total lockout).
+    """
     result = set(enabled or [])
     if result:
-        result.update(CORE_INCLUDED_MODULES)
-    changed = True
-    while changed:
-        changed = False
-        for module in list(result):
-            for dependency in deps.get(module, ()):
-                if dependency not in result:
-                    result.add(dependency)
-                    changed = True
+        result.add("core")
     return list(result)
 
 
@@ -70,8 +60,8 @@ def enabled_module_keys():
     # Fallback mirrors the seeded catalog (core.management.commands.seed_school);
     # used only when no active Subscription row exists (unseeded database).
     modules = [
-        "core", "students", "academics", "attendance", "routine", "exam_result",
-        "payment", "payroll", "sms", "notice", "parent",
+        "core", "attendance", "routine", "exam_result", "payment", "payroll",
+        "notice", "parent",
     ]
     sub = Subscription.objects.filter(status=Subscription.Status.ACTIVE).first()
     raw = sub.enabled_modules if sub else modules

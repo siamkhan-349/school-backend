@@ -18,8 +18,8 @@ class ModuleGateUnauthenticatedTests(TestCase):
 
 
 class CoreIncludedModulesTests(TestCase):
-    """Base modules (core, students, academics, sms) ride with every non-empty
-    entitlement list; an empty list stays empty (suspended)."""
+    """The base set rides in one "core" key: every non-empty entitlement list
+    carries it; an empty list stays empty (suspended)."""
 
     def test_empty_list_stays_suspended(self):
         self.assertEqual(resolve_enabled_modules([]), [])
@@ -27,14 +27,11 @@ class CoreIncludedModulesTests(TestCase):
     def test_none_list_stays_suspended(self):
         self.assertEqual(resolve_enabled_modules(None), [])
 
-    def test_any_module_pulls_the_base_set(self):
-        self.assertEqual(
-            set(resolve_enabled_modules(["payment"])),
-            {"core", "students", "academics", "sms", "payment"},
-        )
+    def test_any_module_pulls_core(self):
+        self.assertEqual(set(resolve_enabled_modules(["payment"])), {"core", "payment"})
 
-    def test_base_modules_cannot_be_dropped(self):
+    def test_core_survives_an_addon_list(self):
         self.assertEqual(
             set(resolve_enabled_modules(["attendance", "payroll"])),
-            {"core", "students", "academics", "sms", "attendance", "payroll"},
+            {"core", "attendance", "payroll"},
         )

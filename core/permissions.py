@@ -2,9 +2,11 @@
 
 ModuleGatePermission enforces subscription module locks at the API level so a
 locked module (e.g. Payment, Result) is not only hidden in the UI but also
-rejected by the backend data endpoints. Platform/core endpoints (auth, meta,
-modules, coaching, super-admin, reports, sms, students, filter options) are
-always reachable, and super admins bypass every module check.
+rejected by the backend data endpoints. The base set — the platform shell,
+students, academic setup and SMS — all maps to the single ``core`` key that
+every non-empty entitlement list carries; platform-only paths (auth, meta,
+modules, coaching, super-admin, reports, filter options) are not gated, and
+super admins bypass every module check.
 """
 
 from rest_framework.permissions import BasePermission
@@ -17,7 +19,7 @@ MODULE_PATH_PREFIXES = [
     ("/payment-methods", "payment"),
     ("/parent", "parent"),
     ("/school", None),
-    ("/students", "students"),
+    ("/students", "core"),
     ("/teacher-exams", "exam_result"),
     ("/teachers", None),
     ("/staff", None),
@@ -29,7 +31,7 @@ MODULE_PATH_PREFIXES = [
     ("/payments", "payment"),
     ("/fees", "payment"),
     ("/salary", "payroll"),
-    ("/sms", "sms"),
+    ("/sms", "core"),
     ("/events", "notice"),
     ("/filter-options", None),
     ("/reports", None),

@@ -10,15 +10,12 @@ from django.core.management.base import BaseCommand
 
 
 MODULES = [
-    ("core", "Core", "Core platform", "admin", True),
-    ("students", "Students", "Admissions, profiles, guardians", "admin", True),
-    ("academics", "Academic Setup", "Sessions, classes, sections, subjects", "admin", True),
+    ("core", "Core", "Platform shell, students, academic setup & SMS", "admin", True),
     ("attendance", "Attendance", "Student + staff attendance", "academic", False),
     ("routine", "Routine", "Weekly class timetable", "academic", False),
     ("exam_result", "Exam & Result", "Exams, marks, merit, report cards", "academic", False),
     ("payment", "Fees & Payments", "Fee collection, dues, receipts", "finance", False),
     ("payroll", "Payroll", "Salary sheets, leave approval", "finance", False),
-    ("sms", "SMS", "Templates + bulk messaging", "admin", True),
     ("notice", "Notice & Events", "News, events, notices", "communication", False),
     ("parent", "Parent Portal", "Guardian + student panels", "admin", False),
 ]
@@ -128,7 +125,7 @@ class Command(BaseCommand):
             user.save()
 
         self.stdout.write(self.style.SUCCESS(
-            "Seeded 11 modules + active subscription + config + SMS balance.\n"
+            "Seeded 8 modules + active subscription + config + SMS balance.\n"
             "Seeded Classes 1-10 (9 & 10 with Science/Arts/Commerce departments).\n"
             "Seeded NCTB subject catalogue for every class.\n"
             "Logins: superadmin/super123, admin/admin123, accountant/account123, teacher/teacher123, parent/parent123"

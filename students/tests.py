@@ -28,7 +28,7 @@ class BulkStudentTestsBase(TestCase):
             status=Module.Status.ACTIVE,
         )
         Subscription.objects.create(
-            status=Subscription.Status.ACTIVE, enabled_modules=["core", "students"]
+            status=Subscription.Status.ACTIVE, enabled_modules=["core"]
         )
         self.admin = User.objects.create_user(
             "boss", "pw", name="Boss", role=User.Role.ADMIN

@@ -2,19 +2,20 @@
 
 Toggles the active subscription's ``enabled_modules`` through the real API as
 the super admin, probes representative endpoints per module while locked, and
-restores the original (dependency-closed) list in a ``finally`` block. No QA
-rows are created; the only mutation is the temporary entitlement flip, which
-the script verifies it has undone before exiting.
+restores the original list in a ``finally`` block. No QA rows are created; the
+only mutation is the temporary entitlement flip, which the script verifies it
+has undone before exiting.
 
 Findings pinned by this script:
-  * base modules — core, students, academics, sms — cannot be switched off:
-    every non-empty write re-adds them, and a raw attempt to drop them is
-    ignored; an empty list is the suspended / total-lockout state;
+  * the base set is the single ``core`` key (platform shell + students +
+    academic setup + free SMS): it cannot be switched off — every non-empty
+    write re-adds it and a raw attempt to drop it is ignored; an empty list
+    is the suspended / total-lockout state;
   * each add-on (attendance, routine, exam_result, payment, payroll, notice,
     parent) is enforced at the API while locked — gated endpoints answer 403
     "This feature is not enabled for your institute.", the admin token is
     refused and the super admin bypasses;
-  * payroll still implies students (dependency resolve on write);
+  * base endpoints (/students) stay open while an add-on is locked;
   * writes are super-admin only (admin/parent/teacher 403); reads are open to
     any signed-in user (the shell fetches entitlements on load).
 
@@ -31,7 +32,7 @@ from urllib.parse import urlencode
 
 BASE = "http://127.0.0.1:8000"
 GATE_MESSAGE = "This feature is not enabled for your institute."
-BASE_MODULES = {"core", "students", "academics", "sms"}
+BASE_MODULES = {"core"}
 
 PASS = 0
 FAIL = 0
@@ -137,8 +138,8 @@ def main():
     )
     canonical = original
     try:
-        canonical = set_modules(super_t, sorted(original))  # normalise (adds deps/base if any)
-        check("A1b base modules present in canonical", BASE_MODULES <= canonical, str(canonical))
+        canonical = set_modules(super_t, sorted(original))  # normalise (adds core if any)
+        check("A1b base key present in canonical", BASE_MODULES <= canonical, str(canonical))
 
         # reads are open to any signed-in role (the shell fetches this on load)
         check("A2 admin reads entitlements", api("GET", "/coaching/modules", token=admin_t)[0] == 200)
@@ -167,13 +168,13 @@ def main():
         )
         check("B3 teacher write refused 403", status == 403, f"{status} {res}")
 
-        # base modules ride with every non-empty list and cannot be dropped
+        # the base key rides with every non-empty list and cannot be dropped
         base_only = set_modules(super_t, ["core"])
-        check("C1 core only -> full base set", base_only == BASE_MODULES, str(base_only))
-        attempt = set_modules(super_t, sorted(canonical - BASE_MODULES))
-        check("C2 base cannot be dropped (auto re-added)", attempt == canonical, str(attempt))
-        dep = set_modules(super_t, ["core", "payroll"])
-        check("C3 payroll dependency keeps students", "students" in dep and "payroll" in dep, str(dep))
+        check("C1 core only write accepted", base_only == {"core"}, str(base_only))
+        attempt = set_modules(super_t, sorted(canonical - {"core"}))
+        check("C2 core cannot be dropped (auto re-added)", attempt == canonical, str(attempt))
+        addon = set_modules(super_t, ["notice"])
+        check("C3 add-on write pulls core", addon == {"core", "notice"}, str(addon))
         set_modules(super_t, sorted(canonical))
         check("C4 restored after base probes", set(modules_of(super_t)["enabledModules"]) == canonical)
 
@@ -192,7 +193,7 @@ def main():
             "notice": ["/events"],
             "parent": ["/parent/results"],
         }
-        controls = ["/school/modules", "/meta/classes", "/reports/overview"]
+        controls = ["/school/modules", "/meta/classes", "/reports/overview", "/students"]
 
         for module, paths in reps.items():
             target = canonical - {module}
@@ -261,8 +262,8 @@ def main():
         )
         print(
             "NOTE suspended: the Vue router sends non-superadmin sessions to "
-            "/suspended; base modules are locked in the Modules UI so [] is "
-            "reachable only through the API (code-read)."
+            "/suspended; Core is locked in the Modules UI so [] is reachable "
+            "only through the API (code-read)."
         )
 
         set_modules(super_t, sorted(canonical))
