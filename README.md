@@ -40,7 +40,18 @@ VITE_API_BASE_URL=http://localhost:8000
 Wire contract = `school_frontend/src/services/index.ts`. Verify with:
 
 ```bash
-$env:DB_ENGINE='sqlite'; python smoke_check.py   # 53 checks, no server needed
+$env:DB_ENGINE='sqlite'; python smoke_check.py   # 106 checks, no server needed
+```
+
+Full A-Z form/flow verification (real DB, running server) — scripts in `tools/`
+(tracker: `../ROADMAP.md`):
+
+```bash
+python tools/phase12_check.py   # cross-cutting: permissions, sessions, print/export feeds
+python tools/phase11_check.py   # parent + teacher panels
+python tools/phase10_check.py   # dashboards/reports/settings/system/modules
+python tools/phase1_check.py    # class lifecycle E2E
+python manage.py test           # 61 unit tests
 ```
 
 `DB_ENGINE=sqlite` is local-verify only — production always PostgreSQL.
