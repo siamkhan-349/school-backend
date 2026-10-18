@@ -15,6 +15,7 @@ from accounts.permissions import (
     IsSuperAdminOrReadOnly,
 )
 from core.api import EnvelopeMixin, as_datetime_iso, ok
+from students.permissions import IsManagementRole
 
 from .models import FilterOption, Module, PaymentMethod, Subscription, SystemConfig
 
@@ -867,6 +868,16 @@ def my_students(user):
 
 
 class ReportsOverviewView(EnvelopeMixin, APIView):
+    """Dashboard aggregates (collections, dues, counts) — finance data.
+
+    Phase-12 audit: this view had no role rule, so any signed-in account
+    (teacher/parent/monitor) could read the institute's money picture by
+    calling the API directly. The dashboard screens that consume it are
+    management-only, so the endpoint is management-only too.
+    """
+
+    permission_classes = [IsManagementRole]
+
     def get(self, request):
         from attendance.models import StudentAttendance
         from exams.models import Exam, ResultEntry

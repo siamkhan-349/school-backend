@@ -12,6 +12,7 @@ from core.school import alias_params, error
 from students.models import Student, student_pks
 from students.permissions import (
     IsAdminWriteOrReadOnly,
+    IsManagementRole,
     IsStaffWriteOrReadOnly,
     IsTapAllowed,
 )
@@ -700,7 +701,10 @@ class StaffAttendanceViewSet(EnvelopeMixin, GenericViewSet):
             return [IsStaffWriteOrReadOnly(), ModuleGatePermission()]
         if self.action in ("bulk", "destroy"):
             return [IsAdminWriteOrReadOnly(), ModuleGatePermission()]
-        return super().get_permissions()
+        # Phase-12 audit: staff attendance is payroll-adjacent data — reads
+        # are management only (superadmin/admin/accountant), not the whole
+        # signed-in world.
+        return [IsManagementRole(), ModuleGatePermission()]
 
     def list(self, request, *args, **kwargs):
         from staff.models import Teacher

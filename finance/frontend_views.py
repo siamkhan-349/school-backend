@@ -1390,7 +1390,9 @@ def serialize_txn(row):
 class LedgerHeadViewSet(EnvelopeMixin, ModelViewSet):
     queryset = LedgerHead.objects.order_by("kind", "name")
     lookup_field = "pk"
-    permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
+    # Phase-12 audit: the ledger family is school money — management only
+    # (superadmin/admin/accountant) for reads and writes alike.
+    permission_classes = [IsManagementRole, ModuleGatePermission]
 
     def list(self, request, *args, **kwargs):
         qs = self.queryset.all()
@@ -1438,7 +1440,9 @@ class LedgerHeadViewSet(EnvelopeMixin, ModelViewSet):
 class LedgerViewSet(EnvelopeMixin, ModelViewSet):
     queryset = LedgerTransaction.objects.order_by("-date", "-id")
     lookup_field = "public_id"
-    permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
+    # Phase-12 audit: ledger rows are school money — management only
+    # (superadmin/admin/accountant) for reads and writes alike.
+    permission_classes = [IsManagementRole, ModuleGatePermission]
 
     def get_queryset(self):
         qs = self.queryset.all()
