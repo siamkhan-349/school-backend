@@ -5,15 +5,16 @@ from core.permissions import ModuleGatePermission
 
 
 class ModuleGateUnauthenticatedTests(TestCase):
-    """Why the scanning endpoints need their own permission class.
+    """The shared gate defers anonymous requests to IsAuthenticated.
 
-    The shared gate lets an anonymous request through and relies on
-    IsAuthenticated to stop it. Scanning has no IsAuthenticated, so reusing that
-    gate would let a locked module's endpoints answer anyone.
+    The gate returns True when no user is signed in and lets the view's
+    IsAuthenticated layer stop the request. Any module-gated endpoint that is
+    not IsAuthenticated-protected would therefore answer anyone — which is why
+    such views must pair the gate with their own check.
     """
 
     def test_the_shared_gate_allows_an_anonymous_request(self):
-        request = type("R", (), {"user": None, "path": "/scanning/status"})()
+        request = type("R", (), {"user": None, "path": "/attendance"})()
         self.assertTrue(ModuleGatePermission().has_permission(request, None))
 
 

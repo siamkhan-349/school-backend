@@ -167,7 +167,6 @@ class Module(TimeStampedModel, StatusModel):
         ADMIN = "admin", "Admin"
         FINANCE = "finance", "Finance"
         COMMUNICATION = "communication", "Communication"
-        SCANNING = "scanning", "Scanning"
 
     key = models.CharField(max_length=64, unique=True, db_index=True)
     name = models.CharField(max_length=255)

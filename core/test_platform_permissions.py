@@ -23,17 +23,17 @@ class PlatformPermissionTestBase(TestCase):
         self.client = APIClient()
         for key, name in (
             ("core", "Admin Core"),
-            ("scanning", "Scanning"),
+            ("notice", "Notice"),
             ("payment", "Payment"),
         ):
-            # get_or_create because these rows are seeded by a migration and the
-            # key is unique, so a plain create() would be a second row or a crash.
+            # get_or_create: the key is unique, so re-running this fixture on a
+            # database that already carries the row must not crash.
             Module.objects.get_or_create(
                 key=key,
                 defaults={"name": name, "status": Module.Status.ACTIVE},
             )
         self.subscription = Subscription.objects.create(
-            status=Subscription.Status.ACTIVE, enabled_modules=["core", "scanning"]
+            status=Subscription.Status.ACTIVE, enabled_modules=["core", "notice"]
         )
         self.admin = self._user("boss", User.Role.ADMIN)
         self.parent = self._user("mum", User.Role.PARENT)
@@ -67,7 +67,7 @@ class ModuleEntitlementGateTests(PlatformPermissionTestBase):
     def test_a_parent_cannot_unlock_a_paid_module(self):
         response = self.as_user(self.parent).put(
             "/coaching/modules",
-            {"enabledModules": ["core", "scanning", "payment"]},
+            {"enabledModules": ["core", "notice", "payment"]},
             format="json",
         )
         self.assertEqual(response.status_code, 403)
@@ -81,7 +81,7 @@ class ModuleEntitlementGateTests(PlatformPermissionTestBase):
         )
         self.assertEqual(response.status_code, 403)
         self.subscription.refresh_from_db()
-        self.assertIn("scanning", self.subscription.enabled_modules)
+        self.assertIn("notice", self.subscription.enabled_modules)
 
     def test_a_superadmin_still_can(self):
         response = self.as_user(self.superadmin).put(
