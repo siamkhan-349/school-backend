@@ -11,12 +11,12 @@ from django.core.management.base import BaseCommand
 
 MODULES = [
     ("core", "Core", "Platform shell, students, academic setup & SMS", "admin", True),
-    ("attendance", "Attendance", "Student + staff attendance", "academic", False),
+    ("attendance", "Attendance", "Student attendance", "academic", False),
     ("routine", "Routine", "Weekly class timetable", "academic", False),
     ("exam_result", "Exam & Result", "Exams, marks, merit, report cards", "academic", False),
     ("staff", "Teachers & Staff", "Teacher, staff & employee records", "academic", False),
     ("payment", "Fees & Payments", "Fee collection, dues, receipts", "finance", False),
-    ("payroll", "Payroll", "Salary sheets, leave approval", "finance", False),
+    ("payroll", "Payroll", "Staff attendance, salary sheets, leave approval", "finance", False),
     ("accounts", "Accounts & Ledger", "School fund income & expense ledger", "finance", False),
     ("notice", "Notice & Events", "News, events, notices", "communication", False),
     ("teacher", "Teacher Panel", "Teacher logins — schedule, salary & marks", "admin", False),
@@ -112,7 +112,7 @@ class Command(BaseCommand):
 
         users = [
             ("superadmin", "Super Admin", "superadmin", True),
-            ("admin", "Head Teacher", "admin", False),
+            ("admin", "Admin", "admin", False),
             ("accountant", "Accounts Officer", "accountant", False),
             ("teacher", "Demo Teacher", "teacher", False),
             ("parent", "Demo Guardian", "parent", False),

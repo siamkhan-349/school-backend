@@ -72,6 +72,25 @@ def parse_hours(payload):
     return start_t, end_t, ""
 
 
+def parse_late_minutes(payload):
+    """(minutes, error) from the lateMinutes key — blank clears to inherit.
+
+    Blank/absent returns (None, "") — the class then follows the school-wide
+    grace. Callers check "lateMinutes" in payload themselves to tell an
+    untouched key from an explicit clear.
+    """
+    raw = payload.get("lateMinutes")
+    if raw is None or str(raw).strip() == "":
+        return None, ""
+    try:
+        minutes = int(raw)
+    except (TypeError, ValueError):
+        return None, "Late after must be a whole number of minutes (0-240)."
+    if minutes < 0 or minutes > 240:
+        return None, "Late after must be a whole number of minutes (0-240)."
+    return minutes, ""
+
+
 def find_clash(unit, section, day, start, end, room, teachers, routine_type, exclude=None, date=None):
     # Room/teacher clash is physical: a class period and an exam sitting can
     # never share a room or a teacher at overlapping times. Exam sittings sit
@@ -216,7 +235,7 @@ class RoutineFrontSerializer(serializers.Serializer):
         data["sectionId"] = section or None
         data["subjectId"] = obj.subject.public_id if obj.subject else None
         data["subjectLabel"] = (obj.subject.label if obj.subject else "")
-        data["teacherName"] = (obj.teacher.name if obj.teacher else "")
+        data["teacherName"] = obj.teacher.name if obj.teacher else (obj.teacher_name or "")
         data["teacherId"] = data.get("teacherId") or None
         return data
 
@@ -319,6 +338,9 @@ class RoutineViewSet(EnvelopeMixin, ModelViewSet):
             teachers.append(row)
         teacher = teachers[0] if teachers else None
         extra_teacher_ids = [t.public_id for t in teachers[1:]]
+        # Free-text fallback while Teachers & Staff is off: with no teacher
+        # rows the form sends the typed name instead of an id.
+        teacher_name = str(payload.get("teacherName") or "").strip()[:255]
         labels = payload.get("subjects")
         if not isinstance(labels, list) or not labels:
             single = str(payload.get("subject") or "").strip()
@@ -410,6 +432,7 @@ class RoutineViewSet(EnvelopeMixin, ModelViewSet):
             "subject": subject,
             "extra_subjects": extras,
             "teacher": teacher,
+            "teacher_name": "" if teachers else teacher_name,
             "extra_teachers": extra_teacher_ids,
             "room": room,
             "title": title,
@@ -557,6 +580,7 @@ def serialize_class(unit):
         "hasDepartments": unit.has_departments,
         "startTime": unit.start_time.strftime("%H:%M") if unit.start_time else "",
         "endTime": unit.end_time.strftime("%H:%M") if unit.end_time else "",
+        "lateMinutes": unit.late_minutes,
     }
 
 
@@ -731,6 +755,9 @@ class MetaClassesView(EnvelopeMixin, APIView):
                 return error(err)
             if start_t and end_t and end_t <= start_t:
                 return error("End time must be after start time.")
+        late_minutes, late_err = parse_late_minutes(payload)
+        if late_err:
+            return error(late_err)
         with transaction.atomic():
             if explicit_order:
                 # Picked position = insert: classes at/below the spot step one
@@ -745,6 +772,7 @@ class MetaClassesView(EnvelopeMixin, APIView):
                 has_departments=bool(payload.get("hasDepartments")) or bool(department_names),
                 start_time=start_t,
                 end_time=end_t,
+                late_minutes=late_minutes,
             )
             for name in section_names:
                 Section.objects.create(unit=unit, label=name)
@@ -784,6 +812,11 @@ class MetaClassesView(EnvelopeMixin, APIView):
                 return error("End time must be after start time.")
             unit.start_time = eff_start
             unit.end_time = eff_end
+        if "lateMinutes" in payload:
+            late_minutes, late_err = parse_late_minutes(payload)
+            if late_err:
+                return error(late_err)
+            unit.late_minutes = late_minutes
         unit.save()
         return ok(serialize_class(unit), message="Class updated")
 

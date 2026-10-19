@@ -195,11 +195,11 @@ def main():
         check("P0 seeded parent login listed while parent module on", bool(parent_id), f"{status} {res}")
 
         reps = {
-            "attendance": (["/attendance", "/staff-attendance"], ["monitor"]),
+            "attendance": (["/attendance"], ["monitor"]),
             "routine": (["/routines"], []),
             "exam_result": (["/results", "/teacher-exams"], []),
             "payment": (["/payments", "/payment-methods", "/fees/heads"], []),
-            "payroll": (["/salary", "/leaves"], []),
+            "payroll": (["/salary", "/leaves", "/staff-attendance"], []),
             "notice": (["/events"], []),
             "parent": (["/parent/results"], []),
             "staff": (
@@ -324,10 +324,10 @@ def main():
         closure_cases = {
             "routine": (["core", "routine"], {"core", "routine", "staff"}),
             "users": (["core", "users"], {"core", "users", "staff"}),
-            "attendance": (["core", "attendance"], {"core", "attendance", "staff"}),
+            "attendance": (["core", "attendance"], {"core", "attendance"}),
             "monitor": (
                 ["core", "monitor"],
-                {"core", "monitor", "attendance", "staff"},
+                {"core", "monitor", "attendance"},
             ),
             "staff": (["core", "staff"], {"core", "staff"}),
         }

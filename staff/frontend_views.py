@@ -37,6 +37,16 @@ class TeacherFrontSerializer(serializers.Serializer):
     cardId = serializers.CharField(
         source="card_id", max_length=64, required=False, allow_blank=True, default=""
     )
+    # Own base time "HH:MM" (null = school start). Used while the Payroll
+    # card's per-person timing toggle is on.
+    baseTime = serializers.TimeField(
+        source="base_time", format="%H:%M", required=False, allow_null=True
+    )
+    # Own end time "HH:MM" (null = school end). Used while the Payroll
+    # card's per-person timing toggle is on.
+    endTime = serializers.TimeField(
+        source="end_time", format="%H:%M", required=False, allow_null=True
+    )
     joiningDate = serializers.DateField(
         source="joining_date", required=False, allow_null=True
     )

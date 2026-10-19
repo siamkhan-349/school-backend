@@ -55,6 +55,7 @@ class StudentAttendanceFrontSerializer(serializers.Serializer):
     roll = serializers.SerializerMethodField()
     unitId = serializers.SerializerMethodField()
     classLabel = serializers.SerializerMethodField()
+    classStart = serializers.SerializerMethodField()
     sectionId = serializers.SerializerMethodField()
     sectionLabel = serializers.SerializerMethodField()
     date = serializers.DateField(format="%Y-%m-%d")
@@ -82,6 +83,11 @@ class StudentAttendanceFrontSerializer(serializers.Serializer):
 
     def get_classLabel(self, obj):
         return obj.unit.label
+
+    def get_classStart(self, obj):
+        """The record's class start "HH:MM" ("" = the class has no hours)."""
+        start = obj.unit.start_time if obj.unit else None
+        return start.strftime("%H:%M") if start else ""
 
     def get_sectionId(self, obj):
         return obj.section.public_id if obj.section else ""
@@ -845,7 +851,7 @@ class StaffAttendanceViewSet(EnvelopeMixin, GenericViewSet):
         """
         import datetime as _dt
 
-        from .holidays import holiday_on, late_threshold, school_times
+        from .holidays import holiday_on, staff_late_threshold, staff_school_end
 
         payload = request.data if isinstance(request.data, dict) else {}
         card = str(payload.get("cardId") or "").strip()
@@ -866,8 +872,8 @@ class StaffAttendanceViewSet(EnvelopeMixin, GenericViewSet):
             return error(f"{label} — no attendance today.", status=400)
         raw_at = str(payload.get("at") or "").strip()
         now_time = _parse_time(raw_at) or _dt.datetime.now().time().replace(second=0, microsecond=0)
-        _, end = school_times()
-        late_mark = late_threshold()
+        end = staff_school_end(teacher)
+        late_mark = staff_late_threshold(teacher)
         late = bool(late_mark) and now_time.strftime("%H:%M") >= late_mark
         record, _ = StaffAttendance.objects.get_or_create(
             staff_id=teacher.public_id,

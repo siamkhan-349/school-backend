@@ -27,8 +27,14 @@ def exam_entry_mode():
     ``admin`` (default) keeps the classic flow; ``teacher`` lets the admin
     publish only the shell and each subject's teacher fills their own row;
     ``marks`` keeps the admin doing the subject setup and gives only the
-    student marks entry to each subject's teacher.
+    student marks entry to each subject's teacher. Teacher-side modes pause
+    while the Teachers & Staff module is off — subject ownership lives on its
+    teacher records — so exams behave as ``admin`` until it is back on.
     """
+    from core.frontend_views import module_enabled
+
+    if not module_enabled("staff"):
+        return SystemConfig.ExamEntryMode.ADMIN
     config = SystemConfig.objects.filter(pk=1).first()
     if config:
         return config.exam_entry_mode

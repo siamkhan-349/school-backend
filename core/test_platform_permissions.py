@@ -211,3 +211,30 @@ class RemovedPlatformSurfaceTests(PlatformPermissionTestBase):
         for path in ("/parent/children", "/parent/dashboard", "/parent/fees"):
             self.assertEqual(self.as_user(user).get(path).status_code, 404, path)
 
+
+class StaffAttendanceModuleGateTests(PlatformPermissionTestBase):
+    """Staff attendance rides with Payroll, not with student Attendance.
+
+    The monthly salary sheet reads its present/absent/late counts from staff
+    attendance, so a school running Payroll without the student Attendance
+    module must still be able to punch staff cards — and the student module
+    alone must not open the staff punches.
+    """
+
+    def _enable(self, *keys):
+        self.subscription.enabled_modules = list(keys)
+        self.subscription.save(update_fields=["enabled_modules"])
+
+    def _punch_list(self):
+        return self.as_user(self.admin).get(
+            "/staff-attendance", {"date": "2026-01-01"}
+        )
+
+    def test_payroll_opens_staff_attendance(self):
+        self._enable("core", "payroll")
+        self.assertEqual(self._punch_list().status_code, 200)
+
+    def test_attendance_alone_does_not_open_staff_attendance(self):
+        self._enable("core", "attendance")
+        self.assertEqual(self._punch_list().status_code, 403)
+

@@ -80,8 +80,25 @@ class SystemConfig(TimeStampedModel):
     # when the school day starts and ends ("HH:MM", blank = not set).
     school_start_time = models.CharField(max_length=8, blank=True, default="")
     school_end_time = models.CharField(max_length=8, blank=True, default="")
-    # Card tap at/after this is "late" (grace after start). Blank = start time.
+    # Card tap at/after this is "late" (legacy absolute cutoff — the class/
+    # school start + late_minutes below are the live rule now; kept so
+    # pre-upgrade rows stay readable and the API field keeps its shape).
     late_time = models.CharField(max_length=8, blank=True, default="")
+    # Student late grace (super-admin, Attendance card): minutes after the
+    # class start (else school start) before a student tap counts late — a
+    # 09:00 class with 15 is late from 09:15. Minutes, not a fixed clock
+    # time, so every class's own start time gets the same grace; a class may
+    # override with its own Unit.late_minutes.
+    late_minutes = models.PositiveIntegerField(default=0)
+    # Staff late grace (super-admin, Payroll card): minutes after the school
+    # start before a staff tap counts late. Kept separate from the student
+    # rule — a teacher's late time does not have to match the students'.
+    staff_late_minutes = models.PositiveIntegerField(default=0)
+    # Per-person staff timing (super-admin, Payroll card): when on, each
+    # teacher's own base_time counts for late instead of the school start —
+    # some schools run shifts per teacher, just like classes. Off = the
+    # school start counts for everyone (stored base times are simply unused).
+    staff_own_times = models.BooleanField(default=False)
     # Weekly holidays as weekday codes, e.g. ["Fri"]. A card tap or roster
     # save on one of these days records "holiday", not presence.
     weekly_holidays = models.JSONField(default=list, blank=True)

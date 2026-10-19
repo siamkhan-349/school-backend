@@ -33,25 +33,31 @@ class CoreIncludedModulesTests(TestCase):
         self.assertEqual(set(resolve_enabled_modules(["payment"])), {"core", "payment"})
 
     def test_core_survives_an_addon_list(self):
-        # Attendance and payroll both read teacher/staff records, so the
-        # closure pulls `staff` in as well.
+        # Payroll reads teacher/staff records (salary sheets and staff
+        # attendance), so the closure pulls `staff` in as well.
         self.assertEqual(
             set(resolve_enabled_modules(["attendance", "payroll"])),
             {"core", "attendance", "payroll", "staff"},
         )
 
     def test_a_dependent_module_pulls_its_data_module(self):
-        # The routine builder picks subject teachers from Teachers & Staff.
+        # The salary sheet lists staff records, so Payroll pulls Staff in.
         self.assertEqual(
-            set(resolve_enabled_modules(["routine"])),
-            {"core", "routine", "staff"},
+            set(resolve_enabled_modules(["payroll"])),
+            {"core", "payroll", "staff"},
         )
 
+    def test_screens_with_optional_staff_features_stay_independent(self):
+        # Routine, exams, notices and user logins pause only their
+        # Teachers & Staff options — the modules themselves run without it.
+        for key in ("routine", "exam_result", "notice", "users"):
+            self.assertEqual(set(resolve_enabled_modules([key])), {"core", key})
+
     def test_dependencies_close_transitively(self):
-        # Monitor streams Attendance, and Attendance lists Teachers & Staff.
+        # Monitor streams student Attendance — that pull is the whole chain.
         self.assertEqual(
             set(resolve_enabled_modules(["monitor"])),
-            {"core", "monitor", "attendance", "staff"},
+            {"core", "monitor", "attendance"},
         )
 
     def test_staff_alone_pulls_nothing(self):

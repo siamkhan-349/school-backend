@@ -46,6 +46,10 @@ class Unit(TimeStampedModel):
     # school-wide timings in Settings.
     start_time = models.TimeField(null=True, blank=True)
     end_time = models.TimeField(null=True, blank=True)
+    # Grace minutes after start_time before an attendance tap counts late
+    # (09:00 class, 15 = late from 09:15). Blank = the school-wide grace
+    # from Settings, which itself counts from this class's start time.
+    late_minutes = models.PositiveIntegerField(null=True, blank=True)
 
     class Meta:
         # The model was ClassRoom once, and the table it lived in was renamed
@@ -213,6 +217,10 @@ class Routine(TimeStampedModel, PublicIdModel):
     # One exam often has several invigilators, so the rest travel here while
     # `teacher` stays the primary one for clash messages and old readers.
     extra_teachers = models.JSONField(default=list, blank=True)
+    # Free-text teacher name for timetables that run without the Teachers &
+    # Staff module — informational only (no clash checks, no teacher-portal
+    # ownership). The FK above wins whenever it is set.
+    teacher_name = models.CharField(max_length=255, blank=True, default="")
     room = models.CharField(max_length=128, blank=True)
     # Exam routines belong to a named exam ("1st Term Exam", "Model Test 1") so
     # the timetable says which exam each sitting is part of. Class routines

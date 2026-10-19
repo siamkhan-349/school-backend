@@ -25,7 +25,7 @@ SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
 # MODULES catalog). Longest prefixes first so layered paths (/teachers/me
 # before /teachers, /coaching/users before /coaching) resolve correctly.
 MODULE_PATH_PREFIXES = [
-    ("/staff-attendance", "attendance"),
+    ("/staff-attendance", "payroll"),
     ("/teacher-exams", "exam_result"),
     ("/teacher-subjects", "staff"),
     ("/teachers/me", None),

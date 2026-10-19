@@ -25,14 +25,11 @@ MONTH_LABELS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "
 
 # A module's screens read records another module owns, so enabling the first
 # pulls the second in automatically. The Modules page can drop any key, but
-# resolution re-adds a dependency while a dependent is still on.
+# resolution re-adds a dependency while a dependent is still on. Screens that
+# can degrade gracefully (routine, exams, notices, logins) stay independent —
+# they pause their Teachers & Staff options instead of pulling the module in.
 MODULE_DEPENDENCIES = {
-    "attendance": {"staff"},   # staff attendance lists the teacher/staff records
-    "routine": {"staff"},      # the routine builder picks subject teachers
-    "exam_result": {"staff"},  # exam setup picks teachers (entry modes)
-    "payroll": {"staff"},      # salary sheets list teachers/staff
-    "notice": {"staff"},       # the event audience picks teachers
-    "users": {"staff"},        # teacher-login linking needs the teacher list
+    "payroll": {"staff"},      # salary sheets + staff attendance list the teachers/staff
     "monitor": {"attendance"},  # the live screen streams attendance
 }
 
@@ -47,9 +44,9 @@ def resolve_enabled_modules(enabled):
     never pulls dependencies back on.
 
     Non-empty lists also close over MODULE_DEPENDENCIES: a dependent module
-    cannot run without its data module (the routine builder picks subject
-    teachers, the monitor screen streams attendance), so resolution re-adds
-    the dependency while a dependent is still on.
+    cannot run without its data module (the salary sheet lists staff records,
+    the monitor screen streams attendance), so resolution re-adds the
+    dependency while a dependent is still on.
     """
     result = set(enabled or [])
     if not result:
@@ -152,6 +149,9 @@ class SystemConfigView(EnvelopeMixin, APIView):
             "schoolStartTime": config.school_start_time,
             "schoolEndTime": config.school_end_time,
             "lateTime": getattr(config, "late_time", ""),
+            "lateMinutes": int(getattr(config, "late_minutes", 0) or 0),
+            "staffLateMinutes": int(getattr(config, "staff_late_minutes", 0) or 0),
+            "staffOwnTimes": bool(getattr(config, "staff_own_times", False)),
             "cardCooldownMinutes": getattr(config, "card_cooldown_minutes", 1),
             "weeklyHolidays": list(getattr(config, "weekly_holidays", None) or []),
             "holidays": list(getattr(config, "holiday_dates", None) or []),
@@ -222,6 +222,48 @@ class SystemConfigView(EnvelopeMixin, APIView):
                         status=http_status.HTTP_400_BAD_REQUEST,
                     )
                 setattr(config, attr, value)
+        # Student late grace (super-admin only — the Attendance card owns it
+        # now). Minutes — not a clock time — so every class's own start time
+        # gets the same grace (09:00 classes are late from 09:15, not from a
+        # fixed 08:15).
+        if "lateMinutes" in payload:
+            try:
+                minutes = int(payload["lateMinutes"])
+            except (TypeError, ValueError):
+                minutes = -1
+            if minutes < 0 or minutes > 240:
+                return Response(
+                    {
+                        "success": False,
+                        "message": "lateMinutes must be a whole number between 0 and 240.",
+                        "errors": {},
+                    },
+                    status=http_status.HTTP_400_BAD_REQUEST,
+                )
+            config.late_minutes = minutes
+        # Staff late grace (super-admin only — the Payroll card owns it).
+        # Deliberately its own value: a teacher's late time does not have to
+        # match the students'. Counted from the school start.
+        if "staffLateMinutes" in payload:
+            try:
+                minutes = int(payload["staffLateMinutes"])
+            except (TypeError, ValueError):
+                minutes = -1
+            if minutes < 0 or minutes > 240:
+                return Response(
+                    {
+                        "success": False,
+                        "message": "staffLateMinutes must be a whole number between 0 and 240.",
+                        "errors": {},
+                    },
+                    status=http_status.HTTP_400_BAD_REQUEST,
+                )
+            config.staff_late_minutes = minutes
+        # Per-person staff timing (super-admin only — the Payroll card owns
+        # it). On: each teacher's own base time counts for late; off: the
+        # school start counts for everyone.
+        if "staffOwnTimes" in payload:
+            config.staff_own_times = bool(payload["staffOwnTimes"])
         # Weekly holidays (weekday codes) + fixed holiday dates. Cleaned
         # here so attendance can trust them blindly later.
         if "weeklyHolidays" in payload:
@@ -379,6 +421,7 @@ class SchoolModulesView(EnvelopeMixin, APIView):
                 "modules": enabled,
                 "examEntryMode": getattr(config, "exam_entry_mode", "admin"),
                 "examCombinedSitting": bool(getattr(config, "exam_combined_sitting", False)),
+                "staffOwnTimes": bool(getattr(config, "staff_own_times", False)),
             },
             message="Modules",
         )

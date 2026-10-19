@@ -20,6 +20,14 @@ class Teacher(TimeStampedModel, StatusModel, PublicIdModel):
     # Physical ID-card / finger-reader ID (blank until issued).
     # The reader sends an ID either way, so fingers need no extra field.
     card_id = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    # Own start time (per-person staff timing): while the Payroll card's
+    # per-person toggle is on, late counts from here instead of the school
+    # start. Blank = school start.
+    base_time = models.TimeField(null=True, blank=True)
+    # Own end time (per-person staff timing): while the Payroll card's
+    # per-person toggle is on, the exit window opens at this time instead of
+    # the school end. Blank = school end.
+    end_time = models.TimeField(null=True, blank=True)
     # Teacher or Staff — used for the list filter and the subject-assign prompt.
     kind = models.CharField(
         max_length=20, choices=Kind.choices, default=Kind.TEACHER, db_index=True

@@ -67,12 +67,93 @@ def school_times():
     return (cfg.school_start_time or "", cfg.school_end_time or "")
 
 
+def _plus_minutes(hhmm, minutes):
+    """Shift an "HH:MM" clock string by ``minutes``; "" stays ""."""
+    raw = str(hhmm or "")[:5]
+    if not raw:
+        return ""
+    try:
+        hour, minute = raw.split(":")
+        total = int(hour) * 60 + int(minute) + max(0, int(minutes or 0))
+    except (TypeError, ValueError):
+        return raw
+    total = min(total, 23 * 60 + 59)
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def school_late_minutes():
+    """Student grace minutes after the start before a tap counts late."""
+    cfg = _config()
+    if not cfg:
+        return 0
+    try:
+        return max(0, int(getattr(cfg, "late_minutes", 0) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def staff_late_minutes():
+    """Staff grace minutes after the start before a tap counts late.
+
+    Separate from the student grace — a teacher's late time does not have to
+    match the students'. Configured on the Payroll card (staff attendance
+    lives under Payroll).
+    """
+    cfg = _config()
+    if not cfg:
+        return 0
+    try:
+        return max(0, int(getattr(cfg, "staff_late_minutes", 0) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def late_threshold():
-    """Tap at/after this is late: explicit late time, else start time."""
+    """Staff tap at/after this is late: school start + the staff grace.
+
+    Minutes, not a clock time — the legacy absolute late_time is read only
+    when the school has no start time to measure from.
+    """
     cfg = _config()
     if not cfg:
         return ""
-    return cfg.late_time or cfg.school_start_time or ""
+    start = cfg.school_start_time or ""
+    if not start:
+        return (getattr(cfg, "late_time", "") or "")[:5]
+    return _plus_minutes(start, staff_late_minutes())
+
+
+def staff_late_threshold(teacher=None):
+    """Staff tap late cutoff: (own base time while per-person timing is on
+    and set, else the school start) + the staff grace.
+
+    Teachers can run different shifts; per-person timing is the super-admin's
+    opt-in for that, and it stays off until the Payroll card turns it on.
+    """
+    cfg = _config()
+    own = None
+    if teacher is not None and cfg and getattr(cfg, "staff_own_times", False):
+        own = getattr(teacher, "base_time", None)
+    if own is not None:
+        start = own.strftime("%H:%M")
+    else:
+        start = (cfg.school_start_time or "") if cfg else ""
+    if not start:
+        return ((getattr(cfg, "late_time", "") or "")[:5]) if cfg else ""
+    return _plus_minutes(start, staff_late_minutes())
+
+
+def staff_school_end(teacher=None):
+    """Staff exit-window open time: while per-person timing is on and the
+    person has an own end time, their exit window opens from there — else
+    the school end."""
+    cfg = _config()
+    if teacher is not None and cfg and getattr(cfg, "staff_own_times", False):
+        own = getattr(teacher, "end_time", None)
+        if own is not None:
+            return own.strftime("%H:%M")
+    _, end = school_times()
+    return end
 
 
 def class_times(unit):
@@ -88,8 +169,17 @@ def class_times(unit):
 
 
 def class_late_threshold(unit):
-    """Late cutoff for a class: its own start time when set, else the
-    school-wide rule (explicit late time, else school start)."""
+    """Late cutoff for a class: (its own start time, else the school start)
+    plus (its own grace minutes, else the school-wide grace)."""
+    cfg = _config()
     if unit is not None and unit.start_time:
-        return unit.start_time.strftime("%H:%M")
-    return late_threshold()
+        start = unit.start_time.strftime("%H:%M")
+    else:
+        start = (cfg.school_start_time or "") if cfg else ""
+    if unit is not None and getattr(unit, "late_minutes", None) is not None:
+        minutes = unit.late_minutes
+    else:
+        minutes = school_late_minutes()
+    if not start:
+        return ((getattr(cfg, "late_time", "") or "")[:5]) if cfg else ""
+    return _plus_minutes(start, minutes)
