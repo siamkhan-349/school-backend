@@ -152,6 +152,10 @@ class SystemConfigView(EnvelopeMixin, APIView):
             "lateMinutes": int(getattr(config, "late_minutes", 0) or 0),
             "staffLateMinutes": int(getattr(config, "staff_late_minutes", 0) or 0),
             "staffOwnTimes": bool(getattr(config, "staff_own_times", False)),
+            "staffLateDaysPerCut": int(
+                getattr(config, "staff_late_days_per_cut", 0) or 0
+            ),
+            "staffLateCutMode": getattr(config, "staff_late_cut_mode", "month"),
             "cardCooldownMinutes": getattr(config, "card_cooldown_minutes", 1),
             "weeklyHolidays": list(getattr(config, "weekly_holidays", None) or []),
             "holidays": list(getattr(config, "holiday_dates", None) or []),
@@ -264,6 +268,38 @@ class SystemConfigView(EnvelopeMixin, APIView):
         # school start counts for everyone.
         if "staffOwnTimes" in payload:
             config.staff_own_times = bool(payload["staffOwnTimes"])
+        # Staff late → hajira cut (super-admin only — the Payroll card owns
+        # it). 0 = no late cut; N = every N late days cuts one day's pay on
+        # the monthly sheet, repeating in N-day blocks.
+        if "staffLateDaysPerCut" in payload:
+            try:
+                days = int(payload["staffLateDaysPerCut"])
+            except (TypeError, ValueError):
+                days = -1
+            if days < 0 or days > 31:
+                return Response(
+                    {
+                        "success": False,
+                        "message": "staffLateDaysPerCut must be a whole number between 0 and 31.",
+                        "errors": {},
+                    },
+                    status=http_status.HTTP_400_BAD_REQUEST,
+                )
+            config.staff_late_days_per_cut = days
+        # Which late days feed that cut: any days in the month (default) or
+        # only consecutive ones. Unknown values are refused, never stored.
+        if "staffLateCutMode" in payload:
+            valid_modes = {value for value, _ in SystemConfig.StaffLateCutMode.choices}
+            if payload["staffLateCutMode"] not in valid_modes:
+                return Response(
+                    {
+                        "success": False,
+                        "message": "staffLateCutMode must be 'month' or 'consecutive'.",
+                        "errors": {},
+                    },
+                    status=http_status.HTTP_400_BAD_REQUEST,
+                )
+            config.staff_late_cut_mode = payload["staffLateCutMode"]
         # Weekly holidays (weekday codes) + fixed holiday dates. Cleaned
         # here so attendance can trust them blindly later.
         if "weeklyHolidays" in payload:

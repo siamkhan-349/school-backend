@@ -157,7 +157,7 @@ class Command(BaseCommand):
                 subs = list(Subject.objects.filter(unit=unit))
             subject_labels = [s.label for s in subs]
 
-            catalog = catalog_for_student(unit, dept)
+            catalog = catalog_for_student(unit, dept, section)
             fee_dues = [
                 {
                     "name": item.name,

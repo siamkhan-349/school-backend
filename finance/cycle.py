@@ -21,18 +21,28 @@ def fee_name_slug(name):
     return slug or str(name or "").strip()
 
 
-def catalog_for_student(unit, department=None):
-    """Merged active FeeItems for a student's scope (dept wins per name)."""
+def catalog_for_student(unit, department=None, section=None):
+    """Merged active FeeItems for a student's scope.
+
+    Precedence is least → most specific: class-common, department,
+    section, department+section. The most specific row wins per fee name,
+    so a section can override only the fees that differ for that section.
+    """
     from finance.models import FeeItem
 
     if unit is None:
         return []
     merged = {}
-    for item in FeeItem.objects.filter(unit=unit, department=None, is_active=True):
-        merged[item.name.strip().lower()] = item
+    scopes = [(None, None)]
     if department is not None:
+        scopes.append((department, None))
+    if section is not None:
+        scopes.append((None, section))
+    if department is not None and section is not None:
+        scopes.append((department, section))
+    for dep, sec in scopes:
         for item in FeeItem.objects.filter(
-            unit=unit, department=department, is_active=True
+            unit=unit, department=dep, section=sec, is_active=True
         ):
             merged[item.name.strip().lower()] = item
     return sorted(merged.values(), key=lambda i: i.name.lower())
@@ -86,13 +96,15 @@ def generate_cycle_dues(as_of=None, unit=None, dry_run=False):
     students = Student.objects.filter(status=Student.Status.ACTIVE)
     if unit is not None:
         students = students.filter(unit=unit)
-    students = students.select_related("unit", "department")
+    students = students.select_related("unit", "department", "section")
 
     created = 0
     affected = set()
     preview = []
     for student in students:
-        items = catalog_for_student(student.unit, student.department)
+        items = catalog_for_student(
+            student.unit, student.department, student.section
+        )
         recurring = [i for i in items if (i.cycle_days or 0) > 0]
         if not recurring:
             continue

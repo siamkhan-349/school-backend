@@ -32,6 +32,16 @@ class Student(TimeStampedModel, StatusModel):
         # about leaving for good, not about a chair.
         LEFT = "left", "Dropout"
 
+    class BloodGroup(models.TextChoices):
+        A_POSITIVE = "A+", "A+"
+        A_NEGATIVE = "A-", "A-"
+        B_POSITIVE = "B+", "B+"
+        B_NEGATIVE = "B-", "B-"
+        AB_POSITIVE = "AB+", "AB+"
+        AB_NEGATIVE = "AB-", "AB-"
+        O_POSITIVE = "O+", "O+"
+        O_NEGATIVE = "O-", "O-"
+
     name = models.CharField(max_length=255, db_index=True)
     # Physical ID-card number (RFID / USB reader attendance). Blank until a
     # card is issued; duplicates are rejected in the serializer, not here,
@@ -50,6 +60,11 @@ class Student(TimeStampedModel, StatusModel):
         max_length=10, choices=Gender.choices, default=Gender.MALE
     )
     date_of_birth = models.DateField(null=True, blank=True)
+    blood_group = models.CharField(
+        max_length=5, choices=BloodGroup.choices, blank=True, default=""
+    )
+    # Legacy contact field: the admission/edit forms no longer collect a
+    # student's own number. Guardian.phone is the contact used for SMS.
     phone = models.CharField(max_length=20, blank=True)
     address = models.TextField(blank=True)
     roll = models.PositiveIntegerField(null=True, blank=True)
@@ -171,7 +186,7 @@ class StudentFee(TimeStampedModel):
     """Per-name charge snapshot taken at admission + cycle dues.
 
     Replaces the old per-head snapshot: each row is a fee NAME (free text,
-    e.g. "মাসিক বেতন") with the amount agreed at the time. ``fee_type``
+    e.g. "Monthly Fee") with the amount agreed at the time. ``fee_type``
     is kept as the lookup key (old installs store slugs like "admission";
     new rows store the name itself). Recurring fees accrue extra rows with
     ``due_for`` set per cycle (Oct, Nov, ...) and ``source="cycle"``;
@@ -194,6 +209,15 @@ class StudentFee(TimeStampedModel):
         null=True,
         blank=True,
         related_name="+",
+        db_index=True,
+    )
+    # Set only for an ad-hoc ExtraFee assignment, never for catalog rows.
+    extra_fee = models.ForeignKey(
+        "finance.ExtraFee",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="student_fees",
         db_index=True,
     )
     amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)

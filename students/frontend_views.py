@@ -115,9 +115,14 @@ def sync_fee_breakdown(student, mapping):
             if item is None and raw_item.isdigit():
                 item = FeeItem.objects.filter(pk=int(raw_item)).first()
         if item is None:
-            item = FeeItem.objects.filter(
-                unit=student.unit, name__iexact=name
-            ).first()
+            from finance.cycle import catalog_for_student
+
+            for candidate in catalog_for_student(
+                student.unit, student.department, student.section
+            ):
+                if candidate.name.strip().lower() == name.strip().lower():
+                    item = candidate
+                    break
         due_for = None
         raw_due = str(entry.get("dueFor") or entry.get("due_for") or "").strip()
         if raw_due:
@@ -197,6 +202,12 @@ class StudentFrontSerializer(serializers.Serializer):
         source="date_of_birth", required=False, allow_null=True
     )
     gender = serializers.ChoiceField(choices=Student.Gender.choices)
+    bloodGroup = serializers.ChoiceField(
+        source="blood_group",
+        choices=Student.BloodGroup.choices,
+        required=False,
+        allow_blank=True,
+    )
     phone = serializers.CharField(required=False, allow_blank=True)
     address = serializers.CharField(required=False, allow_blank=True)
     guardianName = serializers.CharField(required=False, allow_blank=True)
@@ -606,28 +617,24 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
 
     @staticmethod
     def _structure_total(obj):
-        """Catalog sum for the student's class/department (dept wins per name).
+        """Catalog sum for the student's class/department/section scope.
 
-        Same merge rule as GET /fees/catalog?merged=true — the fallback when
-        a caller omits totalAmount entirely.
+        Same merge rule as GET /fees/catalog?merged=true (most specific
+        scope wins per name) — the fallback when a caller omits totalAmount.
         """
-        from finance.models import FeeItem
+        from finance.cycle import catalog_for_student
 
         if not getattr(obj, "unit_id", None):
             return Decimal(0)
-        totals = {}
-        for item in FeeItem.objects.filter(
-            unit_id=obj.unit_id, department=None, is_active=True
-        ):
-            totals[item.name.strip().lower()] = item.amount or Decimal(0)
-        if getattr(obj, "department_id", None):
-            for item in FeeItem.objects.filter(
-                unit_id=obj.unit_id,
-                department_id=obj.department_id,
-                is_active=True,
-            ):
-                totals[item.name.strip().lower()] = item.amount or Decimal(0)
-        return sum(totals.values(), Decimal(0))
+        return sum(
+            (
+                item.amount or Decimal(0)
+                for item in catalog_for_student(
+                    obj.unit, obj.department, obj.section
+                )
+            ),
+            Decimal(0),
+        )
 
     def create(self, request, *args, **kwargs):
         payload = alias_params(request.data)

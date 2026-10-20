@@ -1,8 +1,9 @@
 """Frontend-facing payments + salary API (bare routes, envelope-wrapped)."""
 
 from datetime import date
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
+from django.db import transaction
 from django.db.models import Count, Q, Sum
 from rest_framework import serializers
 from rest_framework.decorators import action
@@ -565,36 +566,47 @@ class FeeStructureView(EnvelopeMixin, APIView):
 class FeeCatalogView(EnvelopeMixin, APIView):
     """Named fees per class (the Fee Head matrix replacement).
 
-    GET ?classId=&departmentId=&merged=true returns active + inactive
-    FeeItems for the scope (merged adds class-common rows under a
-    department scope, dept wins per name). PUT upserts the whole table:
-    [{id?, name, amount, cycleDays?, isActive?}] — id updates, bare name
-    creates, missing rows are left alone (delete is explicit per id).
-    DELETE ?id= deactivates when dues/payments exist, else deletes.
+    GET ?classId=&departmentId=&sectionId=&merged=true returns active +
+    inactive FeeItems for the exact scope. A section row overrides the
+    same fee name at class/department level; merged resolves that
+    precedence: common → department → section → department+section.
+    PUT upserts: [{id?, name, amount, cycleDays?, isActive?}] — id
+    updates, bare name creates, missing rows are left alone (delete is
+    explicit per id). Invalid rows return 400 with every row error and
+    nothing is saved. DELETE ?id= deactivates when dues/payments exist,
+    else deletes.
     """
 
     permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
 
     def _scope(self, payload):
-        from academics.models import Department, Unit
+        from academics.models import Department, Section, Unit
 
         params = alias_params(payload)
         unit = Unit.objects.filter(
             public_id=str(params.get("unitId") or params.get("classId") or "").strip()
         ).first()
         if not unit:
-            return None, None, error("Class not found.")
+            return None, None, None, error("Class not found.")
         department = None
-        raw_dep = str(
-            params.get("departmentId") or ""
-        ).strip()
+        raw_dep = str(params.get("departmentId") or "").strip()
         if raw_dep:
             department = Department.objects.filter(public_id=raw_dep).first()
             if not department:
-                return None, None, error("Department not found.")
+                return None, None, None, error("Department not found.")
             if department.unit_id != unit.id:
-                return None, None, error("Department does not belong to this class.")
-        return unit, department, None
+                return None, None, None, error(
+                    "Department does not belong to this class."
+                )
+        section = None
+        raw_sec = str(params.get("sectionId") or "").strip()
+        if raw_sec:
+            section = Section.objects.filter(public_id=raw_sec).first()
+            if not section:
+                return None, None, None, error("Section not found.")
+            if section.unit_id != unit.id:
+                return None, None, None, error("Section does not belong to this class.")
+        return unit, department, section, None
 
     @staticmethod
     def _row(item):
@@ -604,6 +616,8 @@ class FeeCatalogView(EnvelopeMixin, APIView):
             "classLabel": item.unit.label if item.unit else "",
             "departmentId": item.department.public_id if item.department else None,
             "department": item.department.label if item.department else "",
+            "sectionId": item.section.public_id if item.section else None,
+            "section": item.section.label if item.section else "",
             "name": item.name,
             "amount": float(item.amount or 0),
             "cycleDays": int(item.cycle_days or 0),
@@ -613,34 +627,39 @@ class FeeCatalogView(EnvelopeMixin, APIView):
     def get(self, request):
         from .models import FeeItem
 
-        unit, department, err = self._scope(request.query_params)
+        unit, department, section, err = self._scope(request.query_params)
         if err:
             return err
         params = alias_params(request.query_params)
         merged = str(params.get("merged") or "").lower() in ("1", "true", "yes")
-        if merged and department is not None:
+        related = ("unit", "department", "section")
+        if merged:
             by_name = {}
-            for item in FeeItem.objects.filter(
-                unit=unit, department=None
-            ).select_related("unit", "department"):
-                by_name[item.name.strip().lower()] = item
-            for item in FeeItem.objects.filter(
-                unit=unit, department=department
-            ).select_related("unit", "department"):
-                by_name[item.name.strip().lower()] = item
+            scopes = [(None, None)]
+            if department is not None:
+                scopes.append((department, None))
+            if section is not None:
+                scopes.append((None, section))
+            if department is not None and section is not None:
+                scopes.append((department, section))
+            for dep, sec in scopes:
+                for item in FeeItem.objects.filter(
+                    unit=unit, department=dep, section=sec, is_active=True
+                ).select_related(*related):
+                    by_name[item.name.strip().lower()] = item
             items = sorted(by_name.values(), key=lambda i: i.name.lower())
         else:
             items = list(
                 FeeItem.objects.filter(
-                    unit=unit, department=department
-                ).select_related("unit", "department").order_by("name")
+                    unit=unit, department=department, section=section
+                ).select_related(*related).order_by("name")
             )
         return ok([self._row(i) for i in items], message="Fee catalog retrieved")
 
     def put(self, request):
         from .models import FeeItem
 
-        unit, department, err = self._scope(request.data)
+        unit, department, section, err = self._scope(request.data)
         if err:
             return err
         fees = request.data.get("fees")
@@ -649,54 +668,158 @@ class FeeCatalogView(EnvelopeMixin, APIView):
                 {"success": False, "message": "fees must be a list.", "errors": {}},
                 status=HTTP_400_BAD_REQUEST,
             )
-        for entry in fees:
+
+        cleaned = []
+        errors = []
+        seen = set()
+        for index, entry in enumerate(fees):
+            label = f"Row {index + 1}"
             if not isinstance(entry, dict):
+                errors.append(f"{label}: must be an object.")
                 continue
+
             name = str(entry.get("name") or "").strip()
-            try:
-                amount = float(entry.get("amount") or 0)
-            except (TypeError, ValueError):
+            raw_id = str(entry.get("id") or "").strip()
+            if name:
+                label = f'Row {index + 1} ("{name}")'
+            if len(name) > 255:
+                errors.append(f"{label}: fee name must be 255 characters or fewer.")
                 continue
-            if amount < 0:
-                continue
-            cycle_days = entry.get("cycleDays", entry.get("cycle_days", 0))
+
+            raw_amount = entry.get("amount", 0)
+            if raw_amount in (None, ""):
+                raw_amount = 0
             try:
-                cycle_days = int(cycle_days or 0)
-            except (TypeError, ValueError):
-                cycle_days = 0
-            if cycle_days < 0:
-                cycle_days = 0
+                amount = Decimal(str(raw_amount))
+            except (InvalidOperation, TypeError, ValueError):
+                errors.append(f"{label}: amount must be a number 0 or greater.")
+                continue
+            if not amount.is_finite() or amount < 0:
+                errors.append(f"{label}: amount must be a number 0 or greater.")
+                continue
+            if amount > Decimal("9999999999.99"):
+                errors.append(f"{label}: amount is too large.")
+                continue
+            amount = amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+            raw_cycle = entry.get("cycleDays", entry.get("cycle_days", 0))
+            if raw_cycle in (None, ""):
+                raw_cycle = 0
+            try:
+                cycle_value = Decimal(str(raw_cycle))
+            except (InvalidOperation, TypeError, ValueError):
+                errors.append(
+                    f"{label}: cycle must be a whole number of days (0 = one-time)."
+                )
+                continue
+            if (
+                not cycle_value.is_finite()
+                or cycle_value < 0
+                or cycle_value != cycle_value.to_integral_value()
+            ):
+                errors.append(
+                    f"{label}: cycle must be a whole number of days (0 = one-time)."
+                )
+                continue
+            if cycle_value > Decimal("2147483647"):
+                errors.append(f"{label}: cycle is too large.")
+                continue
+            cycle_days = int(cycle_value)
+
             is_active = entry.get("isActive", entry.get("is_active", True))
             is_active = False if str(is_active).lower() in ("0", "false", "no") else True
+
             item = None
-            raw_id = str(entry.get("id") or "").strip()
             if raw_id:
-                item = FeeItem.objects.filter(
-                    public_id=raw_id, unit=unit
-                ).first() or FeeItem.objects.filter(pk__in=[]).first()
+                item = FeeItem.objects.filter(public_id=raw_id, unit=unit).first()
                 if item is None and raw_id.isdigit():
                     item = FeeItem.objects.filter(pk=int(raw_id), unit=unit).first()
-            if item is None and name:
-                item = FeeItem.objects.filter(
-                    unit=unit, department=department, name__iexact=name
-                ).first()
-            if item is None:
-                if not name:
+                if item is None:
+                    errors.append(f"{label}: fee not found.")
                     continue
-                item = FeeItem(unit=unit, department=department, name=name)
+                same_dep = (item.department_id or None) == (
+                    department.id if department else None
+                )
+                same_sec = (item.section_id or None) == (
+                    section.id if section else None
+                )
+                if not (same_dep and same_sec):
+                    errors.append(f"{label}: does not belong to this scope.")
+                    continue
+                if not name:
+                    name = item.name
             else:
-                if name:
-                    item.name = name
-                if department is not None or item.pk is None:
-                    item.department = department
-            item.amount = amount
-            item.cycle_days = cycle_days
-            item.is_active = is_active
-            item.save()
+                if not name:
+                    errors.append(f"{label}: fee name is required.")
+                    continue
+                item = FeeItem.objects.filter(
+                    unit=unit,
+                    department=department,
+                    section=section,
+                    name__iexact=name,
+                ).first()
+
+            conflict = FeeItem.objects.filter(
+                unit=unit,
+                department=department,
+                section=section,
+                name__iexact=name,
+            )
+            if item is not None:
+                conflict = conflict.exclude(pk=item.pk)
+            if conflict.exists():
+                errors.append(
+                    f"{label}: another fee already uses this name in this scope."
+                )
+                continue
+
+            target = ("id", item.pk) if item is not None else ("name", name.lower())
+            if target in seen:
+                errors.append(f"{label}: appears more than once in this request.")
+                continue
+            seen.add(target)
+
+            cleaned.append(
+                {
+                    "item": item,
+                    "name": name,
+                    "amount": amount,
+                    "cycle_days": cycle_days,
+                    "is_active": is_active,
+                }
+            )
+
+        if errors:
+            return Response(
+                {
+                    "success": False,
+                    "message": "Fee catalog not saved. " + " ".join(errors),
+                    "errors": {"fees": errors},
+                },
+                status=HTTP_400_BAD_REQUEST,
+            )
+
+        with transaction.atomic():
+            for entry in cleaned:
+                item = entry["item"]
+                if item is None:
+                    item = FeeItem(
+                        unit=unit,
+                        department=department,
+                        section=section,
+                        name=entry["name"],
+                    )
+                else:
+                    item.name = entry["name"]
+                item.amount = entry["amount"]
+                item.cycle_days = entry["cycle_days"]
+                item.is_active = entry["is_active"]
+                item.save()
+
         items = list(
             FeeItem.objects.filter(
-                unit=unit, department=department
-            ).select_related("unit", "department").order_by("name")
+                unit=unit, department=department, section=section
+            ).select_related("unit", "department", "section").order_by("name")
         )
         return ok([self._row(i) for i in items], message="Fee catalog saved")
 
@@ -732,8 +855,8 @@ class FeeCatalogOverviewView(EnvelopeMixin, APIView):
         from .models import FeeItem
 
         rows = FeeItem.objects.filter(is_active=True).select_related(
-            "unit", "department"
-        ).order_by("unit__label", "department__label", "name")
+            "unit", "department", "section"
+        ).order_by("unit__label", "department__label", "section__label", "name")
         return ok(
             [FeeCatalogView._row(r) for r in rows],
             message="Fee catalog overview retrieved",
@@ -775,6 +898,270 @@ class GenerateDuesView(EnvelopeMixin, APIView):
         return ok(result, message=f"{result['created']} dues generated.")
 
 
+def _extra_fee_scope(payload):
+    """Resolve class/department/section for an ad-hoc fee.
+
+    A missing class means the whole school; department and section are
+    only allowed when a class is named, and must belong to that class.
+    Returns ``(unit, department, section, error)``.
+    """
+    from academics.models import Department, Section, Unit
+
+    params = alias_params(payload)
+    raw_class = str(params.get("classId") or params.get("unitId") or "").strip()
+    unit = None
+    if raw_class:
+        unit = Unit.objects.filter(public_id=raw_class).first()
+        if not unit:
+            return None, None, None, error("Class not found.")
+    department = None
+    raw_dep = str(params.get("departmentId") or "").strip()
+    if raw_dep:
+        if unit is None:
+            return None, None, None, error("Pick a class before a department.")
+        department = Department.objects.filter(public_id=raw_dep).first()
+        if not department:
+            return None, None, None, error("Department not found.")
+        if department.unit_id != unit.id:
+            return None, None, None, error(
+                "Department does not belong to this class."
+            )
+    section = None
+    raw_sec = str(params.get("sectionId") or "").strip()
+    if raw_sec:
+        if unit is None:
+            return None, None, None, error("Pick a class before a section.")
+        section = Section.objects.filter(public_id=raw_sec).first()
+        if not section:
+            return None, None, None, error("Section not found.")
+        if section.unit_id != unit.id:
+            return None, None, None, error("Section does not belong to this class.")
+    return unit, department, section, None
+
+
+def serialize_extra_fee(fee):
+    """One ExtraFee row for the Vue extra-fee page."""
+    if fee.unit_id:
+        scope = fee.unit.label
+        if fee.department_id:
+            scope += f" · {fee.department.label}"
+        if fee.section_id:
+            scope += f" · {fee.section.label}"
+    else:
+        scope = "Whole school"
+    return {
+        "id": fee.public_id or f"xfee_{fee.pk}",
+        "name": fee.name,
+        "amount": float(fee.amount or 0),
+        "classId": fee.unit.public_id if fee.unit else None,
+        "classLabel": fee.unit.label if fee.unit else "",
+        "departmentId": fee.department.public_id if fee.department else None,
+        "department": fee.department.label if fee.department else "",
+        "sectionId": fee.section.public_id if fee.section else None,
+        "section": fee.section.label if fee.section else "",
+        "scope": scope,
+        "dueFor": fee.due_for.isoformat() if fee.due_for else "",
+        "notes": fee.notes or "",
+        "status": fee.status,
+        "appliedAt": as_datetime_iso(fee.applied_at),
+        "studentCount": fee.student_fees.count(),
+        "createdAt": as_datetime_iso(fee.created_at),
+        "updatedAt": as_datetime_iso(fee.updated_at),
+    }
+
+
+class ExtraFeeView(EnvelopeMixin, APIView):
+    """Ad-hoc fees assigned to current students (exam, tour, picnic…).
+
+    GET lists every extra fee. POST creates one and, unless
+    ``applyNow=false``, immediately writes its dues. The fee name is
+    deliberately used as the collection label, so two live extra fees
+    cannot share a name.
+    """
+
+    permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
+
+    def get(self, request):
+        from .models import ExtraFee
+
+        rows = ExtraFee.objects.select_related(
+            "unit", "department", "section"
+        ).prefetch_related("student_fees")
+        return ok(
+            [serialize_extra_fee(fee) for fee in rows],
+            message="Extra fees retrieved",
+        )
+
+    def post(self, request):
+        import datetime
+        from decimal import Decimal, InvalidOperation
+
+        from .extra_fees import apply_extra_fee
+        from .models import ExtraFee, FeeItem
+
+        payload = alias_params(request.data)
+        name = str(payload.get("name") or "").strip()
+        if not name:
+            return error("Fee name is required.")
+        try:
+            amount = Decimal(str(payload.get("amount") or 0))
+        except (InvalidOperation, TypeError, ValueError):
+            return error("Amount must be a number.")
+        if amount <= 0:
+            return error("Amount must be greater than zero.")
+        unit, department, section, err = _extra_fee_scope(payload)
+        if err:
+            return err
+        due_for = None
+        raw_due = str(
+            payload.get("dueFor") or payload.get("due_for") or ""
+        ).strip()
+        if raw_due:
+            try:
+                due_for = datetime.date.fromisoformat(raw_due[:10])
+            except ValueError:
+                return error("Due date must be YYYY-MM-DD.")
+        notes = str(payload.get("notes") or "").strip()
+        if (
+            ExtraFee.objects.filter(name__iexact=name)
+            .exclude(status=ExtraFee.Status.CANCELLED)
+            .exists()
+        ):
+            return error("An extra fee with this name already exists.")
+        if FeeItem.objects.filter(name__iexact=name).exists():
+            return error(
+                "This name is already used by a standard fee. "
+                "Choose a distinct name (e.g. Annual Exam Fee 2026)."
+            )
+        fee = ExtraFee.objects.create(
+            name=name,
+            amount=amount,
+            unit=unit,
+            department=department,
+            section=section,
+            due_for=due_for,
+            notes=notes,
+            created_by=request.user if request.user.is_authenticated else None,
+        )
+        apply_now = payload.get("applyNow")
+        if apply_now is None:
+            apply_now = payload.get("apply_now")
+        if apply_now is None:
+            apply_now = True
+        if isinstance(apply_now, str):
+            apply_now = apply_now.strip().lower() not in (
+                "0",
+                "false",
+                "no",
+                "off",
+            )
+        if apply_now:
+            result = apply_extra_fee(fee)
+            message = (
+                f"Extra fee applied to {result['created']} student(s)."
+                if result["created"]
+                else "Every student in this scope already has this fee."
+            )
+        else:
+            message = "Extra fee saved as a draft."
+        fee.refresh_from_db()
+        return ok(serialize_extra_fee(fee), message=message, status=201)
+
+
+class ExtraFeePreviewView(EnvelopeMixin, APIView):
+    """How many active students an ExtraFee scope would charge."""
+
+    permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
+
+    def get(self, request):
+        from .extra_fees import students_for_scope
+
+        unit, department, section, err = _extra_fee_scope(request.query_params)
+        if err:
+            return err
+        count = students_for_scope(unit, department, section).count()
+        return ok({"students": count}, message="Scope preview")
+
+
+class ExtraFeeDetailView(EnvelopeMixin, APIView):
+    """Delete an unapplied extra fee (applied ones must be reverted first)."""
+
+    permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
+
+    def delete(self, request, public_id):
+        from .models import ExtraFee
+
+        fee = ExtraFee.objects.filter(public_id=public_id).first()
+        if not fee:
+            return error("Extra fee not found.", status=404)
+        if fee.status == ExtraFee.Status.APPLIED and fee.student_fees.exists():
+            return error("Revert this extra fee before deleting it.")
+        fee.delete()
+        return ok(None, message="Extra fee deleted.")
+
+
+class ExtraFeeApplyView(EnvelopeMixin, APIView):
+    """Apply (or re-apply) an extra fee to every missing student in scope."""
+
+    permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
+
+    def post(self, request, public_id):
+        from .extra_fees import apply_extra_fee
+        from .models import ExtraFee
+
+        fee = ExtraFee.objects.select_related(
+            "unit", "department", "section"
+        ).filter(public_id=public_id).first()
+        if not fee:
+            return error("Extra fee not found.", status=404)
+        result = apply_extra_fee(fee)
+        fee.refresh_from_db()
+        message = (
+            f"Extra fee applied to {result['created']} new student(s)."
+            if result["created"]
+            else "Every student in this scope already has this fee."
+        )
+        return ok(
+            {
+                "created": result["created"],
+                "students": result["students"],
+                "skipped": result["skipped"],
+                "fee": serialize_extra_fee(fee),
+            },
+            message=message,
+        )
+
+
+class ExtraFeeRevertView(EnvelopeMixin, APIView):
+    """Remove the dues an extra fee created, before any receipt names it."""
+
+    permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
+
+    def post(self, request, public_id):
+        from .extra_fees import revert_extra_fee
+        from .models import ExtraFee
+
+        fee = ExtraFee.objects.select_related(
+            "unit", "department", "section"
+        ).filter(public_id=public_id).first()
+        if not fee:
+            return error("Extra fee not found.", status=404)
+        if fee.status != ExtraFee.Status.APPLIED:
+            return error("Only an applied extra fee can be reverted.")
+        result, err = revert_extra_fee(fee)
+        if err:
+            return error(err)
+        fee.refresh_from_db()
+        return ok(
+            {
+                "removed": result["removed"],
+                "students": result["students"],
+                "fee": serialize_extra_fee(fee),
+            },
+            message=f"Extra fee reverted for {result['removed']} student(s).",
+        )
+
+
 class PaymentMethodView(EnvelopeMixin, APIView):
     def get(self, request):
         methods = PaymentMethod.objects.filter(enabled=True).order_by("sort_order", "label")
@@ -813,6 +1200,8 @@ class SalaryFrontSerializer(serializers.Serializer):
     presentDays = serializers.IntegerField(source="present_days")
     absentDays = serializers.IntegerField(source="absent_days")
     lateDays = serializers.IntegerField(source="late_days")
+    lateCutDays = serializers.IntegerField(source="late_cut_days")
+    lateDeduction = serializers.SerializerMethodField()
     paymentDate = serializers.DateField(source="payment_date", required=False, allow_null=True, format="%Y-%m-%d")
     notes = serializers.CharField()
     createdAt = serializers.SerializerMethodField()
@@ -841,6 +1230,9 @@ class SalaryFrontSerializer(serializers.Serializer):
 
     def get_deduction(self, obj):
         return float(obj.deduction)
+
+    def get_lateDeduction(self, obj):
+        return float(obj.late_deduction)
 
     def get_bonus(self, obj):
         return float(obj.bonus)
@@ -1012,6 +1404,7 @@ class SalaryViewSet(EnvelopeMixin, ModelViewSet):
         # School ledger knows pending/paid only (same as the Vue frontend).
         status_value = "paid" if payload.get("paymentDate") else "pending"
         attendance = self._attendance_counts(teacher, month_value, year_value, payload)
+        late = self._late_cut(teacher, month_value, year_value)
         return {
             "employee": employee,
             "teacher": employee.teacher,
@@ -1028,6 +1421,8 @@ class SalaryViewSet(EnvelopeMixin, ModelViewSet):
             "present_days": attendance["present"],
             "absent_days": attendance["absent"],
             "late_days": attendance["late"],
+            "late_cut_days": late["cutDays"],
+            "late_deduction": late["amount"],
             # Pending sheets carry no date — the date appears only once paid.
             "payment_date": payload.get("paymentDate") or None,
             "notes": str(payload.get("notes") or ""),
@@ -1135,6 +1530,144 @@ class SalaryViewSet(EnvelopeMixin, ModelViewSet):
         return ok(SalaryFrontSerializer(salary).data, message="Salary marked as paid")
 
     @staticmethod
+    def _per_day_rate(teacher):
+        """One hajira's money: the override, else (basic + extra) / working days."""
+        if teacher is None:
+            return 0.0
+        override = float(getattr(teacher, "per_day_salary", 0) or 0)
+        if override:
+            return round(override * 100) / 100
+        working_days = int(getattr(teacher, "working_days", 0) or 30) or 30
+        base = float(teacher.basic_salary or 0) + float(
+            getattr(teacher, "extra_allowance", 0) or 0
+        )
+        return round((base / working_days) * 100) / 100
+
+    @staticmethod
+    def _consecutive_late_cuts(
+        late_dates, month_start, next_month, days_per_cut, holiday_days
+    ):
+        """Hajira days from runs of N consecutive late days.
+
+        Holiday days are skipped (a weekend does not break a run). A present,
+        absent or leave day breaks it; so does a working day with no recorded
+        row, because a missing roster cannot prove the run continued.
+        """
+        import datetime as _dt
+
+        late_set = set(late_dates)
+        cuts = 0
+        streak = 0
+        day = month_start
+        while day < next_month:
+            if day in holiday_days:
+                day += _dt.timedelta(days=1)
+                continue
+            if day in late_set:
+                streak += 1
+                if streak >= days_per_cut:
+                    cuts += 1
+                    streak = 0
+            else:
+                streak = 0
+            day += _dt.timedelta(days=1)
+        return cuts
+
+    @staticmethod
+    def _late_cut(teacher, month_value, year_value):
+        """Late days → hajira cut for one teacher + month.
+
+        Reads the Payroll card's late rule: N late days = one hajira
+        (0 = off), counted either as any days in the month or only as
+        consecutive runs. Both repeat in N-day blocks (3 = 1 cut, 6 = 2 …).
+        Money uses the same per-day rate as leave.
+        Returns {late, cutDays, perDay, amount, mode, daysPerCut}.
+        """
+        import datetime as _dt
+
+        from core.models import SystemConfig
+
+        result = {
+            "late": 0,
+            "cutDays": 0,
+            "perDay": 0.0,
+            "amount": 0.0,
+            "mode": SystemConfig.StaffLateCutMode.MONTH,
+            "daysPerCut": 0,
+        }
+        if teacher is None or not month_value or not year_value:
+            return result
+        config = SystemConfig.objects.filter(pk=1).first()
+        days_per_cut = int(
+            getattr(config, "staff_late_days_per_cut", 0) or 0
+        )
+        mode = (
+            getattr(config, "staff_late_cut_mode", "")
+            or SystemConfig.StaffLateCutMode.MONTH
+        )
+        result["mode"] = mode
+        result["daysPerCut"] = days_per_cut
+        if days_per_cut <= 0:
+            return result
+
+        from attendance.holidays import (
+            WEEKDAY_CODES,
+            holiday_ranges,
+            weekly_holidays,
+        )
+        from attendance.models import StaffAttendance
+
+        month_start = _dt.date(int(year_value), int(month_value), 1)
+        next_month = _dt.date(
+            int(year_value) + (1 if int(month_value) == 12 else 0),
+            int(month_value) % 12 + 1,
+            1,
+        )
+        weekly = weekly_holidays()
+        spans = holiday_ranges()
+
+        def is_holiday(day):
+            if WEEKDAY_CODES[day.weekday()] in weekly:
+                return True
+            return any(span["from"] <= day <= span["to"] for span in spans)
+
+        holiday_days = set()
+        day = month_start
+        while day < next_month:
+            if is_holiday(day):
+                holiday_days.add(day)
+            day += _dt.timedelta(days=1)
+
+        rows = (
+            StaffAttendance.objects.filter(
+                date__gte=month_start, date__lt=next_month
+            )
+            .filter(Q(teacher=teacher) | Q(staff_id=teacher.public_id))
+            .only("date", "status")
+        )
+        late_dates = [
+            row.date
+            for row in rows
+            if row.status == StaffAttendance.Status.LATE
+            and row.date not in holiday_days
+        ]
+        result["late"] = len(late_dates)
+        if not late_dates:
+            return result
+
+        if mode == SystemConfig.StaffLateCutMode.CONSECUTIVE:
+            cuts = SalaryViewSet._consecutive_late_cuts(
+                late_dates, month_start, next_month, days_per_cut, holiday_days
+            )
+        else:
+            cuts = len(late_dates) // days_per_cut
+        per_day = SalaryViewSet._per_day_rate(teacher)
+        result["cutDays"] = cuts
+        result["perDay"] = per_day
+        result["amount"] = round(cuts * per_day * 100) / 100
+        return result
+
+    @staticmethod
     def _leave_deduction(teacher, month_value, year_value):
         """Leave-driven cut for one teacher + month.
 
@@ -1167,21 +1700,14 @@ class SalaryViewSet(EnvelopeMixin, ModelViewSet):
             end = min(leave.end_date, month_end)
             days += max(0, (end - start).days + 1)
         working_days = int(teacher.working_days or 30) or 30
-        per_day_override = float(getattr(teacher, "per_day_salary", 0) or 0)
-        if per_day_override:
-            per_day = per_day_override
-        else:
-            base = float(teacher.basic_salary or 0) + float(
-                getattr(teacher, "extra_allowance", 0) or 0
-            )
-            per_day = base / working_days
+        per_day = SalaryViewSet._per_day_rate(teacher)
         amount = round(days * per_day * 100) / 100
-        return days, working_days, round(per_day * 100) / 100, amount
+        return days, working_days, per_day, amount
 
     @action(detail=False, methods=["get"], url_path="sheet-draft")
     def sheet_draft(self, request):
-        """Preview rows for a month before creating: master pay, leave cut,
-        month attendance and any existing sheet per teacher/staff."""
+        """Preview rows for a month before creating: master pay, leave + late
+        cuts, month attendance and any existing sheet per teacher/staff."""
         month_param = str(request.query_params.get("month") or "")
         month_value, year_value = parse_month(
             month_param, date.today().year, date.today().month
@@ -1203,6 +1729,7 @@ class SalaryViewSet(EnvelopeMixin, ModelViewSet):
                 teacher, month_value, year_value
             )
             att = self._attendance_counts(teacher, month_value, year_value, {})
+            late = self._late_cut(teacher, month_value, year_value)
             existing = SalaryRecord.objects.filter(
                 Q(employee__teacher=teacher) | Q(teacher=teacher),
                 month=month_value,
@@ -1223,6 +1750,9 @@ class SalaryViewSet(EnvelopeMixin, ModelViewSet):
                     "late": att["late"],
                     "leaveDays": days,
                     "leaveDeduction": amount,
+                    "lateCutDays": late["cutDays"],
+                    "lateDeduction": late["amount"],
+                    "suggestedDeduction": round(amount + late["amount"], 2),
                     "existingSheetId": (
                         existing.public_id if existing else ""
                     ),
@@ -1243,8 +1773,9 @@ class SalaryViewSet(EnvelopeMixin, ModelViewSet):
 
         Body {month (1-12), year, rows?: [{teacherId, basic?, allowance?,
         bonus?, deduction?}]} — per-row overrides from the draft screen.
-        Master pay + leave deduction are filled automatically; existing
-        sheets for the month are skipped, never duplicated.
+        Master pay, leave deduction and the staff late cut are filled
+        automatically; existing sheets for the month are skipped, never
+        duplicated.
         """
         payload = request.data if isinstance(request.data, dict) else {}
         try:
@@ -1273,11 +1804,12 @@ class SalaryViewSet(EnvelopeMixin, ModelViewSet):
             _, _, _, amount = self._leave_deduction(
                 teacher, month_value, year_value
             )
+            late = self._late_cut(teacher, month_value, year_value)
             build_payload = {
                 "teacherId": teacher.public_id,
                 "month": month_value,
                 "year": year_value,
-                "deduction": amount,
+                "deduction": round(amount + late["amount"], 2),
                 "notes": "Monthly sheet",
             }
             override = overrides.get(teacher.public_id, {})

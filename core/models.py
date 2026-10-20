@@ -57,6 +57,18 @@ class SystemConfig(TimeStampedModel):
         AFTER_PUBLISH = "after_publish", "After publish"
         PER_STUDENT = "per_student", "Per student"
 
+    class StaffLateCutMode(models.TextChoices):
+        """How late days add up to a hajira cut on the monthly sheet.
+
+        ``MONTH`` counts any late days in the month in blocks of N (3 late =
+        1 hajira, 6 = 2, …). ``CONSECUTIVE`` only counts a run of N late days
+        in a row; a present/absent/leave day resets the run, while holidays
+        are skipped so a weekend does not break a streak.
+        """
+
+        MONTH = "month", "Any days in the month"
+        CONSECUTIVE = "consecutive", "Consecutive late days"
+
     class ExamEntryMode(models.TextChoices):
         """Who fills each exam subject's numbers (category + CQ/MCQ bars).
 
@@ -99,6 +111,17 @@ class SystemConfig(TimeStampedModel):
     # some schools run shifts per teacher, just like classes. Off = the
     # school start counts for everyone (stored base times are simply unused).
     staff_own_times = models.BooleanField(default=False)
+    # Staff late → hajira cut (super-admin, Payroll card): every N late days
+    # cuts one day's pay on the monthly salary sheet. The count repeats in
+    # N-day blocks (3 late = 1 hajira, 6 = 2, 9 = 3 …). 0 turns the cut off.
+    staff_late_days_per_cut = models.PositiveIntegerField(default=3)
+    # Whether those late days must be consecutive or may be any days in the
+    # month. Both count in repeated N-day blocks (see StaffLateCutMode).
+    staff_late_cut_mode = models.CharField(
+        max_length=20,
+        choices=StaffLateCutMode.choices,
+        default=StaffLateCutMode.MONTH,
+    )
     # Weekly holidays as weekday codes, e.g. ["Fri"]. A card tap or roster
     # save on one of these days records "holiday", not presence.
     weekly_holidays = models.JSONField(default=list, blank=True)

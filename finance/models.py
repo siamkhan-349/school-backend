@@ -179,9 +179,13 @@ class FeeItem(TimeStampedModel, PublicIdModel):
     """A named fee under one class (no global heads).
 
     Replaces the old Class x FeeHead matrix: each row is free text
-    (e.g. "ভর্তি ফি", "মাসিক বেতন") with its own amount and repeat
+    (e.g. "Admission Fee", "Monthly Fee") with its own amount and repeat
     cycle. ``cycle_days`` 0 = one-time (admission), >0 = repeats every
-    N days (30 ~= monthly, 365 ~= yearly). department null = common.
+    N days (30 ~= monthly, 365 ~= yearly). department null = common to
+    every department; section null = common to every section. A section
+    row overrides the same fee name at class/department level for that
+    section, so a school can charge 1st/2nd shift differently without
+    duplicating every fee.
     """
 
     object_prefix = "fee"
@@ -200,6 +204,14 @@ class FeeItem(TimeStampedModel, PublicIdModel):
         related_name="fee_items",
         db_index=True,
     )
+    section = models.ForeignKey(
+        "academics.Section",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="fee_items",
+        db_index=True,
+    )
     name = models.CharField(max_length=255, db_index=True)
     amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     cycle_days = models.PositiveIntegerField(default=0, db_index=True)
@@ -209,12 +221,85 @@ class FeeItem(TimeStampedModel, PublicIdModel):
         ordering = ("unit", "name")
 
     def __str__(self):
-        scope = self.department.label if self.department else "common"
-        return f"{self.unit.label} {scope} {self.name}: {self.amount}"
+        parts = [self.unit.label]
+        if self.department:
+            parts.append(self.department.label)
+        if self.section:
+            parts.append(self.section.label)
+        if len(parts) == 1:
+            parts.append("common")
+        return f"{' / '.join(parts)} {self.name}: {self.amount}"
 
     @property
     def is_recurring(self):
         return (self.cycle_days or 0) > 0
+
+
+class ExtraFee(TimeStampedModel, PublicIdModel):
+    """An ad-hoc one-time charge pushed onto current students.
+
+    Standard fees live in FeeItem and reach students through the admission
+    snapshot or the recurring cycle. An ExtraFee covers the other case: an
+    exam, tour, or picnic charge that appears after admission and must be
+    collected from everyone in a class, a section, or the whole school.
+    Applying it writes one StudentFee row per active student in scope; the
+    normal Student Fee page then collects it like any other due. ``unit``
+    null means the whole school.
+    """
+
+    object_prefix = "xfee"
+
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        APPLIED = "applied", "Applied"
+        CANCELLED = "cancelled", "Cancelled"
+
+    name = models.CharField(max_length=255, db_index=True)
+    amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    unit = models.ForeignKey(
+        "academics.Unit",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="extra_fees",
+        db_index=True,
+    )
+    department = models.ForeignKey(
+        "academics.Department",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="extra_fees",
+        db_index=True,
+    )
+    section = models.ForeignKey(
+        "academics.Section",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="extra_fees",
+        db_index=True,
+    )
+    due_for = models.DateField(null=True, blank=True, db_index=True)
+    notes = models.TextField(blank=True)
+    status = models.CharField(
+        max_length=20, choices=Status.choices, default=Status.DRAFT, db_index=True
+    )
+    applied_at = models.DateTimeField(null=True, blank=True)
+    created_by = models.ForeignKey(
+        "accounts.User",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="extra_fees",
+    )
+
+    class Meta:
+        ordering = ("-created_at", "-id")
+
+    def __str__(self):
+        scope = self.unit.label if self.unit else "Whole school"
+        return f"{self.name} ({scope}): {self.amount}"
 
 
 class SalaryRecord(TimeStampedModel, PublicIdModel):
@@ -253,6 +338,11 @@ class SalaryRecord(TimeStampedModel, PublicIdModel):
     present_days = models.PositiveIntegerField(default=0)
     absent_days = models.PositiveIntegerField(default=0)
     late_days = models.PositiveIntegerField(default=0)
+    # Late → hajira cut for this sheet: how many days' pay the late rule cut
+    # and the money that was part of `deduction`. Kept beside the leave data
+    # so the sheet can explain the number after the admin edits it.
+    late_cut_days = models.PositiveIntegerField(default=0)
+    late_deduction = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     payment_date = models.DateField(null=True, blank=True)
     notes = models.TextField(blank=True)
 

@@ -318,6 +318,21 @@ class StudentCreateTests(BulkStudentTestsBase):
         student = Student.objects.get(name="Nadia")
         self.assertIsNone(student.date_of_birth)
 
+    def test_blood_group_is_optional_but_saved_when_given(self):
+        response = self._create(bloodGroup="O+")
+
+        self.assertEqual(response.status_code, 201, response.data)
+        student = Student.objects.get(name="Nadia")
+        self.assertEqual(student.blood_group, "O+")
+        self.assertEqual(response.data["data"]["bloodGroup"], "O+")
+
+    def test_an_empty_blood_group_is_accepted(self):
+        response = self._create(bloodGroup="")
+
+        self.assertEqual(response.status_code, 201, response.data)
+        student = Student.objects.get(name="Nadia")
+        self.assertEqual(student.blood_group, "")
+
 
 class StudentChargingTests(BulkStudentTestsBase):
     """An admission form and the server agree on what a student owes.

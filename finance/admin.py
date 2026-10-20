@@ -1,6 +1,13 @@
 from django.contrib import admin
 
-from .models import FeeHead, FeeItem, FeeStructure, LedgerHead, LedgerTransaction, Payment, SalaryRecord
+from .models import ExtraFee, FeeHead, FeeItem, FeeStructure, LedgerHead, LedgerTransaction, Payment, SalaryRecord
+
+
+@admin.register(ExtraFee)
+class ExtraFeeAdmin(admin.ModelAdmin):
+    list_display = ("name", "unit", "department", "section", "amount", "status", "due_for", "applied_at")
+    list_filter = ("status", "unit")
+    search_fields = ("name", "unit__label")
 
 
 @admin.register(FeeItem)

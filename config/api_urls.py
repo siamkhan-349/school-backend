@@ -13,6 +13,7 @@ from django.urls import path
 from accounts.frontend_views import (
     ChangePasswordView,
     CoachingUserView,
+    SchoolAdminView,
 )
 from academics.frontend_views import (
     MetaClassesView,
@@ -37,6 +38,11 @@ from events.frontend_views import EventViewSet
 from exams.school_views import ParentResultsView, SchoolResultViewSet
 from exams.teacher_views import TeacherExamViewSet
 from finance.frontend_views import (
+    ExtraFeeApplyView,
+    ExtraFeeDetailView,
+    ExtraFeePreviewView,
+    ExtraFeeRevertView,
+    ExtraFeeView,
     FeeCatalogOverviewView,
     FeeCatalogView,
     FeeHeadView,
@@ -185,6 +191,11 @@ urlpatterns = [
     path("fees/catalog", FeeCatalogView.as_view(), name="fees-catalog"),
     path("fees/catalog/overview", FeeCatalogOverviewView.as_view(), name="fees-catalog-overview"),
     path("fees/catalog/generate-dues", GenerateDuesView.as_view(), name="fees-generate-dues"),
+    path("fees/extra", ExtraFeeView.as_view(), name="fees-extra"),
+    path("fees/extra/preview", ExtraFeePreviewView.as_view(), name="fees-extra-preview"),
+    path("fees/extra/<str:public_id>", ExtraFeeDetailView.as_view(), name="fees-extra-detail"),
+    path("fees/extra/<str:public_id>/apply", ExtraFeeApplyView.as_view(), name="fees-extra-apply"),
+    path("fees/extra/<str:public_id>/revert", ExtraFeeRevertView.as_view(), name="fees-extra-revert"),
     path("fees/structure", FeeStructureView.as_view(), name="fees-structure"),
     path("fees/structure/overview", FeeStructureOverviewView.as_view(), name="fees-structure-overview"),
     path("fees/heads", FeeHeadView.as_view(), name="fees-heads"),
@@ -213,6 +224,7 @@ urlpatterns = [
     path("filter-options", FilterOptionsView.as_view(), name="filter-options"),
     path("filter-options/<str:public_id>", FilterOptionsView.as_view(), name="filter-options-detail"),
     path("system/config", SystemConfigView.as_view(), name="system-config"),
+    path("system/admin", SchoolAdminView.as_view(), name="system-admin"),
     path("school/modules", SchoolModulesView.as_view(), name="school-modules"),
     path("coaching/modules", SubscriptionModulesView.as_view(), name="coaching-modules"),
     path("coaching/users", CoachingUserView.as_view(), name="coaching-users"),

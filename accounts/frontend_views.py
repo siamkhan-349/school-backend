@@ -1,6 +1,7 @@
 """Frontend-facing accounts API (bare routes, envelope-wrapped).
 
-Serves ``/auth/change-password`` and ``/coaching/users`` on top of the real
+Serves ``/auth/change-password``, the school's ``/coaching/users`` screen and
+the super-admin System page's single ``/system/admin`` login on top of the real
 ``User`` model.
 """
 
@@ -21,10 +22,15 @@ from core.api import EnvelopeMixin, as_datetime_iso, ok
 from core.permissions import ModuleGatePermission
 
 from .models import User
-from .permissions import IsInstituteAdmin
+from .permissions import IsInstituteAdmin, IsSuperAdmin
 
 
 ALLOWED_ROLES = ("teacher", "parent", "accountant")
+
+# Platform-owned logins never appear on the school's Users screen. The super
+# admin manages admins from its own panel; an institute admin must not even be
+# able to read another admin row there.
+PLATFORM_ROLES = (User.Role.SUPERADMIN, User.Role.ADMIN)
 
 # Which subscription module opens each login panel. Creating (or moving) an
 # account into a locked panel must be refused: the login could never be used.
@@ -179,9 +185,9 @@ class CoachingUserView(EnvelopeMixin, APIView):
 
     def _filter_queryset(self):
         qs = User.objects.all().order_by("created_at", "pk")
-        # The superadmin owns the whole system and is managed outside this
-        # screen, so its row is never listed here alongside coaching users.
-        qs = qs.exclude(role=User.Role.SUPERADMIN)
+        # Superadmin and school-admin logins are platform/super-admin property,
+        # managed on their own screens — never listed here.
+        qs = qs.exclude(role__in=PLATFORM_ROLES)
         # Existing accounts stay listed even for locked panels: the admin can
         # still rename, deactivate or delete them. Only creating into (or
         # moving into) a locked panel is refused — see post/put. Parents keep
@@ -209,8 +215,21 @@ class CoachingUserView(EnvelopeMixin, APIView):
         data = CoachingUserFrontSerializer(self._filter_queryset(), many=True).data
         return ok(data, message="Users retrieved")
 
+    def _managed_user(self, public_id):
+        """A school login this screen may edit — never superadmin or admin.
+
+        Returning ``None`` for a platform account makes the caller answer
+        "not found", so a school admin cannot aim a password reset at another
+        admin (or at the super admin) by guessing an id.
+        """
+        return (
+            User.objects.filter(public_id=public_id)
+            .exclude(role__in=PLATFORM_ROLES)
+            .first()
+        )
+
     def _retrieve(self, public_id):
-        user = User.objects.filter(public_id=public_id).first()
+        user = self._managed_user(public_id)
         if not user or (user.role == User.Role.PARENT and not module_enabled("parent")):
             return Response(
                 {"success": False, "message": "User not found", "errors": {}},
@@ -229,7 +248,11 @@ class CoachingUserView(EnvelopeMixin, APIView):
                 status=HTTP_400_BAD_REQUEST,
             )
         role = str(payload.get("role") or "parent")
-        role = role if role in ALLOWED_ROLES else "parent"
+        if role not in ALLOWED_ROLES:
+            return Response(
+                {"success": False, "message": "Choose teacher, accountant or parent for a school login", "errors": {}},
+                status=HTTP_400_BAD_REQUEST,
+            )
         if role_panel_locked(role):
             return Response(
                 {"success": False, "message": "This account type is locked. Enable its panel first.", "errors": {}},
@@ -277,7 +300,7 @@ class CoachingUserView(EnvelopeMixin, APIView):
         return ok(CoachingUserFrontSerializer(user).data, message="User created", status=201)
 
     def put(self, request, public_id):
-        user = User.objects.filter(public_id=public_id).first()
+        user = self._managed_user(public_id)
         if not user:
             return Response(
                 {"success": False, "message": "User not found", "errors": {}},
@@ -304,7 +327,11 @@ class CoachingUserView(EnvelopeMixin, APIView):
             user.name = name if name else user.name
         if "role" in payload:
             role = str(payload["role"])
-            role = role if role in ALLOWED_ROLES else "parent"
+            if role not in ALLOWED_ROLES:
+                return Response(
+                    {"success": False, "message": "Choose teacher, accountant or parent for a school login", "errors": {}},
+                    status=HTTP_400_BAD_REQUEST,
+                )
             # Moving an account INTO a locked panel is refused; every other
             # edit (including deactivating a locked-panel account) stays
             # allowed so locked panels remain manageable.
@@ -361,7 +388,7 @@ class CoachingUserView(EnvelopeMixin, APIView):
         return ok(CoachingUserFrontSerializer(user).data, message="User updated")
 
     def delete(self, request, public_id):
-        user = User.objects.filter(public_id=public_id).first()
+        user = self._managed_user(public_id)
         if not user:
             return Response(
                 {"success": False, "message": "User not found", "errors": {}},
@@ -369,6 +396,99 @@ class CoachingUserView(EnvelopeMixin, APIView):
             )
         user.delete()
         return ok(None, message="User deleted")
+
+
+class SchoolAdminView(EnvelopeMixin, APIView):
+    """The single school-admin login, edited from the super-admin System page.
+
+    This product serves one school, so there is exactly one admin account. The
+    super admin sets its username and password; the admin itself can change
+    only its own password from My Profile. The school's Users screen hides this
+    row (see ``PLATFORM_ROLES``), so it cannot be renamed or reset there.
+    """
+
+    permission_classes = [IsSuperAdmin]
+
+    @staticmethod
+    def _error(message, status=HTTP_400_BAD_REQUEST):
+        return Response(
+            {"success": False, "message": message, "errors": {}}, status=status
+        )
+
+    def _admin(self):
+        # Oldest row wins if a database ever carries more than one from an
+        # earlier install; the product screen manages one admin, not a list.
+        return (
+            User.objects.filter(role=User.Role.ADMIN)
+            .order_by("created_at", "pk")
+            .first()
+        )
+
+    def get(self, request):
+        user = self._admin()
+        if not user:
+            return ok(None, message="No school-admin login yet")
+        return ok(
+            CoachingUserFrontSerializer(user).data,
+            message="School admin retrieved",
+        )
+
+    def put(self, request):
+        user = self._admin()
+        payload = request.data
+
+        username = str(
+            payload.get("username") or (user.username if user else "")
+        ).lower().strip()
+        name = str(payload.get("name") or (user.name if user else "")).strip()
+        if not username or not name:
+            return self._error("Name and user name are required")
+
+        duplicate = User.objects.filter(username__iexact=username)
+        if user is not None:
+            duplicate = duplicate.exclude(pk=user.pk)
+        if duplicate.exists():
+            return self._error("A user with this user name already exists")
+
+        phone = str(payload.get("phone") or (user.phone if user else "")).strip()
+        if phone:
+            phone_duplicate = User.objects.filter(
+                phone__iexact=normalize_phone(phone)
+            )
+            if user is not None:
+                phone_duplicate = phone_duplicate.exclude(pk=user.pk)
+            if phone_duplicate.exists():
+                return self._error("A user with this phone number already exists")
+
+        status = str(
+            payload.get("status") or (user.status if user else User.Status.ACTIVE)
+        )
+        if status not in User.Status.values:
+            return self._error("Invalid status")
+
+        password = str(payload.get("password") or "")
+        if password and len(password) < 6:
+            return self._error("Password must be at least 6 characters")
+        if user is None and not password:
+            return self._error("A password is required for the first admin login")
+
+        if user is None:
+            user = User.objects.create(
+                username=username,
+                name=name,
+                role=User.Role.ADMIN,
+                phone=phone,
+                status=status,
+            )
+        else:
+            user.username = username
+            user.name = name
+            user.phone = phone
+            user.status = status
+        if password:
+            user.set_password(password)
+        user.save()
+        return ok(CoachingUserFrontSerializer(user).data, message="School admin saved")
 
 
 class ChangePasswordView(EnvelopeMixin, APIView):
