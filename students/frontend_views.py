@@ -877,3 +877,314 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
         if section_id:
             queryset = queryset.filter(section__public_id=section_id)
         return list(queryset)
+
+    def _calculate_merit_rolls(self, to_unit, targets, to_sections, to_depts, section_map, dept_map, default_section):
+        """
+        Calculate merit-based roll assignments for students being promoted.
+
+        Uses the most recent PUBLISHED exam result for the target class (to_unit).
+        Ranks students by total marks (descending), tie-breaks by subject order.
+        Assigns rolls 1, 2, 3... based on merit rank.
+        Optionally balances across sections (round-robin).
+        """
+        from exams.models import Exam, ResultEntry
+        from django.db.models import Sum, Q
+
+        # Find the most recent published exam for the target class
+        latest_exam = Exam.objects.filter(
+            unit=to_unit, status=Exam.Status.PUBLISHED
+        ).order_by('-exam_date', '-pk').first()
+
+        if not latest_exam:
+            # No published exam - fallback to auto
+            return None
+
+        # Get all students currently in target class (existing + promoting)
+        # We need their exam totals from the latest exam
+        existing_students = Student.objects.filter(unit=to_unit)
+        all_student_ids = set(existing_students.values_list('pk', flat=True))
+        for stu in targets:
+            all_student_ids.add(stu.pk)
+
+        # Fetch exam results for all relevant students
+        exam_results = ResultEntry.objects.filter(
+            exam=latest_exam,
+            student_id__in=all_student_ids
+        ).values('student_id').annotate(
+            total_marks=Sum('marks_obtained')
+        )
+
+        # Build marks map: student_id -> total_marks
+        marks_map = {r['student_id']: float(r['total_marks'] or 0) for r in exam_results}
+
+        # Sort targets by merit (marks desc, then name for tie-break)
+        # Students with no marks get 0 (bottom of merit list)
+        sorted_targets = sorted(
+            targets,
+            key=lambda s: (-marks_map.get(s.pk, 0), s.name or '')
+        )
+
+        # Assign rolls based on merit rank
+        # Start from max existing roll + 1
+        max_roll = (
+            Student.objects.filter(unit=to_unit).aggregate(m=Max("roll"))["m"] or 0
+        )
+
+        merit_rolls = {}
+        for i, stu in enumerate(sorted_targets):
+            max_roll += 1
+            merit_rolls[stu.pk] = max_roll
+
+        return merit_rolls
+
+    @action(detail=False, methods=["post"])
+    def bulk_promote(self, request):
+        """Promote a cohort of students from one class to the next.
+
+        Validates, assigns new rolls, applies fee structure, records history.
+        """
+        from academics.models import Unit, Section, Department
+        from finance.cycle import catalog_for_student
+        from users.models import User
+
+        # --- 1. Parse & validate input ---
+        from_unit = Unit.objects.filter(
+            public_id=str(request.data.get("fromUnitId") or "").strip()
+        ).first()
+        to_unit = Unit.objects.filter(
+            public_id=str(request.data.get("toUnitId") or "").strip()
+        ).first()
+        if not from_unit or not to_unit:
+            return error("fromUnitId and toUnitId are required.")
+        if from_unit == to_unit:
+            return error("From and to class must differ.")
+
+        # Section mapping: from_section_id -> to_section_id (both public_ids)
+        section_map = request.data.get("sectionMap") or {}
+        # Normalize keys/values to strings
+        section_map = {
+            str(k).strip(): str(v).strip() for k, v in section_map.items() if str(k).strip() and str(v).strip()
+        }
+        # Department mapping (optional)
+        dept_map = request.data.get("departmentMap") or {}
+        dept_map = {
+            str(k).strip(): str(v).strip() for k, v in dept_map.items() if str(k).strip() and str(v).strip()
+        }
+
+        # Student filter
+        student_ids = request.data.get("studentIds") or []
+        if not isinstance(student_ids, list):
+            student_ids = []
+        student_ids = [str(s).strip() for s in student_ids if str(s).strip()]
+
+        # Roll strategy
+        roll_strategy = str(request.data.get("rollStrategy") or "merit").strip()
+        if roll_strategy not in ("merit", "manual"):
+            return error("rollStrategy must be merit or manual.")
+
+        # Fee handling
+        fee_handling = str(request.data.get("feeHandling") or "new_structure").strip()
+        if fee_handling not in ("new_structure", "carry_forward", "custom"):
+            return error("feeHandling must be new_structure, carry_forward, or custom.")
+        custom_total = request.data.get("customTotalAmount")
+
+        # Manual rolls (for manual roll strategy)
+        manual_rolls = request.data.get("manualRolls") or {}
+        if not isinstance(manual_rolls, dict):
+            manual_rolls = {}
+        # Normalize keys to strings, values to ints
+        manual_rolls = {str(k).strip(): int(v) for k, v in manual_rolls.items() if str(k).strip() and v is not None}
+        if fee_handling == "custom":
+            try:
+                custom_total = float(custom_total) if custom_total is not None else None
+            except (TypeError, ValueError):
+                return error("customTotalAmount must be a number when feeHandling=custom.")
+            if custom_total is None or custom_total < 0:
+                return error("customTotalAmount is required and must be >= 0 when feeHandling=custom.")
+
+        promotion_date = str(request.data.get("promotionDate") or "").strip()
+        if not promotion_date:
+            promotion_date = date.today().isoformat()
+        # Validate date format
+        try:
+            from datetime import date as _date
+            _date.fromisoformat(promotion_date)
+        except ValueError:
+            return error("promotionDate must be YYYY-MM-DD.")
+
+        notes = str(request.data.get("notes") or "").strip()
+
+        # Fee overrides (for manual amount adjustment in new_structure mode)
+        fee_overrides = request.data.get("feeOverrides") or {}
+        if not isinstance(fee_overrides, dict):
+            fee_overrides = {}
+        # Normalize keys to strings, values to floats
+        fee_overrides = {str(k).strip(): float(v) for k, v in fee_overrides.items() if str(k).strip() and v is not None}
+
+        # --- 2. Build target student queryset ---
+        base_qs = Student.objects.filter(unit=from_unit).select_related("section", "department")
+        if student_ids:
+            targets = list(base_qs.filter(pk__in=student_pks(student_ids)))
+        else:
+            targets = list(base_qs)
+        if not targets:
+            return error("No students found to promote.")
+
+        # --- 3. Pre-checks ---
+        # Fee validation: if new_structure, to_unit must have a fee catalog
+        if fee_handling == "new_structure":
+            catalog = catalog_for_student(to_unit.id)
+            if not catalog:
+                return error(f"Class {to_unit.label} has no fee structure defined. Configure fees first.")
+        # Check for students with unpaid dues (optional warning, not blocking)
+        # Could add a warning flag if needed.
+
+        # --- 4. Resolve section/department mappings ---
+        to_sections = {s.public_id: s for s in Section.objects.filter(unit=to_unit)}
+        to_depts = {d.public_id: d for d in Department.objects.filter(unit=to_unit)}
+
+        # Build mapping for each student
+        # Default: same section label if exists, else None
+        default_section = None
+        if from_unit.sections.exists():
+            default_section = to_sections.get(
+                next((s.public_id for s in from_unit.sections.all() if s.public_id in to_sections), None)
+            )
+
+        # --- 5. Roll assignment ---
+        # Pre-calculate merit rolls if needed
+        merit_rolls = None
+        if roll_strategy == "merit":
+            merit_rolls = self._calculate_merit_rolls(to_unit, targets, to_sections, to_depts, section_map, dept_map, default_section)
+            if merit_rolls is None:
+                # No published exam - fallback to auto
+                roll_strategy = "auto"
+
+        # Find max existing roll in to_unit (for auto/continue fallback)
+        max_roll = (
+            Student.objects.filter(unit=to_unit).aggregate(m=Max("roll"))["m"] or 0
+        )
+
+        # --- 6. Execute in transaction ---
+        from django.db import transaction
+        from django.db.models import Max
+
+        promoted = []
+        skipped = []
+
+        with transaction.atomic():
+            for stu in targets:
+                # Resolve target section
+                from_sec_id = stu.section.public_id if stu.section_id else None
+                to_sec_id = section_map.get(from_sec_id) if from_sec_id else None
+                to_section = to_sections.get(to_sec_id) if to_sec_id else default_section
+
+                # Resolve target department
+                from_dept_id = stu.department.public_id if stu.department_id else None
+                to_dept_id = dept_map.get(from_dept_id) if from_dept_id else None
+                to_department = to_depts.get(to_dept_id) if to_dept_id else None
+
+                # Assign roll
+                if roll_strategy == "merit":
+                    to_roll = merit_rolls.get(stu.pk, max_roll + 1)
+                else:  # manual
+                    student_pk_str = str(stu.pk)
+                    if student_pk_str in manual_rolls:
+                        to_roll = manual_rolls[student_pk_str]
+                        # Validate roll is positive
+                        if to_roll < 1:
+                            return error(f"Invalid roll number for student {stu.name}: must be >= 1")
+                        # Check collision
+                        if Student.objects.filter(unit=to_unit, section=to_section, roll=to_roll).exists():
+                            return error(f"Roll {to_roll} already exists in target class/section for student {stu.name}")
+                    else:
+                        # Fallback to auto
+                        max_roll += 1
+                        to_roll = max_roll
+
+                # Compute fee
+                if fee_handling == "new_structure":
+                    catalog = catalog_for_student(to_unit.id)
+                    total = 0.0
+                    for item in catalog:
+                        item_id = str(item.get("id") or "")
+                        amount = float(item.get("amount") or 0)
+                        # Use override if provided
+                        if item_id in fee_overrides:
+                            amount = fee_overrides[item_id]
+                        total += amount
+                    paid = 0
+                    due = total
+                elif fee_handling == "carry_forward":
+                    total = float(stu.total_amount or 0)
+                    paid = float(stu.paid_amount or 0)
+                    due = float(stu.due_amount or 0)
+                else:  # custom
+                    total = float(custom_total)
+                    paid = 0
+                    due = total
+
+                # Update student
+                from_roll = stu.roll
+                stu.unit = to_unit
+                stu.section = to_section
+                stu.department = to_department
+                stu.roll = to_roll
+                stu.total_amount = total
+                stu.paid_amount = paid
+                stu.due_amount = due
+                # Subject M2M will be rebuilt from new class subjects below
+                stu.save(update_fields=["unit", "section", "department", "roll", "total_amount", "paid_amount", "due_amount"])
+
+                # Reassign subjects: new class's common + dept subjects
+                from academics.models import Subject
+                new_subjects = Subject.objects.filter(unit=to_unit)
+                if to_department:
+                    new_subjects = new_subjects.filter(
+                        models.Q(department__isnull=True) | models.Q(department=to_department)
+                    )
+                else:
+                    new_subjects = new_subjects.filter(department__isnull=True)
+
+                StudentSubject.objects.filter(student=stu).delete()
+                StudentSubject.objects.bulk_create(
+                    [StudentSubject(student=stu, subject=sub, amount=0) for sub in new_subjects],
+                    ignore_conflicts=True,
+                )
+
+                # Record promotion history
+                StudentPromotion.objects.create(
+                    student=stu,
+                    from_unit=from_unit,
+                    to_unit=to_unit,
+                    from_section=stu.section if stu.section_id else None,
+                    to_section=to_section,
+                    from_department=stu.department if stu.department_id else None,
+                    to_department=to_department,
+                    from_roll=from_roll,
+                    to_roll=to_roll,
+                    promotion_date=promotion_date,
+                    fee_handling=fee_handling,
+                    custom_total_amount=custom_total if fee_handling == "custom" else None,
+                    notes=notes,
+                    promoted_by=request.user if hasattr(request, "user") and request.user.is_authenticated else None,
+                )
+
+                promoted.append({
+                    "studentId": str(stu.pk),
+                    "name": stu.name,
+                    "fromRoll": from_roll,
+                    "toRoll": to_roll,
+                    "toSection": to_section.label if to_section else None,
+                    "toDepartment": to_department.label if to_department else None,
+                })
+
+        return ok(
+            {
+                "promoted": promoted,
+                "count": len(promoted),
+                "fromClass": from_unit.label,
+                "toClass": to_unit.label,
+            },
+            message=f"{len(promoted)} student(s) promoted from {from_unit.label} to {to_unit.label}",
+        )

@@ -90,6 +90,11 @@ urlpatterns = [
         StudentViewSet.as_view({"post": "bulk_status"}),
         name="students-bulk-status",
     ),
+    path(
+        "students/bulk-promote",
+        StudentViewSet.as_view({"post": "bulk_promote"}),
+        name="students-bulk-promote",
+    ),
     path("students/<int:pk>", StudentViewSet.as_view(student_detail), name="students-detail"),
     path(
         "students/<int:pk>/payments",
@@ -166,11 +171,18 @@ urlpatterns = [
     ),
     path(
         "results/<int:pk>/subjects/<int:subject_id>",
-        SchoolResultViewSet.as_view({"put": "patch_subject", "patch": "patch_subject"}),
+        SchoolResultViewSet.as_view(
+            {"put": "patch_subject", "patch": "patch_subject", "delete": "patch_subject"}
+        ),
         name="results-subject",
     ),
     # Teacher panel: own subject config + marks entry (teacher-entry mode only)
     path("teacher-exams", TeacherExamViewSet.as_view({"get": "list"}), name="teacher-exams-list"),
+    path(
+        "teacher-exams/summary",
+        TeacherExamViewSet.as_view({"get": "summary"}),
+        name="teacher-exams-summary",
+    ),
     path("teacher-exams/<int:pk>", TeacherExamViewSet.as_view({"get": "retrieve"}), name="teacher-exams-detail"),
     path(
         "teacher-exams/<int:pk>/subjects/<int:subject_id>",

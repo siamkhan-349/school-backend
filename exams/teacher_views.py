@@ -10,6 +10,7 @@ teacher's own TeacherSubject mappings, so one teacher can never touch
 another's subject. Admin-side exam routes live in ``school_views``.
 """
 
+from django.db.models import Count
 from rest_framework.viewsets import ModelViewSet
 
 from core.api import EnvelopeMixin, as_date_iso, ok
@@ -34,26 +35,32 @@ def my_teacher(request):
     return Teacher.objects.filter(user=user).first()
 
 
-def owned_subjects(teacher, exam):
-    """The exam-subject rows this teacher may read/write.
+def _ownership_index(teacher):
+    """One teacher's subject ownership in two cheap lookups.
 
-    Linked rows match on the academics subject FK; rows typed by hand fall
-    back to name matching against the teacher's class mappings.
+    Returns ``(subject ids, {unit id: labels})``. ``owned_subjects`` and the
+    work summary both need this; keeping it out of the per-exam loop means a
+    list of N exams costs one query instead of 2N.
     """
     from staff.models import TeacherSubject
 
-    mine = set(
-        TeacherSubject.objects.filter(teacher=teacher).values_list(
-            "subject_id", flat=True
-        )
+    mine = set()
+    labels_by_unit = {}
+    rows = TeacherSubject.objects.filter(teacher=teacher).values_list(
+        "subject_id", "subject__label", "subject__unit_id"
     )
-    labels = {
-        (label or "").strip().lower()
-        for label in TeacherSubject.objects.filter(
-            teacher=teacher, subject__unit=exam.unit
-        ).values_list("subject__label", flat=True)
-    }
-    labels.discard("")
+    for subject_id, label, unit_id in rows:
+        if subject_id:
+            mine.add(subject_id)
+        label = (label or "").strip().lower()
+        if label:
+            labels_by_unit.setdefault(unit_id, set()).add(label)
+    return mine, labels_by_unit
+
+
+def _owned_from_index(exam, mine, labels_by_unit):
+    """The exam-subject rows this teacher owns (see ``owned_subjects``)."""
+    labels = labels_by_unit.get(exam.unit_id, set())
     out = []
     for sub in exam.subjects.all():
         if sub.subject_id:
@@ -62,6 +69,57 @@ def owned_subjects(teacher, exam):
         elif sub.name.strip().lower() in labels:
             out.append(sub)
     return out
+
+
+def owned_subjects(teacher, exam):
+    """The exam-subject rows this teacher may read/write.
+
+    Linked rows match on the academics subject FK; rows typed by hand fall
+    back to name matching against the teacher's class mappings.
+    """
+    mine, labels_by_unit = _ownership_index(teacher)
+    return _owned_from_index(exam, mine, labels_by_unit)
+
+
+def _roster_buckets(exams):
+    """(unit, section, department) -> student count, for every exam's class."""
+    unit_ids = {e.unit_id for e in exams if e.unit_id}
+    if not unit_ids:
+        return {}
+    rows = (
+        Student.objects.filter(unit_id__in=unit_ids)
+        .values("unit_id", "section_id", "department_id")
+        .annotate(total=Count("pk"))
+    )
+    return {
+        (r["unit_id"], r["section_id"], r["department_id"]): r["total"] for r in rows
+    }
+
+
+def _roster_size(exam, buckets):
+    """Students the exam covers — same filters as ``retrieve``'s roster."""
+    if not exam.unit_id:
+        return 0
+    total = 0
+    for (unit_id, section_id, dept_id), count in buckets.items():
+        if unit_id != exam.unit_id:
+            continue
+        if exam.section_id and section_id != exam.section_id:
+            continue
+        if exam.department_id and dept_id != exam.department_id:
+            continue
+        total += count
+    return total
+
+
+def _entered_counts(exam_ids):
+    """(exam id, subject id) -> students with a saved mark, one query."""
+    rows = (
+        ResultEntry.objects.filter(exam_id__in=exam_ids, subject__isnull=False)
+        .values("exam_id", "subject_id")
+        .annotate(total=Count("student_id", distinct=True))
+    )
+    return {(r["exam_id"], r["subject_id"]): r["total"] for r in rows}
 
 
 def _mark_pack(m):
@@ -118,6 +176,79 @@ class TeacherExamViewSet(EnvelopeMixin, ModelViewSet):
                 }
             )
         return ok(rows, message="My exams fetched")
+
+    def summary(self, request, *args, **kwargs):
+        """Pending work for the sidebar badge + teacher dashboard card.
+
+        Counts only *this* teacher's subjects and only exams still editable
+        (published results are locked, so they are not work). Two kinds:
+        ``setup`` rows (no numbers yet, teacher-entry mode) and ``marks``
+        rows (students on the roster without a saved mark). A subject with
+        no students is not work — there is nobody to mark.
+        """
+        teacher, mode, denied = self._gate(request)
+        if denied:
+            return denied
+        can_config = mode == SystemConfig.ExamEntryMode.TEACHER
+        exams = [
+            exam
+            for exam in self.queryset.prefetch_related("subjects").all()
+            if exam.status != Exam.Status.PUBLISHED
+        ]
+        mine, labels_by_unit = _ownership_index(teacher)
+        owned = {exam.pk: _owned_from_index(exam, mine, labels_by_unit) for exam in exams}
+        exams = [exam for exam in exams if owned[exam.pk]]
+
+        buckets = _roster_buckets(exams)
+        entered = _entered_counts([exam.pk for exam in exams])
+
+        setup_subjects = setup_exams = marks_subjects = marks_exams = 0
+        items = []
+        for exam in exams:
+            roster = _roster_size(exam, buckets)
+            setup_names = []
+            marks_count = 0
+            for sub in owned[exam.pk]:
+                if float(sub.full_marks or 0) <= 0:
+                    # Only the teacher can fill a shell row; in marks-only
+                    # mode this is the admin's job, so it is not their work.
+                    if can_config:
+                        setup_names.append(sub.name)
+                    continue
+                if roster > 0 and entered.get((exam.pk, sub.pk), 0) < roster:
+                    marks_count += 1
+            if not setup_names and not marks_count:
+                continue
+            setup_subjects += len(setup_names)
+            marks_subjects += marks_count
+            if setup_names:
+                setup_exams += 1
+            if marks_count:
+                marks_exams += 1
+            items.append(
+                {
+                    "examId": str(exam.pk),
+                    "examName": exam.name,
+                    "examDate": as_date_iso(exam.exam_date),
+                    "setupSubjects": len(setup_names),
+                    "setupSubjectNames": setup_names,
+                    "marksSubjects": marks_count,
+                }
+            )
+
+        # Soonest exam first — that is the one that blocks a publish.
+        items.sort(key=lambda item: (item["examDate"], item["examName"]))
+        return ok(
+            {
+                "setupSubjects": setup_subjects,
+                "setupExams": setup_exams,
+                "marksSubjects": marks_subjects,
+                "marksExams": marks_exams,
+                "pending": setup_subjects + marks_subjects,
+                "items": items,
+            },
+            message="Exam work summary fetched",
+        )
 
     def retrieve(self, request, *args, **kwargs):
         teacher, mode, denied = self._gate(request)

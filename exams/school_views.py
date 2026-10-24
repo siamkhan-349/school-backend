@@ -50,6 +50,15 @@ def _as_bool(value, default=True):
     return bool(value)
 
 
+def _as_label_set(value):
+    """Subject labels to leave out — accepts a JSON list or comma-separated string."""
+    if isinstance(value, str):
+        value = value.split(",")
+    if not isinstance(value, (list, tuple, set)):
+        return set()
+    return {str(item).strip().lower() for item in value if str(item).strip()}
+
+
 def _link_subject(unit, name):
     """The class's academics subject a hand-typed row refers to (best effort)."""
     from academics.models import Subject
@@ -65,10 +74,11 @@ def _link_subject(unit, name):
     )
 
 
-def _auto_subjects(unit, department, include_common=True):
+def _auto_subjects(unit, department, include_common=True, exclude_labels=None):
     """Class subjects a teacher-mode shell starts with (same scoping as the
     create form: department rows, optionally plus the common ones, deduped by
-    label)."""
+    label). ``exclude_labels`` are the subjects the admin chose to leave out
+    of this particular exam."""
     from academics.models import Subject
 
     if unit is None:
@@ -88,11 +98,12 @@ def _auto_subjects(unit, department, include_common=True):
             qs = qs.filter(Q(department=department) | Q(department__isnull=True))
         else:
             qs = qs.filter(department=department)
+    skip = exclude_labels or set()
     seen = set()
     out = []
     for s in qs:
         key = (s.label or "").strip().lower()
-        if not key or key in seen:
+        if not key or key in seen or key in skip:
             continue
         seen.add(key)
         out.append(s)
@@ -220,9 +231,10 @@ def subject_pass(subject, cq, mcq):
         return total >= float(subject.pass_marks or 0)
     if subject.pass_rule == ExamSubject.PassRule.COMBINE:
         return total >= float(subject.pass_marks or 0)
+    # Separate: each examined part has its own pass bar; no extra total bar.
     cq_ok = float(subject.cq_full or 0) <= 0 or (cq or 0) >= float(subject.cq_pass or 0)
     mcq_ok = float(subject.mcq_full or 0) <= 0 or (mcq or 0) >= float(subject.mcq_pass or 0)
-    return bool(cq_ok and mcq_ok and total >= float(subject.pass_marks or 0))
+    return bool(cq_ok and mcq_ok)
 
 
 def _clean_subjects(raw):
@@ -338,7 +350,15 @@ class SchoolResultViewSet(EnvelopeMixin, ModelViewSet):
                 return error("Department does not belong to this class.")
         if exam_entry_mode() == SystemConfig.ExamEntryMode.TEACHER:
             # Shell-only create: every class subject becomes a pending row
-            # (full_marks 0) that its assigned teacher fills in later.
+            # (full_marks 0) that its assigned teacher fills in later. The
+            # admin may leave subjects out of this exam while creating it.
+            excluded = _as_label_set(payload.get("excludeSubjects"))
+            auto_subjects = _auto_subjects(
+                unit,
+                department,
+                include_common=_as_bool(payload.get("includeCommon")),
+                exclude_labels=excluded,
+            )
             subjects = [
                 {
                     "name": s.label,
@@ -351,13 +371,13 @@ class SchoolResultViewSet(EnvelopeMixin, ModelViewSet):
                     "pass_rule": ExamSubject.PassRule.SEPARATE,
                     "subject": s,
                 }
-                for s in _auto_subjects(
-                    unit, department, include_common=_as_bool(payload.get("includeCommon"))
-                )
+                for s in auto_subjects
             ]
             if not subjects:
                 return error(
-                    "No subjects found for this class. Add them from Academics first."
+                    "Keep at least one subject in the exam."
+                    if excluded
+                    else "No subjects found for this class. Add them from Academics first."
                 )
         else:
             subjects, err = _clean_subjects(payload.get("subjects"))
@@ -438,18 +458,28 @@ class SchoolResultViewSet(EnvelopeMixin, ModelViewSet):
         self.get_object().delete()
         return ok(None, message="Exam removed")
 
-    @action(detail=True, methods=["patch", "put"], url_path=r"subjects/(?P<subject_id>\d+)")
+    @action(detail=True, methods=["patch", "put", "delete"], url_path=r"subjects/(?P<subject_id>\d+)")
     def patch_subject(self, request, pk=None, subject_id=None):
-        """Admin: fill/replace one subject row in place.
+        """Admin: fill/replace or remove one subject row in place.
 
         Teacher-entry mode blocks publish until every row carries numbers;
         the admin can fill the rows whose teacher is missing right from the
-        exam page. Doubles as the classic-mode per-row edit.
+        exam page. Doubles as the classic-mode per-row edit. DELETE drops the
+        subject (and its marks) while the exam is still editable.
         """
         exam = self.get_object()
         sub = exam.subjects.filter(pk=subject_id).first()
         if sub is None:
             return error("Subject not found.", status=404)
+        if request.method == "DELETE":
+            if exam.status == Exam.Status.PUBLISHED:
+                return error("Published exams are locked. Unpublish first.")
+            if exam.subjects.count() <= 1:
+                return error("An exam needs at least one subject.")
+            name = sub.name
+            sub.delete()
+            _rollup(exam)
+            return ok(serialize_exam(exam), message=f"{name} removed from the exam")
         payload = alias_params(request.data) if isinstance(request.data, dict) else {}
         sub, err = _save_subject_config(exam, sub, payload)
         if err:

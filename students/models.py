@@ -1,6 +1,6 @@
 from django.db import models
 
-from core.models import StatusModel, TimeStampedModel
+from core.models import StatusModel, TimeStampedModel, PublicIdModel
 
 
 def student_pks(values):
@@ -237,3 +237,76 @@ class StudentFee(TimeStampedModel):
 
     def __str__(self):
         return f"{self.student.name} — {self.display_name}: {self.amount}"
+
+
+class StudentPromotion(TimeStampedModel, PublicIdModel):
+    """One student's class promotion record — immutable audit trail."""
+
+    object_prefix = "spm"
+
+    student = models.ForeignKey(
+        Student, on_delete=models.CASCADE, related_name="promotions", db_index=True
+    )
+    from_unit = models.ForeignKey(
+        "academics.Unit", on_delete=models.PROTECT, related_name="promotions_from"
+    )
+    to_unit = models.ForeignKey(
+        "academics.Unit", on_delete=models.PROTECT, related_name="promotions_to"
+    )
+    from_section = models.ForeignKey(
+        "academics.Section",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="promotions_from",
+    )
+    to_section = models.ForeignKey(
+        "academics.Section",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="promotions_to",
+    )
+    from_department = models.ForeignKey(
+        "academics.Department",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="promotions_from",
+    )
+    to_department = models.ForeignKey(
+        "academics.Department",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="promotions_to",
+    )
+    from_roll = models.PositiveIntegerField(null=True, blank=True)
+    to_roll = models.PositiveIntegerField(null=True, blank=True)
+    promotion_date = models.DateField(db_index=True)
+    fee_handling = models.CharField(
+        max_length=20,
+        choices=[
+            ("new_structure", "New class fee structure"),
+            ("carry_forward", "Carry forward balance"),
+            ("custom", "Custom amount"),
+        ],
+        default="new_structure",
+    )
+    custom_total_amount = models.DecimalField(
+        max_digits=12, decimal_places=2, null=True, blank=True
+    )
+    notes = models.TextField(blank=True)
+    promoted_by = models.ForeignKey(
+        "accounts.User", on_delete=models.SET_NULL, null=True, blank=True
+    )
+
+    class Meta:
+        ordering = ("-promotion_date", "-pk")
+        indexes = [
+            models.Index(fields=("student", "promotion_date"), name="idx_promo_student_date"),
+            models.Index(fields=("from_unit", "to_unit"), name="idx_promo_units"),
+        ]
+
+    def __str__(self):
+        return f"{self.student.name}: {self.from_unit} → {self.to_unit} ({self.promotion_date})"

@@ -1730,6 +1730,27 @@ class SalaryViewSet(EnvelopeMixin, ModelViewSet):
             )
             att = self._attendance_counts(teacher, month_value, year_value, {})
             late = self._late_cut(teacher, month_value, year_value)
+            import calendar as _cal
+            import datetime as _dt
+
+            _month_start = _dt.date(int(year_value), int(month_value), 1)
+            _month_end = _dt.date(
+                int(year_value), int(month_value),
+                _cal.monthrange(int(year_value), int(month_value))[1],
+            )
+            # Informational: all approved leaves in the month (whether or not
+            # they are salary-deductible), so the sheet reflects reality even
+            # when a leave is approved but not deducted.
+            approved_leave_days = 0
+            for lv in Leave.objects.filter(
+                teacher=teacher,
+                status="approved",
+                start_date__lte=_month_end,
+                end_date__gte=_month_start,
+            ):
+                s = max(lv.start_date, _month_start)
+                e = min(lv.end_date, _month_end)
+                approved_leave_days += max(0, (e - s).days + 1)
             existing = SalaryRecord.objects.filter(
                 Q(employee__teacher=teacher) | Q(teacher=teacher),
                 month=month_value,
@@ -1749,6 +1770,7 @@ class SalaryViewSet(EnvelopeMixin, ModelViewSet):
                     "absent": att["absent"],
                     "late": att["late"],
                     "leaveDays": days,
+                    "approvedLeaveDays": approved_leave_days,
                     "leaveDeduction": amount,
                     "lateCutDays": late["cutDays"],
                     "lateDeduction": late["amount"],

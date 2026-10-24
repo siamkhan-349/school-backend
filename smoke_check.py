@@ -261,6 +261,31 @@ def main():
     r = patch(f"/results/{ex_id}", {"status": "published"})
     check("results publish", r.json()["data"]["status"] == "published", r.content[:200])
 
+    # separate pass: each part decides on its own; a high total cannot rescue
+    # a failed part, and no extra total bar is enforced.
+    r = post("/results", {"name": "Separate Pass Test", "examDate": "2026-09-30",
+                          "classId": cls_id, "sectionId": sec_id,
+                          "subjects": [{"name": "Math", "fullMarks": 100, "passMarks": 33,
+                                        "cqFull": 70, "cqPass": 23, "mcqFull": 30, "mcqPass": 10,
+                                        "passRule": "separate"}]})
+    sp_exam = r.json()["data"]
+    sp_id = sp_exam["id"]
+    sp_sub_id = sp_exam["subjects"][0]["id"]
+    post(f"/results/{sp_id}/entries",
+         {"entries": [{"studentId": stu_id, "marks": [{"subjectId": sp_sub_id, "cq": 22, "mcq": 30}]}]})
+    r = get(f"/results/{sp_id}/results")
+    sp_row = r.json()["data"]["rows"][0]
+    check("separate pass fails a failed part despite high total",
+          sp_row["subjects"][0]["passed"] is False and sp_row["passed"] is False,
+          json.dumps(sp_row)[:300])
+    post(f"/results/{sp_id}/entries",
+         {"entries": [{"studentId": stu_id, "marks": [{"subjectId": sp_sub_id, "cq": 23, "mcq": 10}]}]})
+    r = get(f"/results/{sp_id}/results")
+    sp_row = r.json()["data"]["rows"][0]
+    check("separate pass needs only the part bars",
+          sp_row["subjects"][0]["passed"] is True and sp_row["passed"] is True,
+          json.dumps(sp_row)[:300])
+
     # teacher-entry mode: admin makes the shell, each subject's teacher fills it
     r = patch("/system/config", {"examEntryMode": "teacher"})
     check("entry mode admin refused", r.status_code == 403, r.content[:200])
@@ -310,6 +335,12 @@ def main():
     tauth = {"HTTP_AUTHORIZATION": f"Bearer {res.json()['access']}"}
     r = tc.get("/teacher-exams", **tauth)
     check("teacher exams list", r.status_code == 200 and r.json()["data"][0]["id"] == sh_id, r.content[:300])
+    r = tc.get("/teacher-exams/summary", **tauth)
+    d = r.json()["data"]
+    sh_item = next((i for i in d["items"] if i["examId"] == sh_id), None)
+    check("teacher summary marks pending", r.status_code == 200 and sh_item is not None
+          and sh_item["setupSubjects"] == 0 and sh_item["marksSubjects"] == 1,
+          json.dumps(d)[:300])
     r = tc.get(f"/teacher-exams/{sh_id}", **tauth)
     check("teacher exam detail", r.status_code == 200
           and r.json()["data"]["students"][0]["studentId"] == stu_id, r.content[:300])
@@ -330,6 +361,10 @@ def main():
     r = tc.get(f"/teacher-exams/{sh_id}", **tauth)
     check("teacher marks visible",
           r.json()["data"]["students"][0]["marks"][sh_sub_id]["total"] == 85, r.content[:300])
+    r = tc.get("/teacher-exams/summary", **tauth)
+    d = r.json()["data"]
+    check("teacher summary clears when work done",
+          not any(i["examId"] == sh_id for i in d["items"]), json.dumps(d)[:300])
 
     other = User.objects.create_user(username="other", password="other123", name="Other")
     other.role = User.Role.TEACHER
@@ -358,6 +393,38 @@ def main():
     r = patch(f"/results/{ex_id}/subjects/{ex_sub_id}", {"fullMarks": 90, "passMarks": 30})
     check("published subject locked", r.status_code == 400, r.content[:200])
 
+    # shell create can leave subjects out; an existing shell can drop one too
+    r = post("/meta/subjects", {"classId": cls_id, "label": "Physics"})
+    check("second subject create", r.status_code == 201, r.content[:200])
+    r = post("/results", {"name": "Excluded Subject Test", "examDate": "2026-10-02",
+                          "classId": cls_id, "sectionId": sec_id,
+                          "excludeSubjects": ["Physics"]})
+    names = [s["name"] for s in r.json()["data"]["subjects"]]
+    check("shell exclude subject", r.status_code == 201 and names == ["Math"], json.dumps(names)[:200])
+    r = tc.get("/teacher-exams/summary", **tauth)
+    d = r.json()["data"]
+    ex_item = next((i for i in d["items"] if i["examName"] == "Excluded Subject Test"), None)
+    check("teacher summary setup pending", ex_item is not None
+          and ex_item["setupSubjects"] == 1 and ex_item["setupSubjectNames"] == ["Math"]
+          and ex_item["marksSubjects"] == 0, json.dumps(d)[:300])
+    r = post("/results", {"name": "Remove Subject Test", "examDate": "2026-10-03",
+                          "classId": cls_id, "sectionId": sec_id})
+    rm_exam = r.json()["data"]
+    rm_id = rm_exam["id"]
+    names = [s["name"] for s in rm_exam["subjects"]]
+    check("shell keeps every subject by default", names == ["Math", "Physics"], json.dumps(names)[:200])
+    phys_id = next(s["id"] for s in rm_exam["subjects"] if s["name"] == "Physics")
+    r = delete(f"/results/{rm_id}/subjects/{phys_id}")
+    names = [s["name"] for s in r.json()["data"]["subjects"]]
+    check("exam subject remove", r.status_code == 200 and names == ["Math"], r.content[:300])
+    math_id = r.json()["data"]["subjects"][0]["id"]
+    r = delete(f"/results/{rm_id}/subjects/{math_id}")
+    check("last exam subject kept", r.status_code == 400, r.content[:200])
+    r = post("/results", {"name": "All Excluded Test", "examDate": "2026-10-01",
+                          "classId": cls_id, "sectionId": sec_id,
+                          "excludeSubjects": ["Math", "Physics"]})
+    check("all subjects excluded refused", r.status_code == 400, r.content[:200])
+
     # marks-only mode: admin sets up every subject, each subject's teacher
     # enters only the student marks (config stays admin-owned)
     r = sc.patch("/system/config", data=json.dumps({"examEntryMode": "marks"}),
@@ -380,6 +447,12 @@ def main():
     check("marks mode teacher list", r.status_code == 200
           and any(e["id"] == hm_id and e["canConfig"] is False for e in r.json()["data"]),
           r.content[:300])
+    r = tc.get("/teacher-exams/summary", **tauth)
+    d = r.json()["data"]
+    hm_item = next((i for i in d["items"] if i["examId"] == hm_id), None)
+    check("marks mode summary pending marks", hm_item is not None
+          and hm_item["setupSubjects"] == 0 and hm_item["marksSubjects"] == 1,
+          json.dumps(d)[:300])
     r = tc.patch(f"/teacher-exams/{hm_id}/subjects/{hm_sub_id}",
                  data=json.dumps({"fullMarks": 120}), content_type="application/json", **tauth)
     check("marks mode teacher config refused", r.status_code == 403, r.content[:200])
@@ -389,6 +462,10 @@ def main():
                 content_type="application/json", **tauth)
     check("marks mode teacher marks save", r.status_code == 200 and r.json()["data"]["saved"] == 1,
           r.content[:300])
+    r = tc.get("/teacher-exams/summary", **tauth)
+    d = r.json()["data"]
+    check("marks mode summary clears when work done",
+          not any(i["examId"] == hm_id for i in d["items"]), json.dumps(d)[:300])
     r = tc.get(f"/teacher-exams/{hm_id}", **tauth)
     check("marks mode teacher detail", r.status_code == 200
           and r.json()["data"]["students"][0]["marks"][hm_sub_id]["total"] == 79,
@@ -403,6 +480,8 @@ def main():
           and r.json()["data"]["examEntryMode"] == "admin", r.content[:200])
     r = tc.get("/teacher-exams", **tauth)
     check("admin mode teacher list refused", r.status_code == 403, r.content[:200])
+    r = tc.get("/teacher-exams/summary", **tauth)
+    check("admin mode teacher summary refused", r.status_code == 403, r.content[:200])
 
     # payments
     r = post("/payments", {"studentId": stu_id, "feeType": "tuition", "amount": 2000,

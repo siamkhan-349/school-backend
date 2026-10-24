@@ -491,6 +491,7 @@ class LeaveFrontSerializer(serializers.Serializer):
     id = serializers.SerializerMethodField(read_only=True)
     teacherId = serializers.SerializerMethodField(read_only=True)
     teacherName = serializers.SerializerMethodField(read_only=True)
+    teacherDesignation = serializers.SerializerMethodField(read_only=True)
     type = serializers.CharField()
     startDate = serializers.DateField(source="start_date")
     endDate = serializers.DateField(source="end_date")
@@ -508,10 +509,13 @@ class LeaveFrontSerializer(serializers.Serializer):
         return obj.public_id
 
     def get_teacherId(self, obj):
-        return obj.teacher.public_id
+        return obj.teacher.public_id if obj.teacher else ""
 
     def get_teacherName(self, obj):
-        return obj.teacher.name
+        return obj.teacher.name if obj.teacher else ""
+
+    def get_teacherDesignation(self, obj):
+        return (obj.teacher.designation if obj.teacher else "") or ""
 
     def get_status(self, obj):
         return obj.status
@@ -630,8 +634,13 @@ class LeaveViewSet(EnvelopeMixin, ModelViewSet):
         # (approve/reject from the payroll screen) is applied here directly.
         if payload.get("status") in ("approved", "rejected", "pending"):
             instance.status = payload["status"]
+            # Payroll quick-approve may also carry a salaryDeductible flag so an
+            # approved leave can be marked deductible in the same call (the
+            # status-only path used to skip it).
+            if "salaryDeductible" in payload:
+                instance.salary_deductible = bool(payload["salaryDeductible"])
             instance.resolved_at = datetime.now(timezone.utc)
-            instance.save(update_fields=["status", "resolved_at"])
+            instance.save(update_fields=["status", "salary_deductible", "resolved_at"])
             return ok(LeaveFrontSerializer(instance).data, message="Leave updated")
         serializer = self.get_serializer(instance, data=payload, partial=True)
         serializer.is_valid(raise_exception=True)
