@@ -40,6 +40,7 @@ def load_env_file(path):
 
 
 load_env_file(BASE_DIR / ".env")
+load_env_file(BASE_DIR.parent / ".env.local")
 
 
 def env_flag(name, default=False):
@@ -71,7 +72,13 @@ SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY") or (
 # Off in production, on by default for the development machine.
 DEBUG = env_flag("DJANGO_DEBUG", default=True)
 
-ALLOWED_HOSTS = ["localhost", "127.0.0.1", "192.168.20.22"]
+allowed_hosts_raw = os.environ.get("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1,192.168.20.22,testserver")
+ALLOWED_HOSTS = [h.strip() for h in allowed_hosts_raw.split(",") if h.strip()]
+if "testserver" not in ALLOWED_HOSTS:
+    ALLOWED_HOSTS.append("testserver")
+render_external_hostname = os.environ.get("RENDER_EXTERNAL_HOSTNAME")
+if render_external_hostname and render_external_hostname not in ALLOWED_HOSTS:
+    ALLOWED_HOSTS.append(render_external_hostname)
 
 APPEND_SLASH = False
 
@@ -112,6 +119,7 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 MIDDLEWARE = [
     'corsheaders.middleware.CorsMiddleware',
     'django.middleware.security.SecurityMiddleware',
+    'whitenoise.middleware.WhiteNoiseMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
@@ -144,6 +152,7 @@ WSGI_APPLICATION = 'config.wsgi.application'
 # https://docs.djangoproject.com/en/6.0/ref/settings/#databases
 
 DB_ENGINE = os.environ.get("DB_ENGINE", "postgres").strip().lower()
+database_url = os.environ.get("DATABASE_URL")
 
 if DB_ENGINE == "sqlite":
     # Local verify only (no server needed). Never for production.
@@ -152,6 +161,17 @@ if DB_ENGINE == "sqlite":
             'ENGINE': 'django.db.backends.sqlite3',
             'NAME': BASE_DIR / 'db.sqlite3',
         }
+    }
+elif database_url:
+    # Neon / Render / 12-factor PostgreSQL via DATABASE_URL
+    import dj_database_url
+    DATABASES = {
+        'default': dj_database_url.config(
+            default=database_url,
+            conn_max_age=int(os.environ.get("DB_CONN_MAX_AGE", "600")),
+            conn_health_checks=True,
+            ssl_require=True,
+        )
     }
 else:
     DATABASES = {
@@ -207,6 +227,7 @@ STATIC_URL = 'static/'
 # Collected by `manage.py collectstatic` for the production web server
 # (gunicorn does not serve static files). Harmless in development.
 STATIC_ROOT = BASE_DIR / 'staticfiles'
+STATICFILES_STORAGE = 'whitenoise.storage.CompressedStaticFilesStorage'
 
 
 # Uploaded photos (student / teacher). Files land under
@@ -303,9 +324,31 @@ CORS_ALLOWED_ORIGINS = [
     'http://192.168.20.22:8000',
     "https://cmsapi.artsoftech.com",
     "https://cms.artsoftech.com",
+    "https://school-management-ten-tan.vercel.app",
 ]
+cors_extra = os.environ.get("CORS_ALLOWED_ORIGINS")
+if cors_extra:
+    for origin in cors_extra.split(","):
+        origin = origin.strip()
+        if origin and origin not in CORS_ALLOWED_ORIGINS:
+            CORS_ALLOWED_ORIGINS.append(origin)
+
 CORS_ALLOW_CREDENTIALS = False
-CORS_ALLOW_ALL_ORIGINS = False
+CORS_ALLOW_ALL_ORIGINS = env_flag("CORS_ALLOW_ALL_ORIGINS", default=False)
+
+CSRF_TRUSTED_ORIGINS = [
+    'http://localhost:5173',
+    'http://127.0.0.1:5173',
+    'https://school-management-ten-tan.vercel.app',
+]
+if render_external_hostname:
+    CSRF_TRUSTED_ORIGINS.append(f"https://{render_external_hostname}")
+csrf_extra = os.environ.get("CSRF_TRUSTED_ORIGINS")
+if csrf_extra:
+    for origin in csrf_extra.split(","):
+        origin = origin.strip()
+        if origin and origin not in CSRF_TRUSTED_ORIGINS:
+            CSRF_TRUSTED_ORIGINS.append(origin)
 CORS_ALLOW_HEADERS = [
     'accept',
     'accept-encoding',

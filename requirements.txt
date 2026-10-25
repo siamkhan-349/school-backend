@@ -9,5 +9,7 @@ django-cors-headers==4.9.0
 psycopg2-binary==2.9.10
 argon2-cffi==25.1.0
 
-# Production server (VPS deploy runs gunicorn behind nginx)
+# Production server (VPS or Render deploy runs gunicorn)
 gunicorn==23.0.0
+dj-database-url==3.1.2
+whitenoise==6.12.0
