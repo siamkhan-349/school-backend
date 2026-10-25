@@ -341,8 +341,8 @@ class PaymentViewSet(EnvelopeMixin, ModelViewSet):
         from students.frontend_views import StudentFrontSerializer
 
         rows = (
-            Student.objects.select_related("unit", "section", "guardian")
-            .prefetch_related("studentsubjects__subject", "fee_breakdown")
+            Student.objects.select_related("unit", "section", "department", "guardian")
+            .prefetch_related("studentsubjects__subject", "fee_breakdown__fee_item")
             .filter(due_amount__gt=0)
             .order_by("-due_amount")
         )

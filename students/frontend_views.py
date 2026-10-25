@@ -273,14 +273,21 @@ class StudentFrontSerializer(serializers.Serializer):
         data = super().to_representation(obj)
         data["subjects"] = {
             ss.subject.label: float(ss.amount or 0)
-            for ss in obj.studentsubjects.select_related("subject")
+            for ss in obj.studentsubjects.all()
+            if getattr(ss, "subject", None)
         }
         dues = []
         summed = {}
-        for row in obj.fee_breakdown.all().order_by("due_for", "id"):
+        # In-memory sort of prefetched fee_breakdown rows (preserves prefetch cache, prevents N+1 query)
+        fee_rows = sorted(
+            obj.fee_breakdown.all(),
+            key=lambda r: (r.due_for or datetime.date.min, r.id or 0),
+        )
+        for row in fee_rows:
             label = (row.fee_name or row.fee_type or "").strip() or row.fee_type
             amt = float(row.amount or 0)
             summed[label] = (summed.get(label) or 0) + amt
+            fee_item = getattr(row, "fee_item", None)
             dues.append(
                 {
                     "name": label,
@@ -288,7 +295,7 @@ class StudentFrontSerializer(serializers.Serializer):
                     "dueFor": row.due_for.isoformat() if row.due_for else "",
                     "source": row.source or "admission",
                     "feeItemId": (
-                        row.fee_item.public_id if row.fee_item else ""
+                        fee_item.public_id if fee_item else ""
                     ),
                 }
             )
@@ -538,7 +545,7 @@ def apply_student_filters(qs, params):
 class StudentViewSet(EnvelopeMixin, ModelViewSet):
     queryset = (
         Student.objects.select_related("unit", "section", "department", "guardian")
-        .prefetch_related("studentsubjects__subject", "fee_breakdown")
+        .prefetch_related("studentsubjects__subject", "fee_breakdown__fee_item")
         .order_by("unit__label", "section__label", "roll")
     )
     serializer_class = StudentFrontSerializer
