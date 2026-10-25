@@ -996,11 +996,13 @@ class ReportsOverviewView(EnvelopeMixin, APIView):
     permission_classes = [IsManagementRole]
 
     def get(self, request):
+        from academics.models import Section, Unit
         from attendance.models import StudentAttendance
         from exams.models import Exam, ResultEntry
         from finance.models import Payment
         from staff.models import Teacher
         from students.models import Student
+        from django.db.models import Count, Q
 
         now = date.today()
         month_labels = []
@@ -1040,79 +1042,66 @@ class ReportsOverviewView(EnvelopeMixin, APIView):
             "byFeeType": collected_by_fee_type,
         }
 
+        unit_map = {u.public_id: u.label for u in Unit.objects.all()}
+        section_map = {s.public_id: s.label for s in Section.objects.all()}
+
         unit_ids = list(
             Student.objects.exclude(unit__public_id="").values_list("unit__public_id", flat=True).distinct()
         )
         unit_ids = [c for c in unit_ids if c]
 
-        # Attendance is marked per section, not per class: a teacher takes the roll
-        # of one section on one day. So the summary is built the way the marking is
-        # done — one line per section — because a single class-wide number averages
-        # away the section that has been empty all term behind the ones that are
-        # full, and that section is exactly the one somebody needs to see.
-        attendance_rate = []
-        seen = set()
-        for unit_id, section_id, label in (
-            StudentAttendance.objects.values_list(
-                "unit__public_id", "section__public_id", "section__label"
+        attendance_stats = (
+            StudentAttendance.objects.exclude(status__in=["leave", "holiday"])
+            .values("unit__public_id", "section__public_id", "section__label")
+            .annotate(
+                total=Count("id"),
+                present=Count("id", filter=Q(status__in=["present", "late"])),
             )
             .order_by("unit__public_id", "section__label")
-            .distinct()
-        ):
+        )
+        attendance_rate = []
+        seen = set()
+        for row in attendance_stats:
+            unit_id = row["unit__public_id"]
+            section_id = row["section__public_id"]
+            label = row["section__label"]
             if not unit_id:
                 continue
             key = (unit_id, section_id)
             if key in seen:
                 continue
             seen.add(key)
-            records = StudentAttendance.objects.filter(unit__public_id=unit_id)
-            if section_id:
-                records = records.filter(section__public_id=section_id)
-            # Leave and holiday are days the student was not expected in the
-            # classroom, so counting them as absences would report a class worse
-            # than it is. They are kept out of the denominator entirely.
-            marked = records.exclude(status__in=["leave", "holiday"])
-            total = marked.count()
-            if not total:
-                attendance_rate.append(
-                    {
-                        "unitId": unit_id,
-                        "sectionId": section_id or "",
-                        "classLabel": unit_label_for(unit_id),
-                        "sectionLabel": section_id or "",
-                        "groupLabel": _attendance_group_label(unit_id, section_id, label),
-                        "percentage": 0,
-                        "markedDays": 0,
-                        "presentDays": 0,
-                    }
-                )
-                continue
-            present = marked.filter(status__in=["present", "late"]).count()
-            attendance_rate.append(
-                {
-                    "unitId": unit_id,
-                    "sectionId": section_id or "",
-                    "classLabel": unit_label_for(unit_id),
-                    "sectionLabel": section_id or "",
-                    "groupLabel": _attendance_group_label(unit_id, section_id, label),
-                    "percentage": round((present / total) * 100),
-                    "markedDays": total,
-                    "presentDays": present,
-                }
-            )
+            total = row["total"]
+            present = row["present"]
+            cls_label = unit_map.get(unit_id, unit_id)
+            sec_name = label or (section_map.get(section_id, section_id) if section_id else "")
+            grp_label = f"{cls_label} — {sec_name}" if sec_name else cls_label
+            attendance_rate.append({
+                "unitId": unit_id,
+                "sectionId": section_id or "",
+                "classLabel": cls_label,
+                "sectionLabel": section_id or "",
+                "groupLabel": grp_label,
+                "percentage": round((present / total) * 100) if total else 0,
+                "markedDays": total,
+                "presentDays": present,
+            })
 
         pass_rate_by_unit = []
+        published_exams = list(
+            Exam.objects.filter(status=Exam.Status.PUBLISHED).select_related("unit").prefetch_related("entries")
+        )
+        exams_by_unit = {}
+        for ex in published_exams:
+            u_id = ex.unit.public_id if ex.unit else None
+            if u_id:
+                exams_by_unit.setdefault(u_id, []).append(ex)
+
         for unit_id in unit_ids:
             total = 0
             passing = 0
-            exam_count = 0
-            exams = list(
-                Exam.objects.filter(
-                    unit__public_id=unit_id, status=Exam.Status.PUBLISHED
-                )
-            )
+            exams = exams_by_unit.get(unit_id, [])
             for result in exams:
-                exam_count += 1
                 pass_marks = float(result.pass_marks) or 0
                 full_marks = float(result.full_marks) or 0
                 for entry in result.entries.all():
@@ -1122,9 +1111,9 @@ class ReportsOverviewView(EnvelopeMixin, APIView):
                         passing += 1
             pass_rate_by_unit.append({
                 "unitId": unit_id,
-                "classLabel": unit_label_for(unit_id),
+                "classLabel": unit_map.get(unit_id, unit_id),
                 "percentage": round((passing / total) * 100) if total else 0,
-                "exams": exam_count,
+                "exams": len(exams),
             })
 
         students_total = Student.objects.count()
