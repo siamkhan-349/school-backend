@@ -3,7 +3,7 @@
 import datetime
 from decimal import Decimal
 
-from django.db.models import Q
+from django.db.models import Max, Q
 from rest_framework import serializers, status as http_status
 from rest_framework.decorators import action
 from rest_framework.filters import OrderingFilter
@@ -992,8 +992,20 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
         manual_rolls = request.data.get("manualRolls") or {}
         if not isinstance(manual_rolls, dict):
             manual_rolls = {}
-        # Normalize keys to strings, values to ints
-        manual_rolls = {str(k).strip(): int(v) for k, v in manual_rolls.items() if str(k).strip() and v is not None}
+        # Normalize keys to strings, values to positive ints. A blank/cleared
+        # input must not crash the request with a ValueError.
+        normalized_rolls = {}
+        for key, value in manual_rolls.items():
+            key = str(key).strip()
+            if not key:
+                continue
+            try:
+                roll = int(value)
+            except (TypeError, ValueError):
+                continue
+            if roll >= 1:
+                normalized_rolls[key] = roll
+        manual_rolls = normalized_rolls
         if fee_handling == "custom":
             try:
                 custom_total = float(custom_total) if custom_total is not None else None
@@ -1011,8 +1023,6 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
             _date.fromisoformat(promotion_date)
         except ValueError:
             return error("promotionDate must be YYYY-MM-DD.")
-
-        notes = str(request.data.get("notes") or "").strip()
 
         # Fee overrides (for manual amount adjustment in new_structure mode)
         fee_overrides = request.data.get("feeOverrides") or {}
@@ -1060,6 +1070,32 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
                 # No published exam - fallback to auto
                 roll_strategy = "auto"
 
+        # Manual strategy: every student needs a roll, and two students may not
+        # land on the same roll in the same target section. Checked before any
+        # write so a bad row never leaves half the class promoted.
+        if roll_strategy == "manual":
+            used_rolls = set()
+            for stu in targets:
+                roll = manual_rolls.get(str(stu.pk))
+                if not roll:
+                    return error(f"Enter a new roll number for {stu.name}.")
+                from_sec_id = stu.section.public_id if stu.section_id else None
+                to_sec_id = section_map.get(from_sec_id) if from_sec_id else None
+                to_section = to_sections.get(to_sec_id) if to_sec_id else default_section
+                key = (to_section.pk if to_section else None, roll)
+                if key in used_rolls:
+                    return error(
+                        f"Roll {roll} is used more than once in the target section."
+                    )
+                used_rolls.add(key)
+                if Student.objects.filter(
+                    unit=to_unit, section=to_section, roll=roll
+                ).exists():
+                    return error(
+                        f"Roll {roll} already exists in target class/section "
+                        f"for student {stu.name}."
+                    )
+
         # Find max existing roll in to_unit (for auto/continue fallback)
         max_roll = (
             Student.objects.filter(unit=to_unit).aggregate(m=Max("roll"))["m"] or 0
@@ -1067,7 +1103,6 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
 
         # --- 6. Execute in transaction ---
         from django.db import transaction
-        from django.db.models import Max
 
         promoted = []
         skipped = []
@@ -1088,19 +1123,7 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
                 if roll_strategy == "merit":
                     to_roll = merit_rolls.get(stu.pk, max_roll + 1)
                 else:  # manual
-                    student_pk_str = str(stu.pk)
-                    if student_pk_str in manual_rolls:
-                        to_roll = manual_rolls[student_pk_str]
-                        # Validate roll is positive
-                        if to_roll < 1:
-                            return error(f"Invalid roll number for student {stu.name}: must be >= 1")
-                        # Check collision
-                        if Student.objects.filter(unit=to_unit, section=to_section, roll=to_roll).exists():
-                            return error(f"Roll {to_roll} already exists in target class/section for student {stu.name}")
-                    else:
-                        # Fallback to auto
-                        max_roll += 1
-                        to_roll = max_roll
+                    to_roll = manual_rolls[str(stu.pk)]
 
                 # Compute fee
                 if fee_handling == "new_structure":
@@ -1141,7 +1164,7 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
                 new_subjects = Subject.objects.filter(unit=to_unit)
                 if to_department:
                     new_subjects = new_subjects.filter(
-                        models.Q(department__isnull=True) | models.Q(department=to_department)
+                        Q(department__isnull=True) | Q(department=to_department)
                     )
                 else:
                     new_subjects = new_subjects.filter(department__isnull=True)
@@ -1166,7 +1189,6 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
                     promotion_date=promotion_date,
                     fee_handling=fee_handling,
                     custom_total_amount=custom_total if fee_handling == "custom" else None,
-                    notes=notes,
                     promoted_by=request.user if hasattr(request, "user") and request.user.is_authenticated else None,
                 )
 

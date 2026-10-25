@@ -296,7 +296,6 @@ class StudentPromotion(TimeStampedModel, PublicIdModel):
     custom_total_amount = models.DecimalField(
         max_digits=12, decimal_places=2, null=True, blank=True
     )
-    notes = models.TextField(blank=True)
     promoted_by = models.ForeignKey(
         "accounts.User", on_delete=models.SET_NULL, null=True, blank=True
     )
