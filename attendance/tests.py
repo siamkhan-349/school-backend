@@ -1,12 +1,16 @@
+from django.core.cache import cache
 from django.test import TestCase
+from django.utils import timezone
+from rest_framework.test import APIClient
 
 import datetime
 
 from academics.models import Unit
+from accounts.models import User
 from attendance.frontend_views import serialize_list
 from attendance.holidays import class_late_threshold, late_threshold, staff_late_threshold, staff_school_end
 from attendance.models import StudentAttendance
-from core.models import SystemConfig
+from core.models import Module, Subscription, SystemConfig
 from staff.models import Teacher
 from students.models import Student
 
@@ -169,3 +173,88 @@ class StaffPerPersonTimingTests(TestCase):
         self.set_own_times(True)
         teacher = Teacher.objects.create(name="No Own End")
         self.assertEqual(staff_school_end(teacher), "14:00")
+
+
+class RecentAttendanceFeedTests(TestCase):
+    """The dashboard feed answers "in or out?" and surfaces the newest punch.
+
+    One daily row holds both card reads, so an exit tap only updates the
+    existing row — the feed has to put that row first even though its date/id
+    did not change, and label the row with the action that just happened.
+    """
+
+    def setUp(self):
+        cache.clear()
+        Subscription.objects.all().delete()
+        Module.objects.all().delete()
+        Module.objects.create(
+            key="attendance",
+            name="Attendance",
+            category=Module.Category.ACADEMIC,
+            status=Module.Status.ACTIVE,
+        )
+        Subscription.objects.create(
+            status=Subscription.Status.ACTIVE,
+            enabled_modules=["core", "attendance"],
+        )
+        self.unit = Unit.objects.create(label="Feed Class")
+        self.first = Student.objects.create(name="First Student", unit=self.unit)
+        self.second = Student.objects.create(name="Second Student", unit=self.unit)
+        self.admin = User.objects.create_user(
+            "feed-admin", "pw", name="Feed Admin", role=User.Role.ADMIN
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(self.admin)
+
+    def make_record(self, student, day, entry=None, exit=None):
+        return StudentAttendance.objects.create(
+            student=student,
+            unit=self.unit,
+            section=student.section,
+            date=day,
+            status=StudentAttendance.Status.PRESENT,
+            entry_time=entry,
+            exit_time=exit,
+        )
+
+    def get_feed(self):
+        response = self.client.get("/attendance", {"limit": 10})
+        self.assertEqual(response.status_code, 200, response.data)
+        return response.json()["data"]
+
+    def test_latest_updated_row_is_first_and_reports_the_last_action(self):
+        older_day = self.make_record(
+            self.first,
+            datetime.date(2026, 10, 30),
+            entry=datetime.time(7, 35),
+            exit=datetime.time(12, 40),
+        )
+        newer_day = self.make_record(
+            self.second,
+            datetime.date(2026, 10, 31),
+            entry=datetime.time(7, 40),
+        )
+        # Simulate the exit tap on yesterday's row: its updated_at moves past
+        # today's row even though its date and id stayed the same.
+        StudentAttendance.objects.filter(pk=older_day.pk).update(
+            updated_at=timezone.now()
+        )
+
+        rows = self.get_feed()
+
+        self.assertEqual(rows[0]["id"], older_day.public_id)
+        self.assertEqual(rows[0]["lastAction"], "out")
+        self.assertEqual(rows[1]["id"], newer_day.public_id)
+        self.assertEqual(rows[1]["lastAction"], "in")
+
+    def test_a_row_without_a_card_punch_has_no_action(self):
+        self.make_record(
+            self.first,
+            datetime.date(2026, 10, 31),
+            entry=None,
+            exit=None,
+        )
+
+        rows = self.get_feed()
+
+        self.assertEqual(rows[0]["lastAction"], "")

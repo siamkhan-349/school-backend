@@ -12,9 +12,18 @@ from django.test import TestCase
 from rest_framework.test import APIClient
 
 from accounts.models import User
-from academics.models import Section, Subject, Unit
+from academics.models import AcademicSession, Department, Section, Subject, Unit
+from datetime import date
 from core.models import Module, Subscription
-from students.models import Guardian, Student
+from finance.models import FeeItem, Payment
+from students.models import (
+    Guardian,
+    Student,
+    StudentEnrollment,
+    StudentFee,
+    StudentPromotion,
+    StudentSubject,
+)
 
 
 class BulkStudentTestsBase(TestCase):
@@ -275,6 +284,60 @@ class BulkImportTests(BulkStudentTestsBase):
         self.assertEqual(student.guardian.name, "Jane")
         self.assertEqual(student.guardian.phone, "01700000001")
 
+    def test_a_department_is_saved_with_the_student(self):
+        department = Department.objects.create(label="Science", unit=self.unit)
+
+        response = self.client.post(
+            "/students/bulk",
+            {
+                "records": [
+                    {"name": "Asha", "roll": 1, "unitId": self.unit.public_id,
+                     "departmentId": department.public_id},
+                ]
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(Student.objects.get().department, department)
+
+    def test_a_department_from_another_class_is_refused(self):
+        other_department = Department.objects.create(label="Science", unit=self.other_unit)
+
+        response = self.client.post(
+            "/students/bulk",
+            {
+                "records": [
+                    {"name": "Asha", "roll": 1, "unitId": self.unit.public_id,
+                     "departmentId": other_department.public_id},
+                ]
+            },
+            format="json",
+        )
+
+        self.assertEqual(
+            response.data["data"]["errors"][0]["message"],
+            "Department does not belong to this class.",
+        )
+        self.assertEqual(Student.objects.count(), 0)
+
+    def test_reimport_without_a_department_keeps_the_saved_one(self):
+        """An older sheet has no Department column; it must not wipe Science."""
+        department = Department.objects.create(label="Science", unit=self.unit)
+        student = self.make_student("Asha", roll=1)
+        student.department = department
+        student.save(update_fields=["department"])
+
+        self.client.post(
+            "/students/bulk",
+            {"records": [{"name": "Asha Begum", "roll": 1, "unitId": self.unit.public_id}]},
+            format="json",
+        )
+
+        student = Student.objects.get(roll=1)
+        self.assertEqual(student.name, "Asha Begum")
+        self.assertEqual(student.department, department)
+
 
 class StudentCreateTests(BulkStudentTestsBase):
     """Creating one student keeps a guardian phone even without a name.
@@ -332,6 +395,107 @@ class StudentCreateTests(BulkStudentTestsBase):
         self.assertEqual(response.status_code, 201, response.data)
         student = Student.objects.get(name="Nadia")
         self.assertEqual(student.blood_group, "")
+
+
+class AdmissionSessionTests(BulkStudentTestsBase):
+    """The admission form's Session dropdown decides the enrollment year.
+
+    A school often backfills last year's intake after the new year has already
+    started, so the chosen session — not whatever happens to be current when
+    the request lands — is what the history row must carry.
+    """
+
+    def _session(self, label, start, end, current=False):
+        return AcademicSession.objects.create(
+            label=label,
+            start_date=start,
+            end_date=end,
+            is_current=current,
+            public_id=f"ses_{label}",
+        )
+
+    def _admit(self, **extra):
+        payload = {
+            "name": "Nadia",
+            "gender": "female",
+            "status": "active",
+            "unitId": self.unit.public_id,
+        }
+        payload.update(extra)
+        return self.client.post("/students", payload, format="json")
+
+    def test_admission_records_the_chosen_session(self):
+        old = self._session("2025", date(2025, 1, 1), date(2025, 12, 31))
+        self._session("2026", date(2026, 1, 1), date(2026, 12, 31), current=True)
+
+        response = self._admit(sessionId=old.public_id)
+
+        self.assertEqual(response.status_code, 201, response.data)
+        student = Student.objects.get(name="Nadia")
+        enrollment = StudentEnrollment.objects.get(student=student)
+        self.assertEqual(enrollment.session, old)
+        self.assertEqual(enrollment.unit, self.unit)
+        self.assertEqual(response.data["data"]["sessionId"], old.public_id)
+
+    def test_admission_without_a_session_uses_the_current_one(self):
+        current = self._session(
+            "2026", date(2026, 1, 1), date(2026, 12, 31), current=True
+        )
+
+        response = self._admit()
+
+        self.assertEqual(response.status_code, 201, response.data)
+        student = Student.objects.get(name="Nadia")
+        self.assertEqual(
+            StudentEnrollment.objects.get(student=student).session, current
+        )
+
+    def test_the_default_session_follows_todays_date_not_a_stale_flag(self):
+        """A school that forgot to flip is_current at New Year still admits
+        into the year the calendar is actually in."""
+        today = date.today()
+        running = self._session(
+            str(today.year),
+            date(today.year, 1, 1),
+            date(today.year, 12, 31),
+        )
+        self._session(
+            str(today.year + 1),
+            date(today.year + 1, 1, 1),
+            date(today.year + 1, 12, 31),
+            current=True,
+        )
+
+        response = self._admit()
+
+        self.assertEqual(response.status_code, 201, response.data)
+        student = Student.objects.get(name="Nadia")
+        self.assertEqual(
+            StudentEnrollment.objects.get(student=student).session, running
+        )
+
+    def test_an_unknown_session_is_refused_before_the_student_is_saved(self):
+        response = self._admit(sessionId="ses_missing")
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertEqual(str(response.data["errors"]["sessionId"]), "Invalid session.")
+        self.assertEqual(Student.objects.count(), 0)
+
+    def test_an_edit_keeps_the_session_chosen_at_admission(self):
+        """Editing a phone number must not move the history row to this year."""
+        old = self._session("2025", date(2025, 1, 1), date(2025, 12, 31))
+        self._session("2026", date(2026, 1, 1), date(2026, 12, 31), current=True)
+        self._admit(sessionId=old.public_id)
+        student = Student.objects.get(name="Nadia")
+
+        response = self.client.patch(
+            f"/students/{student.pk}", {"name": "Nadia Akter"}, format="json"
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        enrollment = StudentEnrollment.objects.get(student=student)
+        self.assertEqual(enrollment.session, old)
+        self.assertEqual(enrollment.status, StudentEnrollment.Status.ACTIVE)
 
 
 class StudentChargingTests(BulkStudentTestsBase):
@@ -421,6 +585,324 @@ class StudentChargingTests(BulkStudentTestsBase):
         student.refresh_from_db()
         self.assertEqual(float(student.total_amount), 15000)
         self.assertEqual(float(student.due_amount), 15000)
+
+
+class BulkPromoteTests(BulkStudentTestsBase):
+    """Promotion moves the student, records where they came from and charges
+    only the fee cards the admin ticked.
+
+    These are the invariants the promotion screen relies on: a single-student
+    link must land that student in the target class, the history must still
+    know the old section afterwards, and the fee snapshot must match the
+    preview rather than the whole target catalogue.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.to_unit = Unit.objects.create(label="Class 10", public_id="cls_10")
+        self.to_section = Section.objects.create(label="Section 1", unit=self.to_unit)
+        self.student = self.make_student("Promoted Student", roll=12)
+        self.source_subject = Subject.objects.create(
+            label="Old Subject", unit=self.unit, category="subject"
+        )
+        StudentSubject.objects.create(student=self.student, subject=self.source_subject)
+        # Old-class charge snapshot: the new-structure promotion replaces it.
+        StudentFee.objects.create(
+            student=self.student, fee_type="Old Tuition", fee_name="Old Tuition", amount=500
+        )
+
+        self.common_subject = Subject.objects.create(
+            label="English", unit=self.to_unit, category="subject"
+        )
+        self.science = Department.objects.create(label="Science", unit=self.to_unit)
+        self.science_subject = Subject.objects.create(
+            label="Physics",
+            unit=self.to_unit,
+            category="subject",
+            department=self.science,
+        )
+        self.inactive_subject = Subject.objects.create(
+            label="Retired Subject", unit=self.to_unit, category="subject", is_active=False
+        )
+        self.admission_item = Subject.objects.create(
+            label="Admission Fee",
+            unit=self.to_unit,
+            category="subject",
+            status=Subject.FeeType.ADMISSION,
+        )
+
+        self.tuition = FeeItem.objects.create(
+            unit=self.to_unit, name="Tuition", amount=1000
+        )
+        self.exam = FeeItem.objects.create(unit=self.to_unit, name="Exam", amount=200)
+
+    def _promote(self, **overrides):
+        payload = {
+            "fromUnitId": self.unit.public_id,
+            "toUnitId": self.to_unit.public_id,
+            "studentIds": [str(self.student.pk)],
+            "rollStrategy": "manual",
+            "manualRolls": {str(self.student.pk): 5},
+            "feeHandling": "new_structure",
+            "promotionDate": "2026-01-05",
+            "selectedFeeIds": [self.tuition.public_id],
+            "feeOverrides": {self.tuition.public_id: 900},
+            "sectionMap": {self.section.public_id: self.to_section.public_id},
+            "departmentMap": {},
+        }
+        payload.update(overrides)
+        return self.client.post("/students/bulk-promote", payload, format="json")
+
+    def test_promotes_and_keeps_the_old_section_in_history(self):
+        response = self._promote()
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.student.refresh_from_db()
+        self.assertEqual(self.student.unit, self.to_unit)
+        self.assertEqual(self.student.section, self.to_section)
+        self.assertEqual(self.student.roll, 5)
+        # Only the ticked fee, at the overridden amount.
+        self.assertEqual(float(self.student.total_amount), 900)
+        self.assertEqual(float(self.student.due_amount), 900)
+        self.assertEqual(float(self.student.paid_amount), 0)
+
+        history = StudentPromotion.objects.get(student=self.student)
+        self.assertEqual(history.from_unit, self.unit)
+        self.assertEqual(history.to_unit, self.to_unit)
+        # Regression: these used to be read after the student row was moved,
+        # so the audit trail claimed the target section was also the source.
+        self.assertEqual(history.from_section, self.section)
+        self.assertEqual(history.to_section, self.to_section)
+        self.assertEqual(history.from_roll, 12)
+        self.assertEqual(history.to_roll, 5)
+
+        fee_rows = list(self.student.fee_breakdown.all())
+        self.assertEqual(
+            [(row.fee_name, float(row.amount)) for row in fee_rows],
+            [("Tuition", 900)],
+        )
+        self.assertEqual(
+            set(
+                self.student.studentsubjects.values_list("subject__label", flat=True)
+            ),
+            {"English"},
+        )
+
+    def test_uses_same_named_section_when_no_mapping_is_sent(self):
+        response = self._promote(sectionMap={})
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.student.refresh_from_db()
+        self.assertEqual(self.student.section, self.to_section)
+
+    def test_maps_department_by_name_and_attaches_its_subjects(self):
+        from_dept = Department.objects.create(label="Science", unit=self.unit)
+        self.student.department = from_dept
+        self.student.save(update_fields=["department"])
+
+        response = self._promote(sectionMap={}, departmentMap={})
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.student.refresh_from_db()
+        self.assertEqual(self.student.department, self.science)
+        self.assertEqual(
+            set(
+                self.student.studentsubjects.values_list("subject__label", flat=True)
+            ),
+            {"English", "Physics"},
+        )
+        # Inactive and fee pseudo-subjects must never be attached as studies.
+        self.assertFalse(
+            self.student.studentsubjects.filter(
+                subject__in=[self.inactive_subject, self.admission_item]
+            ).exists()
+        )
+
+    def test_only_ticked_target_subjects_are_attached(self):
+        response = self._promote(
+            selectedSubjectIds=[self.common_subject.public_id]
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(
+            set(
+                self.student.studentsubjects.values_list("subject__label", flat=True)
+            ),
+            {"English"},
+        )
+
+    def test_an_explicit_empty_subject_selection_attaches_none(self):
+        response = self._promote(selectedSubjectIds=[])
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertFalse(self.student.studentsubjects.exists())
+
+    def test_a_subject_from_another_class_is_rejected_before_moving(self):
+        response = self._promote(
+            selectedSubjectIds=[self.source_subject.public_id]
+        )
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.student.refresh_from_db()
+        self.assertEqual(self.student.unit, self.unit)
+        self.assertFalse(StudentPromotion.objects.filter(student=self.student).exists())
+
+    def test_refuses_a_roll_already_used_in_the_target_section(self):
+        Student.objects.create(
+            name="Sitting There",
+            unit=self.to_unit,
+            section=self.to_section,
+            roll=5,
+        )
+
+        response = self._promote()
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.student.refresh_from_db()
+        self.assertEqual(self.student.unit, self.unit)
+        self.assertFalse(StudentPromotion.objects.filter(student=self.student).exists())
+
+    def test_teacher_cannot_promote(self):
+        teacher = User.objects.create_user(
+            "teacher", "pw", name="Teacher", role=User.Role.TEACHER
+        )
+        self.client.force_authenticate(teacher)
+
+        response = self._promote()
+
+        self.assertEqual(response.status_code, 403, response.data)
+        self.student.refresh_from_db()
+        self.assertEqual(self.student.unit, self.unit)
+
+    def test_a_bad_fee_override_is_a_400_not_a_500(self):
+        response = self._promote(feeOverrides={self.tuition.public_id: "not-a-number"})
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.student.refresh_from_db()
+        self.assertEqual(self.student.unit, self.unit)
+
+    def test_a_per_student_fee_override_wins_over_the_class_card(self):
+        """Price Details edits one student without changing the class default."""
+        other = self.make_student("Second Student", roll=13)
+
+        response = self._promote(
+            studentIds=[str(self.student.pk), str(other.pk)],
+            manualRolls={str(self.student.pk): 5, str(other.pk): 6},
+            studentFeeOverrides={str(self.student.pk): {"tuition": 700}},
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.student.refresh_from_db()
+        other.refresh_from_db()
+        # The class card override (900) still applies to everyone else.
+        self.assertEqual(float(self.student.total_amount), 700)
+        self.assertEqual(float(other.total_amount), 900)
+        self.assertEqual(
+            [(row.fee_name, float(row.amount)) for row in self.student.fee_breakdown.all()],
+            [("Tuition", 700)],
+        )
+
+    def test_charges_the_student_section_amount_not_the_common_one(self):
+        # The class catalogue has a section-specific Tuition row for the target
+        # section; selecting the common "Tuition" card must still charge that
+        # student the section's amount, not the class-common one.
+        section_tuition = FeeItem.objects.create(
+            unit=self.to_unit, section=self.to_section, name="Tuition", amount=1200
+        )
+
+        response = self._promote(feeOverrides={})
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.student.refresh_from_db()
+        self.assertEqual(float(self.student.total_amount), 1200)
+        self.assertEqual(
+            [(row.fee_name, float(row.amount)) for row in self.student.fee_breakdown.all()],
+            [("Tuition", 1200)],
+        )
+        self.assertEqual(
+            [row.fee_item for row in self.student.fee_breakdown.all()][0],
+            section_tuition,
+        )
+
+    def test_promotion_does_not_reapply_old_receipts(self):
+        from finance.models import Payment
+
+        Payment.objects.create(
+            student=self.student,
+            amount=500,
+            paid=500,
+            status=Payment.Status.PAID,
+            payment_date=date(2025, 12, 1),
+            receipt_number="OLD-RCPT",
+        )
+        self.student.refresh_from_db()
+        self.assertEqual(float(self.student.paid_amount), 500)
+
+        response = self._promote()
+        self.assertEqual(response.status_code, 200, response.data)
+        self.student.refresh_from_db()
+        self.assertEqual(float(self.student.paid_amount), 0)
+
+        Payment.objects.create(
+            student=self.student,
+            amount=900,
+            paid=900,
+            status=Payment.Status.PAID,
+            payment_date=date(2026, 1, 10),
+            receipt_number="NEW-RCPT",
+        )
+        self.student.refresh_from_db()
+        self.assertEqual(float(self.student.paid_amount), 900)
+        self.assertEqual(float(self.student.due_amount), 0)
+
+    def test_target_section_is_named_explicitly_for_a_sectionless_student(self):
+        self.student.section = None
+        self.student.save(update_fields=["section"])
+
+        response = self.client.post(
+            "/students/bulk-promote",
+            {
+                "fromUnitId": self.unit.public_id,
+                "toUnitId": self.to_unit.public_id,
+                "studentIds": [str(self.student.pk)],
+                "rollStrategy": "manual",
+                "manualRolls": {str(self.student.pk): 5},
+                "feeHandling": "new_structure",
+                "promotionDate": "2026-01-05",
+                "selectedFeeIds": [self.tuition.public_id],
+                "feeOverrides": {self.tuition.public_id: 900},
+                "sectionMap": {},
+                "departmentMap": {},
+                "targetSectionId": self.to_section.public_id,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.student.refresh_from_db()
+        self.assertEqual(self.student.section, self.to_section)
+
+    def test_merit_strategy_without_a_published_exam_does_not_crash(self):
+        response = self.client.post(
+            "/students/bulk-promote",
+            {
+                "fromUnitId": self.unit.public_id,
+                "toUnitId": self.to_unit.public_id,
+                "studentIds": [str(self.student.pk)],
+                "rollStrategy": "merit",
+                "feeHandling": "new_structure",
+                "promotionDate": "2026-01-05",
+                "selectedFeeIds": [self.tuition.public_id],
+                "feeOverrides": {self.tuition.public_id: 900},
+                "sectionMap": {self.section.public_id: self.to_section.public_id},
+                "departmentMap": {},
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.student.refresh_from_db()
+        self.assertEqual(self.student.unit, self.to_unit)
 
 
 class ParentStudentScopeTests(BulkStudentTestsBase):

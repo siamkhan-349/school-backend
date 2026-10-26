@@ -165,12 +165,15 @@ if DB_ENGINE == "sqlite":
 elif database_url:
     # Neon / Render / 12-factor PostgreSQL via DATABASE_URL
     import dj_database_url
+    # A local development server usually has no TLS; asking for sslmode=require
+    # there fails before the first query. Cloud URLs still require TLS.
+    is_local_db = "127.0.0.1" in database_url or "localhost" in database_url
     DATABASES = {
         'default': dj_database_url.config(
             default=database_url,
             conn_max_age=int(os.environ.get("DB_CONN_MAX_AGE", "600")),
             conn_health_checks=True,
-            ssl_require=True,
+            ssl_require=not is_local_db,
         )
     }
 else:

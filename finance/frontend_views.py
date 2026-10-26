@@ -632,8 +632,17 @@ class FeeCatalogView(EnvelopeMixin, APIView):
             return err
         params = alias_params(request.query_params)
         merged = str(params.get("merged") or "").lower() in ("1", "true", "yes")
+        all_scopes = str(params.get("all") or "").lower() in ("1", "true", "yes")
         related = ("unit", "department", "section")
-        if merged:
+        if all_scopes:
+            # Promotion needs every active row for the class, including the
+            # section/department overrides that a plain unscoped read hides.
+            items = list(
+                FeeItem.objects.filter(unit=unit, is_active=True)
+                .select_related(*related)
+                .order_by("name")
+            )
+        elif merged:
             by_name = {}
             scopes = [(None, None)]
             if department is not None:

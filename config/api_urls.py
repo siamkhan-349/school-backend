@@ -102,6 +102,11 @@ urlpatterns = [
         name="students-payments",
     ),
     path(
+        "students/<int:pk>/enrollments",
+        StudentViewSet.as_view({"get": "enrollments"}),
+        name="students-enrollments",
+    ),
+    path(
         "students/<int:pk>/photo",
         StudentViewSet.as_view({"post": "photo", "delete": "photo"}),
         name="students-photo",

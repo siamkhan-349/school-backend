@@ -63,6 +63,7 @@ class StudentAttendanceFrontSerializer(serializers.Serializer):
     entryTime = serializers.TimeField(source="entry_time", format="%H:%M", required=False, allow_null=True)
     exitTime = serializers.TimeField(source="exit_time", format="%H:%M", required=False, allow_null=True)
     note = serializers.SerializerMethodField()
+    lastAction = serializers.SerializerMethodField()
     createdAt = serializers.SerializerMethodField()
     updatedAt = serializers.SerializerMethodField()
 
@@ -96,6 +97,18 @@ class StudentAttendanceFrontSerializer(serializers.Serializer):
         return obj.section.label if obj.section else ""
 
     def get_note(self, obj):
+        return ""
+
+    def get_lastAction(self, obj):
+        """The latest card state for this daily row: in -> out.
+
+        One row holds both punches, so an exit time means the newest action
+        was an exit; otherwise the row is still waiting on its exit.
+        """
+        if obj.exit_time:
+            return "out"
+        if obj.entry_time:
+            return "in"
         return ""
 
     def get_createdAt(self, obj):
@@ -226,14 +239,18 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
 
     def list(self, request, *args, **kwargs):
         params = alias_params(request.query_params)
-        # Live feed contract (dashboard): latest records first, capped.
+        # Live feed contract (dashboard): latest punched records first, capped.
+        # `updated_at` moves an existing row to the top when its exit punch
+        # lands — ordering by date/id alone would leave that student buried.
         if params.get("limit") and not (params.get("date") and params.get("unitId")):
             try:
                 n = max(1, min(int(params["limit"]), 100))
             except (TypeError, ValueError):
                 n = 10
             return ok(
-                serialize_list(self.get_queryset().order_by("-date", "-id")[:n]),
+                serialize_list(
+                    self.get_queryset().order_by("-updated_at", "-date", "-id")[:n]
+                ),
                 message="Attendance retrieved",
             )
         # Marking screen contract: the whole class roster

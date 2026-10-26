@@ -11,13 +11,33 @@ from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.viewsets import ModelViewSet
 
 from accounts.models import User
-from academics.models import Section, Unit, Subject
-from core.api import (EnvelopeMixin, EnvelopePagination, as_datetime_iso, ok)
+from academics.models import AcademicSession, Department, Section, Unit, Subject
+from core.api import (
+    EnvelopeMixin,
+    EnvelopePagination,
+    as_date_iso,
+    as_datetime_iso,
+    ok,
+)
 from core.permissions import ModuleGatePermission
 from core.photos import delete_photo, photo_url, save_photo
-from core.school import alias_params, error, paginated_list, unit_session_id
+from core.school import alias_params, error, paginated_list
 
-from .models import Guardian, Student, StudentFee, StudentSubject, student_pks
+from .enrollments import (
+    enrollment_session,
+    record_promotion_enrollment,
+    sync_current_enrollment,
+    sync_enrollment_status,
+)
+from .models import (
+    Guardian,
+    Student,
+    StudentEnrollment,
+    StudentFee,
+    StudentPromotion,
+    StudentSubject,
+    student_pks,
+)
 from .permissions import IsAdminWriteOrReadOnly, IsManagementStaffOrReadOnly
 
 
@@ -71,6 +91,31 @@ def _clean_date(value):
         return datetime.date.fromisoformat(text[:10])
     except ValueError:
         raise ValueError(f"Invalid date '{text}'. Use YYYY-MM-DD.")
+
+
+def serialize_enrollment(enrollment):
+    """The class snapshot one session row carries (``None`` for no row)."""
+    if enrollment is None:
+        return None
+    session = getattr(enrollment, "session", None)
+    unit = getattr(enrollment, "unit", None)
+    section = getattr(enrollment, "section", None)
+    department = getattr(enrollment, "department", None)
+    return {
+        "id": enrollment.public_id or f"enr_{enrollment.pk}",
+        "sessionId": session.public_id if session else "",
+        "sessionLabel": session.label if session else "",
+        "classId": unit.public_id if unit else "",
+        "className": unit.label if unit else "",
+        "sectionId": section.public_id if section else None,
+        "sectionName": section.label if section else "",
+        "departmentId": department.public_id if department else None,
+        "departmentName": department.label if department else "",
+        "roll": enrollment.roll,
+        "status": enrollment.status,
+        "startDate": as_date_iso(enrollment.start_date),
+        "endDate": as_date_iso(enrollment.end_date),
+    }
 
 
 def sync_fee_breakdown(student, mapping):
@@ -217,6 +262,11 @@ class StudentFrontSerializer(serializers.Serializer):
         source="institute_name", required=False, allow_blank=True
     )
     roll = serializers.CharField(required=False, allow_blank=True)
+    # The year this admission belongs to. Write-only: the response's sessionId
+    # is read from the enrollment row, so a stale request cannot echo back.
+    sessionId = serializers.CharField(
+        required=False, allow_blank=True, write_only=True
+    )
     unitId = FkPublicIdField(fk_attr="unit", required=True)
     batchId = FkPublicIdField(fk_attr="section", required=False, allow_blank=True, allow_null=True)
     departmentId = FkPublicIdField(fk_attr="department", required=False, allow_blank=True, allow_null=True)
@@ -268,6 +318,41 @@ class StudentFrontSerializer(serializers.Serializer):
 
     def get_photoUrl(self, obj):
         return photo_url(getattr(obj, "photo", "") or "")
+
+    def _requested_session_id(self):
+        request = self.context.get("request")
+        if request is None:
+            return ""
+        return str(request.query_params.get("sessionId") or "").strip()
+
+    def _enrollment_for(self, obj):
+        """The row the caller asked for, or the student's current membership."""
+        enrollments = list(obj.enrollments.all())
+        requested = self._requested_session_id()
+        if requested:
+            return next(
+                (
+                    row
+                    for row in enrollments
+                    if getattr(row.session, "public_id", "") == requested
+                ),
+                None,
+            )
+        active = [
+            row
+            for row in enrollments
+            if row.status == StudentEnrollment.Status.ACTIVE
+        ]
+        candidates = active or enrollments
+        if not candidates:
+            return None
+        return max(
+            candidates,
+            key=lambda row: (
+                row.session.start_date or datetime.date.min,
+                row.pk or 0,
+            ),
+        )
 
     def to_representation(self, obj):
         data = super().to_representation(obj)
@@ -321,7 +406,14 @@ class StudentFrontSerializer(serializers.Serializer):
         department = getattr(obj, "department", None)
         data["departmentId"] = data.get("departmentId") or None
         data["department"] = department.label if department else ""
-        data["sessionId"] = unit_session_id(getattr(obj, "unit", None))
+        enrollment = self._enrollment_for(obj)
+        data["sessionId"] = (
+            enrollment.session.public_id if enrollment is not None else ""
+        )
+        data["sessionLabel"] = (
+            enrollment.session.label if enrollment is not None else ""
+        )
+        data["enrollment"] = serialize_enrollment(enrollment)
         return data
 
     def validate_roll(self, value):
@@ -395,6 +487,21 @@ class StudentFrontSerializer(serializers.Serializer):
         return unit, section
 
     @staticmethod
+    def _admission_session(session_id):
+        """The session named at admission, or None for the default.
+
+        A blank value keeps the old behaviour (current, then latest), so a
+        client that predates the admission-session dropdown still works.
+        """
+        text = str(session_id or "").strip()
+        if not text:
+            return None
+        session = AcademicSession.objects.filter(public_id=text).first()
+        if session is None:
+            raise serializers.ValidationError({"sessionId": "Invalid session."})
+        return session
+
+    @staticmethod
     def _department(department_id, unit):
         from academics.models import Department
 
@@ -430,6 +537,7 @@ class StudentFrontSerializer(serializers.Serializer):
             "phone2": validated_data.pop("guardianPhone2", ""),
         }
         roll = validated_data.pop("roll", None)
+        session = self._admission_session(validated_data.pop("sessionId", ""))
         unit, section = self._unit_section(unit_id, section_id)
         obj = Student.objects.create(
             unit=unit,
@@ -449,10 +557,15 @@ class StudentFrontSerializer(serializers.Serializer):
         sync_student_subjects(obj, subjects, unit)
         sync_fee_breakdown(obj, fee_breakdown)
         obj.recalculate_fees()
+        sync_current_enrollment(obj, session=session)
         return obj
 
     def update(self, obj, validated_data):
         old_card = (obj.card_id or "").strip()
+        # Session is fixed at admission: an edit changes the live class, not
+        # the year that class belongs to. Drop the key so it cannot land on
+        # the model as a junk attribute.
+        validated_data.pop("sessionId", None)
         unit_id = validated_data.pop("unitId", None)
         section_id = validated_data.pop("batchId", None)
         department_id = validated_data.pop("departmentId", None)
@@ -506,6 +619,7 @@ class StudentFrontSerializer(serializers.Serializer):
             obj.recalculate_fees()
         if fee_breakdown is not None:
             sync_fee_breakdown(obj, fee_breakdown)
+        sync_current_enrollment(obj)
         return obj
 
 
@@ -519,14 +633,26 @@ def apply_student_filters(qs, params):
             | Q(card_id__icontains=search)
         )
     unit_id = params.get("unitId")
-    if unit_id:
-        qs = qs.filter(unit__public_id=unit_id)
     section_id = params.get("batchId")
-    if section_id:
-        qs = qs.filter(section__public_id=section_id)
     department_id = params.get("departmentId")
-    if department_id:
-        qs = qs.filter(department__public_id=department_id)
+    session_id = str(params.get("sessionId") or "").strip()
+    if session_id:
+        # Historical view: the class/section/department filters must apply to
+        # the enrollment for that session, not to the student's current class.
+        qs = qs.filter(enrollments__session__public_id=session_id)
+        if unit_id:
+            qs = qs.filter(enrollments__unit__public_id=unit_id)
+        if section_id:
+            qs = qs.filter(enrollments__section__public_id=section_id)
+        if department_id:
+            qs = qs.filter(enrollments__department__public_id=department_id)
+    else:
+        if unit_id:
+            qs = qs.filter(unit__public_id=unit_id)
+        if section_id:
+            qs = qs.filter(section__public_id=section_id)
+        if department_id:
+            qs = qs.filter(department__public_id=department_id)
     if params.get("gender"):
         qs = qs.filter(gender=params["gender"])
     if params.get("status"):
@@ -545,7 +671,14 @@ def apply_student_filters(qs, params):
 class StudentViewSet(EnvelopeMixin, ModelViewSet):
     queryset = (
         Student.objects.select_related("unit", "section", "department", "guardian")
-        .prefetch_related("studentsubjects__subject", "fee_breakdown__fee_item")
+        .prefetch_related(
+            "studentsubjects__subject",
+            "fee_breakdown__fee_item",
+            "enrollments__session",
+            "enrollments__unit",
+            "enrollments__section",
+            "enrollments__department",
+        )
         .order_by("unit__label", "section__label", "roll")
     )
     serializer_class = StudentFrontSerializer
@@ -560,8 +693,11 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
 
     def get_permissions(self):
         # Deletes are admin-only (the UI hides the button from the accountant);
-        # adds/edits are the accountant's daily work.
-        if self.action == "destroy":
+        # adds/edits are the accountant's daily work. Promotion moves a whole
+        # class into the next year and rewrites fees, so it is admin-only too —
+        # the frontend route already asks for admin.students.promote, and the
+        # API must not be the weaker lock.
+        if self.action in ("destroy", "bulk_promote"):
             return [IsAdminWriteOrReadOnly(), ModuleGatePermission()]
         if self.action in ("create", "update", "photo", "bulk", "bulk_status"):
             return [IsManagementStaffOrReadOnly(), ModuleGatePermission()]
@@ -707,6 +843,21 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
         rows = Payment.objects.filter(student=student).select_related("payment_method").order_by("-payment_date")
         return ok(PaymentFrontSerializer(rows, many=True).data, message="Payments fetched")
 
+    @action(detail=True, methods=["get"], url_path="enrollments")
+    def enrollments(self, request, pk=None):
+        """Every session this student was enrolled in, newest first."""
+        student = self.get_object()
+        rows = (
+            student.enrollments.select_related(
+                "session", "unit", "section", "department"
+            )
+            .order_by("-session__start_date", "-pk")
+        )
+        return ok(
+            [serialize_enrollment(row) for row in rows],
+            message="Enrollments fetched",
+        )
+
     def bulk(self, request):
         """Create or update many students from one import.
 
@@ -729,6 +880,7 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
                 if not name:
                     raise ValueError("Student name is required.")
                 unit, section = self._bulk_unit_section(row)
+                department_given, department = self._bulk_department(row, unit)
                 roll = _clean_roll(row.get("roll"))
                 student = None
                 if roll is not None:
@@ -743,6 +895,11 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
                 else:
                     student.name = name
                     student.section = section
+                # Only touch the department when the sheet carries a Department
+                # column: a re-import of an older sheet without one must not wipe
+                # Science/Arts off every student.
+                if department_given:
+                    student.department = department
                 status = str(row.get("status") or "").strip().lower()
                 # Spreadsheets speak 1/0: map them to words first, so a row
                 # marked 0 actually arrives inactive instead of silently
@@ -798,6 +955,7 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
                         if value:
                             setattr(guardian, field, value)
                     guardian.save()
+                sync_current_enrollment(student)
                 (created if is_new else updated).append(
                     StudentFrontSerializer(student).data
                 )
@@ -827,6 +985,28 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
             if section and section.unit_id != unit.id:
                 raise ValueError("Section does not belong to this class.")
         return unit, section
+
+    @staticmethod
+    def _bulk_department(row, unit):
+        """(was a department named?, that Department or None).
+
+        A blank Department cell means "no department"; a row that never mentions
+        the column leaves an existing department alone, so re-importing an older
+        sheet cannot strip Science/Arts off every student.
+        """
+        if "departmentId" not in row and "department_id" not in row:
+            return False, None
+        public_id = str(
+            row.get("departmentId") or row.get("department_id") or ""
+        ).strip()
+        if not public_id:
+            return True, None
+        department = Department.objects.filter(
+            unit=unit, public_id=public_id
+        ).first()
+        if department is None:
+            raise ValueError("Department does not belong to this class.")
+        return True, department
 
     @action(detail=False, methods=["post"])
     def bulk_status(self, request):
@@ -859,6 +1039,8 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
             student.status = new_status
         if changed:
             Student.objects.bulk_update(changed, ["status"])
+            for student in changed:
+                sync_enrollment_status(student)
         return ok(
             {
                 "updated": len(changed),
@@ -950,9 +1132,9 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
 
         Validates, assigns new rolls, applies fee structure, records history.
         """
-        from academics.models import Unit, Section, Department
+        from academics.models import Department
         from finance.cycle import catalog_for_student
-        from users.models import User
+        from finance.models import FeeItem
 
         # --- 1. Parse & validate input ---
         from_unit = Unit.objects.filter(
@@ -977,6 +1159,13 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
         dept_map = {
             str(k).strip(): str(v).strip() for k, v in dept_map.items() if str(k).strip() and str(v).strip()
         }
+        # Single-student promotions may name the target scope outright. This
+        # also covers a student who has no current section/department: there is
+        # no source id to key a map entry on.
+        target_section_id = str(request.data.get("targetSectionId") or "").strip()
+        target_department_id = str(
+            request.data.get("targetDepartmentId") or ""
+        ).strip()
 
         # Student filter
         student_ids = request.data.get("studentIds") or []
@@ -1027,16 +1216,94 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
         # Validate date format
         try:
             from datetime import date as _date
-            _date.fromisoformat(promotion_date)
+            promotion_date_obj = _date.fromisoformat(promotion_date)
         except ValueError:
             return error("promotionDate must be YYYY-MM-DD.")
 
-        # Fee overrides (for manual amount adjustment in new_structure mode)
-        fee_overrides = request.data.get("feeOverrides") or {}
-        if not isinstance(fee_overrides, dict):
-            fee_overrides = {}
-        # Normalize keys to strings, values to floats
-        fee_overrides = {str(k).strip(): float(v) for k, v in fee_overrides.items() if str(k).strip() and v is not None}
+        # The target session is where the new class membership is recorded.
+        # A missing key keeps older clients working: use the current session
+        # (or the latest one during the is_current transition).
+        target_session = None
+        target_session_id = str(
+            request.data.get("targetSessionId")
+            or request.data.get("sessionId")
+            or ""
+        ).strip()
+        if target_session_id:
+            target_session = AcademicSession.objects.filter(
+                public_id=target_session_id
+            ).first()
+            if target_session is None:
+                return error("Target session not found.")
+        else:
+            target_session = enrollment_session()
+
+        # Fee overrides (for manual amount adjustment in new_structure mode).
+        # A malformed value is a caller error, not a reason to 500 the whole
+        # promotion: report which amount could not be read.
+        raw_overrides = request.data.get("feeOverrides") or {}
+        if not isinstance(raw_overrides, dict):
+            raw_overrides = {}
+        fee_overrides = {}
+        for key, value in raw_overrides.items():
+            key = str(key).strip()
+            if not key or value is None:
+                continue
+            try:
+                amount = float(value)
+            except (TypeError, ValueError):
+                return error(f"Fee override for {key} must be a number.")
+            if amount < 0:
+                return error("Fee overrides cannot be negative.")
+            fee_overrides[key] = amount
+
+        # Per-student amounts: {studentId: {fee name: amount}}. The promotion
+        # screen edits a single student's line without touching the class
+        # default, so these win over both the card and the scope amount.
+        raw_student_overrides = request.data.get("studentFeeOverrides") or {}
+        if not isinstance(raw_student_overrides, dict):
+            raw_student_overrides = {}
+        student_fee_overrides = {}
+        for student_key, rows in raw_student_overrides.items():
+            student_key = str(student_key).strip()
+            if not student_key or not isinstance(rows, dict):
+                continue
+            clean_rows = {}
+            for name, value in rows.items():
+                name_key = str(name or "").strip().lower()
+                if not name_key or value is None:
+                    continue
+                try:
+                    amount = float(value)
+                except (TypeError, ValueError):
+                    return error(
+                        f"Fee override for {name_key} must be a number."
+                    )
+                if amount < 0:
+                    return error("Fee overrides cannot be negative.")
+                clean_rows[name_key] = amount
+            if clean_rows:
+                student_fee_overrides[student_key] = clean_rows
+
+        # Which fee cards the admin actually ticked. An empty list means "none"
+        # and must charge 0; a missing key means an older client that sends no
+        # selection, so the whole class catalogue is used.
+        raw_selected = request.data.get("selectedFeeIds")
+        selected_fee_ids = None
+        if isinstance(raw_selected, list):
+            selected_fee_ids = {
+                str(item).strip() for item in raw_selected if str(item).strip()
+            }
+
+        # Which target-class subjects the admin ticked. Same contract as the
+        # fees: missing = older client, keep every eligible subject; empty =
+        # the admin unticked all, attach none.
+        raw_subjects = request.data.get("selectedSubjectIds")
+        selected_subject_ids = None
+        if isinstance(raw_subjects, list):
+            selected_subject_ids = {
+                str(item).strip() for item in raw_subjects if str(item).strip()
+            }
 
         # --- 2. Build target student queryset ---
         base_qs = Student.objects.filter(unit=from_unit).select_related("section", "department")
@@ -1048,25 +1315,86 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
             return error("No students found to promote.")
 
         # --- 3. Pre-checks ---
-        # Fee validation: if new_structure, to_unit must have a fee catalog
-        if fee_handling == "new_structure":
-            catalog = catalog_for_student(to_unit.id)
-            if not catalog:
-                return error(f"Class {to_unit.label} has no fee structure defined. Configure fees first.")
+        # Fee validation: if new_structure is using the whole catalogue (an
+        # older client that does not send selectedFeeIds), the target class
+        # must have at least one active fee. When the caller sends a selection,
+        # the selection itself is validated below.
+        if (
+            fee_handling == "new_structure"
+            and selected_fee_ids is None
+            and not FeeItem.objects.filter(unit=to_unit, is_active=True).exists()
+        ):
+            return error(
+                f"Class {to_unit.label} has no fee structure defined. Configure fees first."
+            )
+        # A ticked subject must actually exist in the target class. Validate
+        # before any student is moved so a stale picker cannot half-promote.
+        if selected_subject_ids is not None and selected_subject_ids:
+            if not Subject.objects.filter(
+                unit=to_unit,
+                public_id__in=selected_subject_ids,
+                is_active=True,
+                category="subject",
+                status=Subject.FeeType.SUBJECT,
+            ).exists():
+                return error(
+                    "None of the selected subjects exist in the target class."
+                )
         # Check for students with unpaid dues (optional warning, not blocking)
         # Could add a warning flag if needed.
 
         # --- 4. Resolve section/department mappings ---
-        to_sections = {s.public_id: s for s in Section.objects.filter(unit=to_unit)}
-        to_depts = {d.public_id: d for d in Department.objects.filter(unit=to_unit)}
+        to_section_list = list(Section.objects.filter(unit=to_unit))
+        to_sections = {s.public_id: s for s in to_section_list}
+        to_dept_list = list(Department.objects.filter(unit=to_unit))
+        to_depts = {d.public_id: d for d in to_dept_list}
+        if target_section_id and target_section_id not in to_sections:
+            return error("Target section does not belong to the target class.")
+        if target_department_id and target_department_id not in to_depts:
+            return error("Target department does not belong to the target class.")
+        # A section belongs to exactly one class, so matching source and target
+        # by public id can never work. "Same section" means the same label
+        # (Section A in Class 9 -> Section A in Class 10); if the target class
+        # has no such label, its first section is the documented default.
+        sections_by_label = {s.label.strip().lower(): s for s in to_section_list}
+        depts_by_label = {d.label.strip().lower(): d for d in to_dept_list}
+        from_sections = {s.public_id: s for s in from_unit.sections.all()}
+        from_depts = {d.public_id: d for d in from_unit.departments.all()}
+        default_section = (
+            to_sections.get(target_section_id) if target_section_id else None
+        )
+        if default_section is None and to_section_list:
+            default_section = to_section_list[0]
+        default_department = (
+            to_depts.get(target_department_id) if target_department_id else None
+        )
 
-        # Build mapping for each student
-        # Default: same section label if exists, else None
-        default_section = None
-        if from_unit.sections.exists():
-            default_section = to_sections.get(
-                next((s.public_id for s in from_unit.sections.all() if s.public_id in to_sections), None)
-            )
+        # Resolve each student's target scope once, so the roll pre-check and
+        # the write loop cannot disagree about where a student is going.
+        resolved_sections = {}
+        resolved_departments = {}
+        for stu in targets:
+            from_sec_id = stu.section.public_id if stu.section_id else None
+            to_sec_id = section_map.get(from_sec_id) if from_sec_id else None
+            to_section = to_sections.get(to_sec_id) if to_sec_id else None
+            if to_section is None and from_sec_id:
+                source_section = from_sections.get(from_sec_id)
+                if source_section:
+                    to_section = sections_by_label.get(
+                        source_section.label.strip().lower()
+                    )
+            resolved_sections[stu.pk] = to_section or default_section
+
+            from_dept_id = stu.department.public_id if stu.department_id else None
+            to_dept_id = dept_map.get(from_dept_id) if from_dept_id else None
+            to_department = to_depts.get(to_dept_id) if to_dept_id else None
+            if to_department is None and from_dept_id:
+                source_dept = from_depts.get(from_dept_id)
+                if source_dept:
+                    to_department = depts_by_label.get(
+                        source_dept.label.strip().lower()
+                    )
+            resolved_departments[stu.pk] = to_department or default_department
 
         # --- 5. Roll assignment ---
         # Pre-calculate merit rolls if needed
@@ -1086,9 +1414,7 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
                 roll = manual_rolls.get(str(stu.pk))
                 if not roll:
                     return error(f"Enter a new roll number for {stu.name}.")
-                from_sec_id = stu.section.public_id if stu.section_id else None
-                to_sec_id = section_map.get(from_sec_id) if from_sec_id else None
-                to_section = to_sections.get(to_sec_id) if to_sec_id else default_section
+                to_section = resolved_sections[stu.pk]
                 key = (to_section.pk if to_section else None, roll)
                 if key in used_rolls:
                     return error(
@@ -1108,6 +1434,39 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
             Student.objects.filter(unit=to_unit).aggregate(m=Max("roll"))["m"] or 0
         )
 
+        # The fee cards the admin ticked are the contract: charge exactly those
+        # fee names, at each student's own section/department amount. A legacy
+        # caller that sends no selectedFeeIds keeps the whole-catalogue
+        # behaviour. A blank fee id can never name a real row, so a selection
+        # that resolves to nothing is reported before any student is moved.
+        selected_fee_items = []
+        selected_fee_names = set()
+        name_overrides = {}
+        if fee_handling == "new_structure" and selected_fee_ids is not None:
+            selected_fee_items = (
+                list(
+                    FeeItem.objects.filter(
+                        unit=to_unit,
+                        public_id__in=selected_fee_ids,
+                        is_active=True,
+                    )
+                )
+                if selected_fee_ids
+                else []
+            )
+            if selected_fee_ids and not selected_fee_items:
+                return error("None of the selected fees exist in the target class.")
+            selected_fee_names = {
+                item.name.strip().lower() for item in selected_fee_items
+            }
+            # A card is a fee NAME, not one scope row. When the admin edits the
+            # common "Monthly Fee" card, the same amount applies to every
+            # student whose section/department overrides that name.
+            for item in selected_fee_items:
+                override = fee_overrides.get(item.public_id)
+                if override is not None:
+                    name_overrides[item.name.strip().lower()] = override
+
         # --- 6. Execute in transaction ---
         from django.db import transaction
 
@@ -1116,46 +1475,90 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
 
         with transaction.atomic():
             for stu in targets:
-                # Resolve target section
-                from_sec_id = stu.section.public_id if stu.section_id else None
-                to_sec_id = section_map.get(from_sec_id) if from_sec_id else None
-                to_section = to_sections.get(to_sec_id) if to_sec_id else default_section
-
-                # Resolve target department
-                from_dept_id = stu.department.public_id if stu.department_id else None
-                to_dept_id = dept_map.get(from_dept_id) if from_dept_id else None
-                to_department = to_depts.get(to_dept_id) if to_dept_id else None
+                to_section = resolved_sections[stu.pk]
+                to_department = resolved_departments[stu.pk]
 
                 # Assign roll
                 if roll_strategy == "merit":
-                    to_roll = merit_rolls.get(stu.pk, max_roll + 1)
-                else:  # manual
+                    to_roll = merit_rolls.get(stu.pk) if merit_rolls else None
+                    if to_roll is None:
+                        max_roll += 1
+                        to_roll = max_roll
+                elif roll_strategy == "manual":
                     to_roll = manual_rolls[str(stu.pk)]
+                else:  # auto fallback when merit has no published exam
+                    max_roll += 1
+                    to_roll = max_roll
 
-                # Compute fee
+                # Compute fee. The history below needs the old section/roll,
+                # so capture them before the student row is moved.
+                from_roll = stu.roll
+                from_section = stu.section if stu.section_id else None
+                from_department = stu.department if stu.department_id else None
+
                 if fee_handling == "new_structure":
-                    catalog = catalog_for_student(to_unit.id)
-                    total = 0.0
-                    for item in catalog:
-                        item_id = str(item.get("id") or "")
-                        amount = float(item.get("amount") or 0)
-                        # Use override if provided
-                        if item_id in fee_overrides:
-                            amount = fee_overrides[item_id]
-                        total += amount
-                    paid = 0
+                    # The target scope decides the amount: a section can
+                    # override the common "Monthly Fee", and a department can
+                    # add Laboratory/Practical fees. Filtering the student's
+                    # own catalogue by the ticked names keeps the preview,
+                    # the snapshot and the recurring cycle on the same rows.
+                    scoped_catalog = catalog_for_student(
+                        to_unit, to_department, to_section
+                    )
+                    if selected_fee_ids is None:
+                        fee_items = scoped_catalog
+                    elif selected_fee_ids:
+                        fee_items = [
+                            item
+                            for item in scoped_catalog
+                            if item.name.strip().lower() in selected_fee_names
+                        ]
+                    else:
+                        fee_items = []
+                    total = Decimal("0")
+                    fee_rows = []
+                    personal_overrides = student_fee_overrides.get(str(stu.pk), {})
+                    for item in fee_items:
+                        name_key = item.name.strip().lower()
+                        amount = personal_overrides.get(name_key)
+                        if amount is None:
+                            amount = fee_overrides.get(item.public_id)
+                        if amount is None:
+                            amount = name_overrides.get(name_key)
+                        value = Decimal(str(amount if amount is not None else (item.amount or 0)))
+                        if value < 0:
+                            value = Decimal("0")
+                        total += value
+                        if value > 0:
+                            fee_rows.append(
+                                StudentFee(
+                                    student=stu,
+                                    fee_type=item.name,
+                                    fee_name=item.name,
+                                    fee_item=item,
+                                    amount=value,
+                                    due_for=None,
+                                    source=StudentFee.Source.ADMISSION,
+                                )
+                            )
+                    paid = Decimal("0")
                     due = total
+                    # Replace only the class-fee snapshot. ExtraFee rows are
+                    # ad-hoc charges for this student and survive promotion.
+                    StudentFee.objects.filter(
+                        student=stu, extra_fee__isnull=True
+                    ).delete()
+                    StudentFee.objects.bulk_create(fee_rows)
                 elif fee_handling == "carry_forward":
-                    total = float(stu.total_amount or 0)
-                    paid = float(stu.paid_amount or 0)
-                    due = float(stu.due_amount or 0)
+                    total = Decimal(str(stu.total_amount or 0))
+                    paid = Decimal(str(stu.paid_amount or 0))
+                    due = Decimal(str(stu.due_amount or 0))
                 else:  # custom
-                    total = float(custom_total)
-                    paid = 0
+                    total = Decimal(str(custom_total))
+                    paid = Decimal("0")
                     due = total
 
                 # Update student
-                from_roll = stu.roll
                 stu.unit = to_unit
                 stu.section = to_section
                 stu.department = to_department
@@ -1166,15 +1569,28 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
                 # Subject M2M will be rebuilt from new class subjects below
                 stu.save(update_fields=["unit", "section", "department", "roll", "total_amount", "paid_amount", "due_amount"])
 
-                # Reassign subjects: new class's common + dept subjects
-                from academics.models import Subject
-                new_subjects = Subject.objects.filter(unit=to_unit)
+                # Reassign subjects: new class's common + dept subjects. The
+                # subject picker only ever offers active, real subjects, so the
+                # promotion must not attach inactive rows or fee pseudo-items.
+                # An explicit selection narrows this to the ticked target-class
+                # subjects; each student still gets only the common rows and
+                # their own department's rows.
+                new_subjects = Subject.objects.filter(
+                    unit=to_unit,
+                    is_active=True,
+                    category="subject",
+                    status=Subject.FeeType.SUBJECT,
+                )
                 if to_department:
                     new_subjects = new_subjects.filter(
                         Q(department__isnull=True) | Q(department=to_department)
                     )
                 else:
                     new_subjects = new_subjects.filter(department__isnull=True)
+                if selected_subject_ids is not None:
+                    new_subjects = new_subjects.filter(
+                        public_id__in=selected_subject_ids
+                    )
 
                 StudentSubject.objects.filter(student=stu).delete()
                 StudentSubject.objects.bulk_create(
@@ -1182,14 +1598,18 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
                     ignore_conflicts=True,
                 )
 
+                # Close the source session's membership and open the target
+                # one. The student row above already carries the new class.
+                record_promotion_enrollment(stu, target_session, promotion_date_obj)
+
                 # Record promotion history
                 StudentPromotion.objects.create(
                     student=stu,
                     from_unit=from_unit,
                     to_unit=to_unit,
-                    from_section=stu.section if stu.section_id else None,
+                    from_section=from_section,
                     to_section=to_section,
-                    from_department=stu.department if stu.department_id else None,
+                    from_department=from_department,
                     to_department=to_department,
                     from_roll=from_roll,
                     to_roll=to_roll,

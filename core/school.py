@@ -85,11 +85,17 @@ def grade_from_marks(marks, full_marks=100):
 def paginated_list(view, queryset, serializer_class, message="Success"):
     """``{items, pagination}`` list for the school frontend contract."""
     page = view.paginate_queryset(queryset)
+    context = {"request": getattr(view, "request", None)}
     if page is not None:
-        return view.get_paginated_response(serializer_class(page, many=True).data)
+        return view.get_paginated_response(
+            serializer_class(page, many=True, context=context).data
+        )
     from core.api import ok
 
-    return ok(serializer_class(queryset, many=True).data, message=message)
+    return ok(
+        serializer_class(queryset, many=True, context=context).data,
+        message=message,
+    )
 
 
 def error(message, status=400):

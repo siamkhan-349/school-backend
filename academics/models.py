@@ -1,23 +1,53 @@
 from django.db import models
+from django.db.models import Q
 from django.db.models.functions import Coalesce
 
 from core.models import PublicIdModel, StatusModel, TimeStampedModel
 
 
 class AcademicSession(TimeStampedModel, PublicIdModel):
-    """School year a class belongs to (e.g. "2026"). Coaching had no sessions."""
+    """School year a class belongs to (e.g. "2026").
+
+    A class is still defined once for every session, but a student's class
+    membership is recorded per session in ``students.StudentEnrollment``.
+    ``is_current`` says which year new admissions and the current roster
+    belong to; old sessions keep their enrollment rows as history.
+    """
 
     object_prefix = "ses"
 
     label = models.CharField(max_length=255, unique=True)
     start_date = models.DateField(null=True, blank=True)
     end_date = models.DateField(null=True, blank=True)
+    is_current = models.BooleanField(default=False, db_index=True)
 
     class Meta:
-        ordering = ("-start_date", "label")
+        ordering = ("-is_current", "-start_date", "label")
+        constraints = [
+            models.UniqueConstraint(
+                fields=("is_current",),
+                condition=Q(is_current=True),
+                name="unique_current_academic_session",
+            )
+        ]
 
     def __str__(self):
         return self.label
+
+
+def current_academic_session():
+    """The session new admissions should be recorded in, if one is set."""
+    return AcademicSession.objects.filter(is_current=True).first()
+
+
+def latest_academic_session():
+    """Most recent dated session, then the newest row for undated data."""
+    return (
+        AcademicSession.objects.filter(start_date__isnull=False)
+        .order_by("-start_date", "-pk")
+        .first()
+        or AcademicSession.objects.order_by("-pk").first()
+    )
 
 
 class Unit(TimeStampedModel):

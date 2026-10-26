@@ -3,7 +3,7 @@
 from datetime import datetime
 
 from django.db import IntegrityError, transaction
-from django.db.models import F, Q
+from django.db.models import Count, F, Q
 from rest_framework import serializers
 from rest_framework.response import Response
 from rest_framework.status import HTTP_400_BAD_REQUEST
@@ -621,11 +621,16 @@ def serialize_subject(subject):
 def serialize_session(session):
     from core.api import as_date_iso
 
+    student_count = getattr(session, "student_count", None)
+    if student_count is None:
+        student_count = session.enrollments.count()
     return {
         "id": session.public_id or f"ses_{session.pk}",
         "label": session.label,
         "startDate": as_date_iso(session.start_date),
         "endDate": as_date_iso(session.end_date),
+        "isCurrent": bool(session.is_current),
+        "studentCount": student_count,
     }
 
 
@@ -923,12 +928,19 @@ class MetaSectionsView(EnvelopeMixin, APIView):
 class MetaSessionsView(EnvelopeMixin, APIView):
     permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
 
+    @staticmethod
+    def _truthy(value):
+        return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
     def get(self, request, public_id=None):
         if public_id is not None:
             # The detail URL carries put/delete/post only (never GET).
             return self.http_method_not_allowed(request)
+        sessions = AcademicSession.objects.annotate(
+            student_count=Count("enrollments")
+        )
         return ok(
-            [serialize_session(s) for s in AcademicSession.objects.all()],
+            [serialize_session(s) for s in sessions],
             message="Sessions retrieved",
         )
 
@@ -939,11 +951,22 @@ class MetaSessionsView(EnvelopeMixin, APIView):
             return error("Session label is required.")
         if AcademicSession.objects.filter(label=label).exists():
             return error("This session already exists.")
-        session = AcademicSession.objects.create(
-            label=label,
-            start_date=payload.get("startDate") or None,
-            end_date=payload.get("endDate") or None,
-        )
+        make_current = self._truthy(payload.get("isCurrent"))
+        if not make_current and not AcademicSession.objects.filter(
+            is_current=True
+        ).exists():
+            # The first session is the current one by default; otherwise a
+            # fresh install would admit students without any history row.
+            make_current = True
+        with transaction.atomic():
+            if make_current:
+                AcademicSession.objects.update(is_current=False)
+            session = AcademicSession.objects.create(
+                label=label,
+                start_date=payload.get("startDate") or None,
+                end_date=payload.get("endDate") or None,
+                is_current=make_current,
+            )
         return ok(serialize_session(session), message="Session created", status=201)
 
     def put(self, request, public_id=None):
@@ -951,26 +974,38 @@ class MetaSessionsView(EnvelopeMixin, APIView):
         if not session:
             return error("Session not found.", status=404)
         payload = request.data if isinstance(request.data, dict) else dict(request.data)
-        if "label" in payload:
-            label = str(payload["label"] or "").strip()
-            if not label:
-                return error("Session label is required.")
-            if AcademicSession.objects.filter(label=label).exclude(pk=session.pk).exists():
-                return error("This session already exists.")
-            session.label = label
-        if "startDate" in payload:
-            session.start_date = payload["startDate"] or None
-        if "endDate" in payload:
-            session.end_date = payload["endDate"] or None
-        session.save()
+        with transaction.atomic():
+            if "label" in payload:
+                label = str(payload["label"] or "").strip()
+                if not label:
+                    return error("Session label is required.")
+                if AcademicSession.objects.filter(label=label).exclude(pk=session.pk).exists():
+                    return error("This session already exists.")
+                session.label = label
+            if "startDate" in payload:
+                session.start_date = payload["startDate"] or None
+            if "endDate" in payload:
+                session.end_date = payload["endDate"] or None
+            if "isCurrent" in payload:
+                make_current = self._truthy(payload.get("isCurrent"))
+                if make_current:
+                    AcademicSession.objects.exclude(pk=session.pk).update(
+                        is_current=False
+                    )
+                session.is_current = make_current
+            session.save()
         return ok(serialize_session(session), message="Session updated")
 
     def delete(self, request, public_id=None):
         session = AcademicSession.objects.filter(public_id=public_id).first()
         if not session:
             return error("Session not found.", status=404)
-        # Sessions are plain year records now — classes no longer hang off
-        # them, so there is nothing that blocks a delete.
+        if session.enrollments.exists():
+            return error(
+                "This session has student enrollment history and cannot be deleted."
+            )
+        # Classes no longer hang off sessions, so an unused year record is safe
+        # to remove. A session with any enrollment row is history and stays.
         session.delete()
         return ok(None, message="Session removed")
 

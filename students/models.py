@@ -140,9 +140,22 @@ class Student(TimeStampedModel, StatusModel):
         # School semantics: the total is set at admission and kept as stored.
         # What is paid accumulates from every live receipt (paid + partial),
         # mirroring the frontend ledger: due = total - paid.
-        paid = Payment.objects.filter(
+        receipts = Payment.objects.filter(
             student=self, status__in=[Payment.Status.PAID, Payment.Status.PARTIAL]
-        ).aggregate(s=Sum("paid"))["s"] or 0
+        )
+        # A new-structure/custom promotion starts a fresh balance: the old
+        # receipts belong to the previous class and must not be counted
+        # against the new total when the next receipt is saved. The latest
+        # reset is the baseline even if a later promotion carried its balance
+        # forward.
+        reset = (
+            self.promotions.filter(fee_handling__in=["new_structure", "custom"])
+            .order_by("-promotion_date", "-id")
+            .first()
+        )
+        if reset is not None and reset.promotion_date is not None:
+            receipts = receipts.filter(payment_date__gte=reset.promotion_date)
+        paid = receipts.aggregate(s=Sum("paid"))["s"] or 0
         self.paid_amount = paid
         self.due_amount = (self.total_amount or 0) - self.paid_amount
         self.save(update_fields=["paid_amount", "due_amount"])
@@ -309,3 +322,79 @@ class StudentPromotion(TimeStampedModel, PublicIdModel):
 
     def __str__(self):
         return f"{self.student.name}: {self.from_unit} → {self.to_unit} ({self.promotion_date})"
+
+
+class StudentEnrollment(TimeStampedModel, PublicIdModel):
+    """One student's class membership in one academic session.
+
+    The ``Student`` row always holds the student's *current* class, which is
+    what admission, fees and attendance use day to day. This row is the
+    historical snapshot: promoting a student closes the old session's row and
+    opens the target session's row, so "who was in Class 7 in 2024?" can still
+    be answered after the student has moved to Class 8.
+
+    Classes are global (``Unit`` is not duplicated per session); only the
+    membership is per session. A student has at most one enrollment per
+    session.
+    """
+
+    object_prefix = "enr"
+
+    class Status(models.TextChoices):
+        ACTIVE = "active", "Active"
+        COMPLETED = "completed", "Completed"
+        LEFT = "left", "Left"
+
+    student = models.ForeignKey(
+        Student, on_delete=models.CASCADE, related_name="enrollments", db_index=True
+    )
+    session = models.ForeignKey(
+        "academics.AcademicSession",
+        on_delete=models.PROTECT,
+        related_name="enrollments",
+        db_index=True,
+    )
+    unit = models.ForeignKey(
+        "academics.Unit",
+        on_delete=models.PROTECT,
+        related_name="enrollments",
+        db_index=True,
+    )
+    section = models.ForeignKey(
+        "academics.Section",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="enrollments",
+        db_index=True,
+    )
+    department = models.ForeignKey(
+        "academics.Department",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="enrollments",
+        db_index=True,
+    )
+    roll = models.PositiveIntegerField(null=True, blank=True)
+    status = models.CharField(
+        max_length=20, choices=Status.choices, default=Status.ACTIVE, db_index=True
+    )
+    start_date = models.DateField(null=True, blank=True)
+    end_date = models.DateField(null=True, blank=True)
+
+    class Meta:
+        ordering = ("-session__start_date", "-pk")
+        constraints = [
+            models.UniqueConstraint(
+                fields=("student", "session"),
+                name="unique_student_enrollment_session",
+            )
+        ]
+        indexes = [
+            models.Index(fields=("session", "unit"), name="idx_enrollment_session_unit"),
+            models.Index(fields=("student", "status"), name="idx_enrollment_student_status"),
+        ]
+
+    def __str__(self):
+        return f"{self.student.name} — {self.session.label} — {self.unit.label}"
