@@ -338,6 +338,49 @@ class BulkImportTests(BulkStudentTestsBase):
         self.assertEqual(student.name, "Asha Begum")
         self.assertEqual(student.department, department)
 
+    def test_bulk_rows_record_the_named_session(self):
+        """An imported row pins its class membership to the sheet's session."""
+        old = AcademicSession.objects.create(
+            label="2025",
+            start_date=date(2025, 1, 1),
+            end_date=date(2025, 12, 31),
+            public_id="ses_2025",
+        )
+
+        response = self.client.post(
+            "/students/bulk",
+            {
+                "records": [
+                    {"name": "Asha", "roll": 1, "unitId": self.unit.public_id,
+                     "sessionId": old.public_id},
+                ]
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 201, response.data)
+        student = Student.objects.get(roll=1)
+        self.assertEqual(StudentEnrollment.objects.get(student=student).session, old)
+
+    def test_an_unknown_session_is_reported_per_row(self):
+        response = self.client.post(
+            "/students/bulk",
+            {
+                "records": [
+                    {"name": "Asha", "roll": 1, "unitId": self.unit.public_id,
+                     "sessionId": "ses_nope"},
+                ]
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(
+            response.data["data"]["errors"],
+            [{"row": 1, "message": "Session not found."}],
+        )
+        self.assertEqual(Student.objects.count(), 0)
+
 
 class StudentCreateTests(BulkStudentTestsBase):
     """Creating one student keeps a guardian phone even without a name.

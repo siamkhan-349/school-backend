@@ -866,6 +866,10 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
         would either duplicate every student or have to be all-or-nothing. A row
         that cannot be read is reported against its row number and the rest still
         go in, because one bad phone number should not cost a whole import.
+
+        A row may name the session it belongs to, so a sheet can backfill an
+        older year; without one the enrollment falls back to the student's
+        active session or the current one.
         """
         records = request.data.get("records") or []
         created = []
@@ -879,6 +883,7 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
                 name = str(row.get("name") or "").strip()
                 if not name:
                     raise ValueError("Student name is required.")
+                session = self._bulk_session(row)
                 unit, section = self._bulk_unit_section(row)
                 department_given, department = self._bulk_department(row, unit)
                 roll = _clean_roll(row.get("roll"))
@@ -955,7 +960,7 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
                         if value:
                             setattr(guardian, field, value)
                     guardian.save()
-                sync_current_enrollment(student)
+                sync_current_enrollment(student, session=session)
                 (created if is_new else updated).append(
                     StudentFrontSerializer(student).data
                 )
@@ -971,6 +976,23 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
             ),
             status=201 if created else 200,
         )
+
+    @staticmethod
+    def _bulk_session(row):
+        """The session this import row belongs to, or None for the default.
+
+        A named session pins the enrollment history to that year, so a school
+        can backfill last year's intake. A blank or missing key keeps the old
+        behaviour (the student's active session, or the current one), so older
+        API clients still work.
+        """
+        public_id = str(row.get("sessionId") or row.get("session_id") or "").strip()
+        if not public_id:
+            return None
+        session = AcademicSession.objects.filter(public_id=public_id).first()
+        if session is None:
+            raise ValueError("Session not found.")
+        return session
 
     def _bulk_unit_section(self, row):
         unit = Unit.objects.filter(
