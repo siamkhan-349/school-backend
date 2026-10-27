@@ -8,7 +8,7 @@ models (unit/section) — the translation lives in ``core.school`` + the views.
 No OMR / scanning / template routes: the school build does not scan.
 """
 
-from django.urls import path
+from django.urls import include, path
 
 from accounts.frontend_views import (
     ChangePasswordView,
@@ -253,4 +253,7 @@ urlpatterns = [
     path("parent/results", ParentResultsView.as_view({"get": "list"}), name="parent-results"),
     # Reports
     path("reports/overview", ReportsOverviewView.as_view(), name="reports-overview"),
+    # Public website (module-backed; must sit before configs could matter —
+    # none of these prefixes conflict with the routes above)
+    path("", include("website.urls")),
 ]

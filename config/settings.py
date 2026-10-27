@@ -105,6 +105,7 @@ INSTALLED_APPS = [
     'finance',
     'sms',
     'events',
+    'website',
 ]
 
 AUTH_USER_MODEL = 'accounts.User'
@@ -268,6 +269,12 @@ REST_FRAMEWORK = {
         'anon': '10/minute',
         'user': '600/minute',
         'login': '5/minute',
+        # Public-website scopes: the aggregate site call is one request per
+        # page view, but a visitor clicking through 7 pages in a minute would
+        # still trip the global anon rate, so the site payload gets its own
+        # generous scope. The contact form is deliberately tight.
+        'public_site': '120/minute',
+        'contact': '5/hour',
     },
     'DEFAULT_PAGINATION_CLASS': 'core.api.EnvelopePagination',
     'PAGE_SIZE': 20,

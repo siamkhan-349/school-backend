@@ -58,3 +58,41 @@ python manage.py test           # 68 unit tests
 `DB_ENGINE=sqlite` is local-verify only — production always PostgreSQL.
 Legacy MySQL-only migration (`exams/0015`) has a vendor-neutral path for fresh
 installs; existing MySQL data still replays the original statements.
+
+## Public website module (`website`)
+
+The SPA's root (`/`, `/about`, `/contact`, …) is a public, unauthenticated
+site, fully editable from `/super-admin/website`. Content lives in the
+`website` app (`WebsiteConfig` + singletons + repeaters); the whole site
+renders from one call, `GET /public/site`.
+
+Setup / deploy:
+
+```bash
+python manage.py migrate
+python manage.py seed_school    # registers the Website module (idempotent)
+python manage.py seed_website   # optional demo content
+python manage.py collectstatic
+python manage.py test website   # unit tests
+python tools/phase13_check.py   # A-Z live check (run the server first)
+```
+
+Go-live checklist:
+
+1. Enter SMTP (host/port/user/password/to-email) at
+   `/super-admin/website?tab=contact`, then "Send test email". The contact
+   form always saves to the inbox even when email fails (`emailDelivered`).
+2. Enable the **Website** module in `/super-admin/modules`.
+3. Set **Publish** in `/super-admin/website` (`?tab=theme`).
+4. Crawl surface ships built in: `GET /sitemap.xml` + `GET /robots.txt`
+   answer correctly only once the module is on **and** the site is published
+   (before that robots.txt disallows all and the sitemap 404s). WhatsApp /
+   Facebook link previews stay blank — the SPA phase-2 prerender (spec §12)
+   is a separate task.
+5. **Media must be served by the web server in production** — `DEBUG` media
+   is dev-only. Make `MEDIA_ROOT/` reachable at `MEDIA_URL` (`/media/`):
+   - nginx: `location /media/ { alias /path/to/school_backend/media/; }`
+   - cPanel/Apache: `Alias /media/ /home/<user>/school_backend/media/` (or a
+     symlink from `public_html/media`). Without this uploaded images 404.
+6. `MEDIA_ROOT` must be writable by the app user; uploads are magic-byte
+   checked (images ≤ 3 MB, PDF brochure ≤ 10 MB).
