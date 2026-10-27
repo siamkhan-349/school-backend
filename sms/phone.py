@@ -28,27 +28,24 @@ def _as_number(value):
 def guardian_phone(student, recipient_type="guardian"):
     """The number to text, and why it was chosen.
 
-    A guardian's own line comes first, then their second number, then the
-    student's own. The second guardian number sits above the student's on
-    purpose: a guardian whose primary line is blank should not quietly have the
-    message sent to the child instead, so a line that belongs to the parent is
-    preferred over one that does not.
+    A guardian's own line comes first, then their second number. A school has
+    no student panel, so a student has no number of their own to fall back to —
+    the guardian carries the contact for every message.
 
     Read for a student record and for a plain public id, so a caller that only
     has the id does not have to go looking for the student first.
+
+    ``recipient_type`` stays in the signature because older callers pass it;
+    every school message is addressed to the guardian line either way.
     """
 
     if not student:
         return "", ""
     guardian = getattr(student, "guardian", None)
-    if recipient_type == "student":
-        candidates = [("student", student.phone)]
-    else:
-        candidates = [
-            ("guardian", getattr(guardian, "phone", "")),
-            ("guardian 2nd", getattr(guardian, "phone2", "")),
-            ("student", student.phone),
-        ]
+    candidates = [
+        ("guardian", getattr(guardian, "phone", "")),
+        ("guardian 2nd", getattr(guardian, "phone2", "")),
+    ]
     for source, value in candidates:
         number = _as_number(value)
         if number:

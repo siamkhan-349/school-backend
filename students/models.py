@@ -63,9 +63,8 @@ class Student(TimeStampedModel, StatusModel):
     blood_group = models.CharField(
         max_length=5, choices=BloodGroup.choices, blank=True, default=""
     )
-    # Legacy contact field: the admission/edit forms no longer collect a
-    # student's own number. Guardian.phone is the contact used for SMS.
-    phone = models.CharField(max_length=20, blank=True)
+    # Contact for a student is the guardian's: a school has no student panel,
+    # so Guardian.phone / phone2 are the numbers SMS and calls use.
     address = models.TextField(blank=True)
     roll = models.PositiveIntegerField(null=True, blank=True)
     unit = models.ForeignKey(

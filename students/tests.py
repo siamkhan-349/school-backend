@@ -224,7 +224,7 @@ class BulkImportTests(BulkStudentTestsBase):
         self.assertEqual(Student.objects.get().name, "Asha Begum")
 
     def test_a_bad_row_is_reported_and_the_rest_still_arrive(self):
-        """One unreadable phone number must not cost a whole import."""
+        """One unreadable class must not cost a whole import."""
         response = self.client.post(
             "/students/bulk",
             {
@@ -525,7 +525,7 @@ class AdmissionSessionTests(BulkStudentTestsBase):
         self.assertEqual(Student.objects.count(), 0)
 
     def test_an_edit_keeps_the_session_chosen_at_admission(self):
-        """Editing a phone number must not move the history row to this year."""
+        """Editing a student must not move the history row to this year."""
         old = self._session("2025", date(2025, 1, 1), date(2025, 12, 31))
         self._session("2026", date(2026, 1, 1), date(2026, 12, 31), current=True)
         self._admit(sessionId=old.public_id)

@@ -71,7 +71,7 @@ class Command(BaseCommand):
         )
         from finance.models import FeeItem, Payment
         from students.frontend_views import StudentFrontSerializer, StudentViewSet
-        from students.models import Student, StudentFee
+        from students.models import Guardian, Student, StudentFee
 
         rng = random.Random(options["seed"])
         count = options["count"]
@@ -115,12 +115,8 @@ class Command(BaseCommand):
                 )
                 next_roll[(unit.id, section.id)] = (top.roll or 0) + 1 if top and top.roll else 1
 
-        used_phones = set(
-            Student.objects.exclude(phone="").values_list("phone", flat=True)
-        )
         used_gphones = set(
-            s for s in
-            list(Student.objects.exclude(phone="").values_list("phone", flat=True))
+            Guardian.objects.exclude(phone="").values_list("phone", flat=True)
         )
 
         def fresh_phone(used):
@@ -180,7 +176,6 @@ class Command(BaseCommand):
                 "guardianPhone": fresh_phone(used_gphones),
                 "guardianPhone2": fresh_phone(used_gphones) if rng.random() < 0.3 else "",
                 "dateOfBirth": dob.isoformat(),
-                "phone": fresh_phone(used_phones) if rng.random() < 0.4 else "",
                 "instituteName": rng.choice(SCHOOLS),
                 "address": f"House {rng.randint(1, 80)}, {rng.choice(AREAS)}",
                 "unitId": unit.public_id,

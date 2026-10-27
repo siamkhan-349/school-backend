@@ -253,7 +253,6 @@ class StudentFrontSerializer(serializers.Serializer):
         required=False,
         allow_blank=True,
     )
-    phone = serializers.CharField(required=False, allow_blank=True)
     address = serializers.CharField(required=False, allow_blank=True)
     guardianName = serializers.CharField(required=False, allow_blank=True)
     guardianPhone = serializers.CharField(required=False, allow_blank=True)
@@ -629,7 +628,6 @@ def apply_student_filters(qs, params):
     if search:
         qs = qs.filter(
             Q(name__icontains=search)
-            | Q(phone__icontains=search)
             | Q(card_id__icontains=search)
         )
     unit_id = params.get("unitId")
@@ -865,7 +863,7 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
         corrected sheet every exam season, and without the upsert a second import
         would either duplicate every student or have to be all-or-nothing. A row
         that cannot be read is reported against its row number and the rest still
-        go in, because one bad phone number should not cost a whole import.
+        go in, because one bad row should not cost a whole import.
 
         A row may name the session it belongs to, so a sheet can backfill an
         older year; without one the enrollment falls back to the student's
@@ -916,7 +914,6 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
                 if gender in Student.Gender.values:
                     student.gender = gender
                 fields = {
-                    "phone": str(row.get("phone") or "").strip(),
                     "address": str(row.get("address") or "").strip(),
                     "institute_name": str(
                         row.get("instituteName", row.get("institute_name", ""))

@@ -175,7 +175,7 @@ def main():
     check("subjects filter", r.status_code == 200, r.content[:150])
 
     # students
-    r = post("/students", {"name": "Rahim", "gender": "male", "phone": "01", "address": "Dhaka",
+    r = post("/students", {"name": "Rahim", "gender": "male", "address": "Dhaka",
                            "roll": "1", "classId": cls_id, "sectionId": sec_id,
                            "totalAmount": 5000, "paidAmount": 0, "status": "active"})
     check("students create", r.status_code == 201, r.content[:300])
@@ -185,8 +185,8 @@ def main():
     r = get(f"/students?classId={cls_id}&sectionId={sec_id}")
     d = r.json()["data"]
     check("students paginated", r.status_code == 200 and "items" in d and "pagination" in d, r.content[:200])
-    r = patch(f"/students/{stu_id}", {"phone": "02"})
-    check("students patch", r.status_code == 200 and r.json()["data"]["phone"] == "02", r.content[:200])
+    r = patch(f"/students/{stu_id}", {"address": "Chattogram"})
+    check("students patch", r.status_code == 200 and r.json()["data"]["address"] == "Chattogram", r.content[:200])
     r = get(f"/students/{stu_id}/payments")
     check("students payments", r.status_code == 200 and r.json()["data"] == [], r.content[:150])
 

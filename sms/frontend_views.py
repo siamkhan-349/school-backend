@@ -298,11 +298,10 @@ class SmsSendBaseView(EnvelopeMixin, APIView):
     def _audience_recipients(audience, unit_id):
         """Recipients for a school audience + class.
 
-        guardians → active students of the class (guardian phone preferred,
-        student phone fallback). teachers → active teachers. all → guardians
-        + teachers. A "students" audience used to text the student's own
-        phone; the school has no student panel, guardians carry it, so the
-        audience no longer exists.
+        guardians → active students of the class (each guardian's own number).
+        teachers → active teachers. all → guardians + teachers. A "students"
+        audience used to text the student's own phone; the school has no
+        student panel, guardians carry it, so the audience no longer exists.
         """
         from staff.models import Teacher
         from students.models import Student
@@ -319,7 +318,7 @@ class SmsSendBaseView(EnvelopeMixin, APIView):
                     "recipientId": str(student.pk),
                     "recipientType": "guardian",
                     "recipientName": student.name,
-                    "phone": (guardian.phone if guardian else "") or student.phone or "",
+                    "phone": guardian.phone if guardian else "",
                     "variables": {"studentName": student.name},
                 })
         if audience in ("teachers", "teacher", "all"):

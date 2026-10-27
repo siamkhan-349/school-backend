@@ -212,7 +212,6 @@ class Command(BaseCommand):
                 total = admission + monthly * 5 + exam * 2  # Jun-Oct + 2 term exams
                 s = Student.objects.create(
                     name=name.strip(), gender=gender, status="active",
-                    phone=f"018{10000000 + (len(students) * 7919) % 89999999}",
                     roll=roll, unit=unit, section=section_a, department=dept,
                     institute_name="Ma Haad School & College",
                     admission_date=date(2026, 1, 10) if roll % 5 else date(2026, 6, 12),

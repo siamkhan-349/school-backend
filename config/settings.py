@@ -327,7 +327,7 @@ CORS_ALLOWED_ORIGINS = [
     'http://192.168.20.22:8000',
     "https://cmsapi.artsoftech.com",
     "https://cms.artsoftech.com",
-    "https://school-management-ten-tan.vercel.app",
+    "https://schoolaot.vercel.app",
 ]
 cors_extra = os.environ.get("CORS_ALLOWED_ORIGINS")
 if cors_extra:
@@ -342,7 +342,7 @@ CORS_ALLOW_ALL_ORIGINS = env_flag("CORS_ALLOW_ALL_ORIGINS", default=False)
 CSRF_TRUSTED_ORIGINS = [
     'http://localhost:5173',
     'http://127.0.0.1:5173',
-    'https://school-management-ten-tan.vercel.app',
+    'https://schoolaot.vercel.app',
 ]
 if render_external_hostname:
     CSRF_TRUSTED_ORIGINS.append(f"https://{render_external_hostname}")
