@@ -1,6 +1,6 @@
-﻿"""Website module tests (spec Â§14).
+"""Website module tests (spec §14).
 
-Run: python manage.py test website â€” uses sqlite when DB_ENGINE=sqlite.
+Run: python manage.py test website — uses sqlite when DB_ENGINE=sqlite.
 """
 
 import base64
@@ -8,7 +8,7 @@ import io
 from unittest import mock
 
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import Client, TestCase, override_settings
+from django.test import Client, SimpleTestCase, TestCase, override_settings
 
 
 def fake_image(name="slide.jpg", size=1024):
@@ -22,7 +22,7 @@ def fake_png_ex(name="photo.png"):
 
 
 def fake_exe_jpg(name="evil.jpg"):
-    # .jpg extension but wrong magic bytes â€” must be rejected.
+    # .jpg extension but wrong magic bytes — must be rejected.
     return SimpleUploadedFile(name, b"MZ" + b"\x00" * 64, content_type="image/jpeg")
 
 
@@ -114,12 +114,12 @@ class PublicSiteGateTests(WebsiteTestBase):
 
     def test_nav_excludes_hidden_keys(self):
         config = self.enable_website(published=True)
-        config.hidden_nav_keys = ["digi-class"]
+        config.hidden_nav_keys = ["digital-class"]
         config.save()
         response = self.client.get("/public/site")
         nav = [item["key"] for item in response.json()["data"]["nav"]]
         self.assertIn("about", nav)
-        self.assertNotIn("digi-class", nav)
+        self.assertNotIn("digital-class", nav)
 
 
 class ContactTests(WebsiteTestBase):
@@ -265,6 +265,655 @@ class ManagementPermissionTests(WebsiteTestBase):
         self.assertEqual(response.status_code, 401)
 
 
+class BrandingConfigTests(WebsiteTestBase):
+    """Two logo types: an icon-only mark or a full lockup image."""
+
+    def setUp(self):
+        self.config = self.enable_website(published=True)
+        from accounts.models import User
+
+        self.super_admin = User.objects.create_user(
+            username="sa_brand", password="pass12345x", role="superadmin"
+        )
+        self.super_admin.is_staff = True
+        self.super_admin.is_superuser = True
+        self.super_admin.save()
+        self.token = self.login_token(self.super_admin)
+
+    def put(self, payload):
+        return Client().put(
+            "/website/config",
+            payload,
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {self.token}",
+        )
+
+    def test_full_logo_and_mode_accepted(self):
+        response = self.put(
+            {"logo": "website/icon.png", "logoFull": "website/lockup.png", "logoMode": "full"}
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        self.config.refresh_from_db()
+        self.assertEqual(self.config.logo, "website/icon.png")
+        self.assertEqual(self.config.logo_full, "website/lockup.png")
+        self.assertEqual(self.config.logo_mode, "full")
+
+    def test_public_payload_exposes_branding(self):
+        self.put({"logoFull": "website/lockup.png", "logoMode": "full"})
+        response = Client().get("/public/site", HTTP_ACCEPT="application/json")
+        self.assertEqual(response.status_code, 200, response.content)
+        config = response.json()["data"]["config"]
+        self.assertEqual(config["logoMode"], "full")
+        self.assertIn("lockup.png", config["logoFullUrl"])
+
+    def test_unknown_logo_mode_rejected(self):
+        response = self.put({"logoMode": "banner"})
+        self.assertEqual(response.status_code, 400, response.content)
+        self.config.refresh_from_db()
+        self.assertEqual(self.config.logo_mode, "icon")
+
+
+class HeroModeTests(WebsiteTestBase):
+    """Home hero: rotating slider or a single static image."""
+
+    def setUp(self):
+        self.enable_website(published=True)
+        from accounts.models import User
+
+        self.super_admin = User.objects.create_user(
+            username="sa_hero", password="pass12345x", role="superadmin"
+        )
+        self.super_admin.is_staff = True
+        self.super_admin.is_superuser = True
+        self.super_admin.save()
+        self.token = self.login_token(self.super_admin)
+
+    def put(self, payload):
+        return Client().put(
+            "/website/home",
+            payload,
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {self.token}",
+        )
+
+    def test_default_is_slider(self):
+        response = self.put({})
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["data"]["heroMode"], "slider")
+
+    def test_single_mode_saved_and_exposed(self):
+        response = self.put({"heroMode": "single"})
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["data"]["heroMode"], "single")
+
+        from website.models import HomeContent
+
+        self.assertEqual(HomeContent.objects.get(pk=1).hero_mode, "single")
+
+        public = Client().get("/public/site", HTTP_ACCEPT="application/json")
+        self.assertEqual(public.status_code, 200, public.content)
+        self.assertEqual(public.json()["data"]["home"]["heroMode"], "single")
+
+    def test_unknown_mode_rejected(self):
+        response = self.put({"heroMode": "carousel"})
+        self.assertEqual(response.status_code, 400, response.content)
+
+        from website.models import HomeContent
+
+        home = HomeContent.objects.filter(pk=1).first()
+        self.assertTrue(home is None or home.hero_mode == "slider")
+
+    def test_home_sections_default_on(self):
+        response = self.put({})
+        self.assertEqual(response.status_code, 200, response.content)
+        sections = response.json()["data"]["sections"]
+        self.assertEqual(
+            set(sections),
+            {
+                "hero", "admission", "stats", "about", "messages", "features",
+                "noticeBoard", "testimonials", "campuses", "maps", "gallery",
+                "faq", "cta",
+            },
+        )
+        self.assertTrue(all(sections.values()))
+
+    def test_home_sections_toggle_and_reach_public_payload(self):
+        response = self.put({"sections": {"hero": False, "gallery": False}})
+        self.assertEqual(response.status_code, 200, response.content)
+        data = response.json()["data"]["sections"]
+        self.assertFalse(data["hero"])
+        self.assertFalse(data["gallery"])
+        self.assertTrue(data["stats"])
+
+        from website.models import HomeContent
+
+        home = HomeContent.objects.get(pk=1)
+        self.assertFalse(home.show_hero)
+        self.assertFalse(home.show_gallery)
+
+        public = Client().get("/public/site", HTTP_ACCEPT="application/json")
+        self.assertEqual(public.status_code, 200, public.content)
+        public_sections = public.json()["data"]["home"]["sections"]
+        self.assertFalse(public_sections["hero"])
+        self.assertFalse(public_sections["gallery"])
+        self.assertTrue(public_sections["cta"])
+
+        # Toggling back restores the section without touching the content.
+        response = self.put({"sections": {"hero": True}})
+        self.assertTrue(response.json()["data"]["sections"]["hero"])
+
+    def test_home_sections_ignores_unknown_keys(self):
+        response = self.put({"sections": {"sidebar": False, "stats": False}})
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertNotIn("sidebar", response.json()["data"]["sections"])
+        self.assertFalse(response.json()["data"]["sections"]["stats"])
+
+    def test_home_sections_rejects_non_object(self):
+        response = self.put({"sections": ["hero"]})
+        self.assertEqual(response.status_code, 400, response.content)
+
+    def test_home_map_uses_selected_campus(self):
+        from website.models import Campus
+
+        campus = Campus.objects.create(
+            name="Uttara Campus",
+            address="House 41, Road No 5, Sector 13, Uttara, Dhaka",
+            map_url="https://maps.google.com/?q=Uttara",
+        )
+        response = self.put({"mapCampusId": campus.pk, "mapHeading": "Find us"})
+        self.assertEqual(response.status_code, 200, response.content)
+        data = response.json()["data"]
+        self.assertEqual(data["mapCampusId"], campus.pk)
+        self.assertEqual(data["mapHeading"], "Find us")
+
+        public = Client().get("/public/site", HTTP_ACCEPT="application/json")
+        self.assertEqual(public.status_code, 200, public.content)
+        block = public.json()["data"]["home"]["map"]
+        self.assertEqual(block["campusName"], "Uttara Campus")
+        self.assertEqual(block["heading"], "Find us")
+        self.assertEqual(block["mapUrl"], "https://maps.google.com/?q=Uttara")
+        # The campus map link wins over the geocoded address.
+        self.assertEqual(
+            block["embedSrc"], "https://maps.google.com/maps?q=Uttara&output=embed"
+        )
+
+    def test_home_map_custom_embed_wins_over_campus(self):
+        from website.models import Campus
+
+        campus = Campus.objects.create(name="City Campus", address="Dhanmondi, Dhaka")
+        payload = {
+            "mapCampusId": campus.pk,
+            "mapEmbed": (
+                '<iframe src="https://www.google.com/maps/embed?pb=abc123" '
+                'width="600" height="450"></iframe>'
+            ),
+        }
+        response = self.put(payload)
+        self.assertEqual(response.status_code, 200, response.content)
+
+        public = Client().get("/public/site", HTTP_ACCEPT="application/json")
+        block = public.json()["data"]["home"]["map"]
+        self.assertEqual(block["embedSrc"], "https://www.google.com/maps/embed?pb=abc123")
+
+    def test_campus_share_link_resolves_and_feeds_home_map(self):
+        response = Client().post(
+            "/website/campuses",
+            {
+                "name": "Uttara Campus",
+                "address": "House 41, Road No 5, Uttara, Dhaka",
+                "mapUrl": (
+                    "https://www.google.com/maps/place/MA+HAAD/"
+                    "@23.8697714,90.3852616,17z"
+                ),
+            },
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {self.token}",
+        )
+        self.assertEqual(response.status_code, 201, response.content)
+        campus = response.json()["data"]
+        self.assertIn("q=23.8697714,90.3852616", campus["mapEmbedSrc"])
+
+        self.put({"mapCampusId": campus["id"]})
+        public = Client().get("/public/site", HTTP_ACCEPT="application/json")
+        block = public.json()["data"]["home"]["map"]
+        self.assertEqual(block["embedSrc"], campus["mapEmbedSrc"])
+        self.assertEqual(block["campusName"], "Uttara Campus")
+
+    def test_home_map_rejects_scripts_and_clears_campus(self):
+        from website.models import Campus
+
+        campus = Campus.objects.create(name="Temp Campus", address="Dhaka")
+        self.put({"mapCampusId": campus.pk, "mapEmbed": "<script>alert(1)</script>"})
+        response = self.put({"mapCampusId": None})
+
+        from website.models import HomeContent
+
+        home = HomeContent.objects.get(pk=1)
+        self.assertIsNone(home.map_campus)
+        self.assertEqual(home.map_embed, "")  # script payload was dropped
+        self.assertIsNone(response.json()["data"]["mapCampusId"])
+
+    def test_home_map_section_toggle_reaches_public(self):
+        response = self.put({"sections": {"maps": False}})
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertFalse(response.json()["data"]["sections"]["maps"])
+
+        public = Client().get("/public/site", HTTP_ACCEPT="application/json")
+        self.assertFalse(public.json()["data"]["home"]["sections"]["maps"])
+
+    def test_public_slides_only_active_in_order(self):
+        """Single-image mode takes slides[0] — the first *active* slide by order."""
+        from website.models import HeroSlide
+
+        HeroSlide.objects.create(title="Second", sort_order=2, is_active=True)
+        HeroSlide.objects.create(title="Hidden", sort_order=0, is_active=False)
+        HeroSlide.objects.create(title="First", sort_order=1, is_active=True)
+
+        public = Client().get("/public/site", HTTP_ACCEPT="application/json")
+        self.assertEqual(public.status_code, 200, public.content)
+        titles = [slide["title"] for slide in public.json()["data"]["home"]["slides"]]
+        self.assertEqual(titles, ["First", "Second"])
+
+    def test_slide_accepts_image_path_round_trip(self):
+        """Admin rows expose `imagePath`; writing that field back must persist."""
+        from website.models import HeroSlide
+
+        slide = HeroSlide.objects.create(title="With image")
+        response = Client().patch(
+            f"/website/slides/{slide.pk}",
+            {"imagePath": "photos/website/hero.jpg"},
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {self.token}",
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        slide.refresh_from_db()
+        self.assertEqual(slide.image, "photos/website/hero.jpg")
+        self.assertEqual(response.json()["data"]["imagePath"], "photos/website/hero.jpg")
+
+    def test_hero_interval_defaults_clamps_and_reaches_public(self):
+        response = self.put({})
+        self.assertEqual(response.json()["data"]["heroInterval"], 6)
+
+        response = self.put({"heroInterval": 99})
+        self.assertEqual(response.json()["data"]["heroInterval"], 20)
+
+        response = self.put({"heroInterval": 1})
+        self.assertEqual(response.json()["data"]["heroInterval"], 2)
+
+        response = self.put({"heroInterval": 9})
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["data"]["heroInterval"], 9)
+
+        public = Client().get("/public/site", HTTP_ACCEPT="application/json")
+        self.assertEqual(public.status_code, 200, public.content)
+        self.assertEqual(public.json()["data"]["home"]["heroInterval"], 9)
+
+    def test_about_cta_url_saved_and_reaches_public(self):
+        """The about teaser's "read more" target is editable; blank → /about."""
+        public = Client().get("/public/site", HTTP_ACCEPT="application/json")
+        self.assertEqual(public.json()["data"]["home"]["aboutTeaser"]["ctaUrl"], "/about")
+
+        response = self.put({"aboutCtaLabel": "Read more", "aboutCtaUrl": "/admission"})
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["data"]["aboutCtaUrl"], "/admission")
+
+        from website.models import HomeContent
+
+        self.assertEqual(HomeContent.objects.get(pk=1).about_cta_url, "/admission")
+
+        public = Client().get("/public/site", HTTP_ACCEPT="application/json")
+        teaser = public.json()["data"]["home"]["aboutTeaser"]
+        self.assertEqual(teaser["ctaLabel"], "Read more")
+        self.assertEqual(teaser["ctaUrl"], "/admission")
+
+        self.put({"aboutCtaUrl": ""})
+        public = Client().get("/public/site", HTTP_ACCEPT="application/json")
+        self.assertEqual(public.json()["data"]["home"]["aboutTeaser"]["ctaUrl"], "/about")
+
+    def test_message_teaser_role_cta_and_fallbacks(self):
+        """The home teaser is fully driven by Home Content + the message rows."""
+        from website.models import SiteMessage
+
+        SiteMessage.objects.create(
+            role="chairperson", name="Chair One", designation="Chairperson", body="Chair body"
+        )
+        SiteMessage.objects.create(
+            role="principal", name="Prin One", designation="Principal", body="Principal body"
+        )
+
+        # Auto: principal first, with the default heading and CTA.
+        public = Client().get("/public/site", HTTP_ACCEPT="application/json")
+        teaser = public.json()["data"]["home"]["messageTeaser"]
+        self.assertEqual(teaser["name"], "Prin One")
+        self.assertEqual(teaser["heading"], "Message from our Principal")
+        self.assertEqual(teaser["ctaLabel"], "Read full message")
+        self.assertEqual(teaser["ctaUrl"], "/messages")
+
+        # Pinning the chairperson and overriding the copy.
+        response = self.put(
+            {
+                "messageTeaserRole": "chairperson",
+                "messageTeaserHeading": "A word from our chair",
+                "messageTeaserCtaLabel": "Read the full letter",
+                "messageTeaserCtaUrl": "/messages#chair",
+            }
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["data"]["messageTeaserRole"], "chairperson")
+
+        public = Client().get("/public/site", HTTP_ACCEPT="application/json")
+        teaser = public.json()["data"]["home"]["messageTeaser"]
+        self.assertEqual(teaser["name"], "Chair One")
+        self.assertEqual(teaser["heading"], "A word from our chair")
+        self.assertEqual(teaser["ctaLabel"], "Read the full letter")
+        self.assertEqual(teaser["ctaUrl"], "/messages#chair")
+
+        # A pinned but inactive message falls back instead of hiding the block.
+        SiteMessage.objects.filter(role="chairperson").update(is_active=False)
+        public = Client().get("/public/site", HTTP_ACCEPT="application/json")
+        self.assertEqual(public.json()["data"]["home"]["messageTeaser"]["name"], "Prin One")
+
+    def test_message_teaser_role_rejects_unknown(self):
+        response = self.put({"messageTeaserRole": "director"})
+        self.assertEqual(response.status_code, 400, response.content)
+
+    def test_stats_heading_and_body_saved_and_reach_public(self):
+        response = self.put({"statsHeading": "School at a glance", "statsBody": "A quick look."})
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["data"]["statsHeading"], "School at a glance")
+        self.assertEqual(response.json()["data"]["statsBody"], "A quick look.")
+
+        from website.models import HomeContent
+
+        home = HomeContent.objects.get(pk=1)
+        self.assertEqual(home.stats_heading, "School at a glance")
+        self.assertEqual(home.stats_body, "A quick look.")
+
+        public = Client().get("/public/site", HTTP_ACCEPT="application/json")
+        data = public.json()["data"]["home"]
+        self.assertEqual(data["statsHeading"], "School at a glance")
+        self.assertEqual(data["statsBody"], "A quick look.")
+
+    def test_home_section_order_defaults_and_round_trips(self):
+        canonical = [
+            "hero", "admission", "stats", "about", "features", "noticeBoard",
+            "messages", "campuses", "maps", "gallery", "testimonials", "faq", "cta",
+        ]
+        response = self.put({})
+        self.assertEqual(response.json()["data"]["sectionOrder"], canonical)
+
+        # Drag CTA above stats: hero stays first, unknown keys are ignored.
+        response = self.put(
+            {
+                "sectionOrder": [
+                    "cta", "hero", "stats", "about", "messages",
+                    "campuses", "maps", "gallery", "bogus",
+                ]
+            }
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        order = response.json()["data"]["sectionOrder"]
+        self.assertEqual(order[0], "hero")
+        self.assertEqual(order[1], "cta")
+        self.assertEqual(order[2], "stats")
+        self.assertNotIn("bogus", order)
+        self.assertEqual(set(order), set(canonical))
+
+        public = Client().get("/public/site", HTTP_ACCEPT="application/json")
+        self.assertEqual(public.json()["data"]["home"]["sectionOrder"], order)
+
+    def test_home_section_order_rejects_non_list(self):
+        response = self.put({"sectionOrder": "cta,stats"})
+        self.assertEqual(response.status_code, 400, response.content)
+
+
+class ContentSectionsTests(WebsiteTestBase):
+    """Admission spotlight, notice board, features, testimonials and FAQ."""
+
+    def setUp(self):
+        self.enable_website(published=True)
+        from accounts.models import User
+
+        self.super_admin = User.objects.create_user(
+            username="sa_sections", password="pass12345x", role="superadmin"
+        )
+        self.super_admin.is_staff = True
+        self.super_admin.is_superuser = True
+        self.super_admin.save()
+        self.token = self.login_token(self.super_admin)
+
+    def auth(self):
+        return {"HTTP_AUTHORIZATION": f"Bearer {self.token}"}
+
+    def post(self, path, payload):
+        return Client().post(
+            path, payload, content_type="application/json", **self.auth()
+        )
+
+    def patch(self, path, payload):
+        return Client().patch(
+            path, payload, content_type="application/json", **self.auth()
+        )
+
+    def test_notice_board_reads_site_news_events(self):
+        from datetime import date, timedelta
+
+        from .models import SiteNewsEvent
+        from website.models import WebsiteConfig
+
+        today = date.today()
+        sports = SiteNewsEvent.objects.create(
+            title="Annual sports day",
+            description="All parents are invited.",
+            event_date=today + timedelta(days=10),
+            type=SiteNewsEvent.Kind.EVENT,
+            location="Main field",
+            is_published=True,
+        )
+        SiteNewsEvent.objects.create(
+            title="Guardian meeting",
+            event_date=today + timedelta(days=5),
+            type=SiteNewsEvent.Kind.MEETING,
+            is_published=True,
+        )
+        SiteNewsEvent.objects.create(
+            title="Past circular",
+            event_date=today - timedelta(days=2),
+            type=SiteNewsEvent.Kind.NOTICE,
+            is_published=True,
+        )
+        # None of these may reach the public board.
+        SiteNewsEvent.objects.create(
+            title="Unpublished draft",
+            event_date=today,
+            type=SiteNewsEvent.Kind.NOTICE,
+        )
+
+        public = Client().get("/public/site", HTTP_ACCEPT="application/json")
+        self.assertEqual(public.status_code, 200, public.content)
+        board = public.json()["data"]["boardNotices"]
+        self.assertEqual(
+            {row["title"] for row in board},
+            {"Annual sports day", "Guardian meeting", "Past circular"},
+        )
+        row = next(item for item in board if item["id"] == sports.pk)
+        self.assertEqual(row["kind"], "event")
+        self.assertEqual(row["kindLabel"], "Event")
+        self.assertEqual(row["location"], "Main field")
+        self.assertEqual(row["audience"], "public")
+        self.assertEqual(row["url"], f"/notices#notice-{sports.pk}")
+        self.assertTrue(row["isUpcoming"])
+
+        # The home board splits into latest notices + upcoming events.
+        home_board = public.json()["data"]["home"]["noticeBoard"]
+        self.assertEqual(
+            [item["title"] for item in home_board["events"]],
+            ["Guardian meeting", "Annual sports day"],
+        )
+        self.assertEqual(
+            [item["title"] for item in home_board["notices"]], ["Past circular"]
+        )
+
+        # Dedicated public endpoint mirrors the same rows and filters.
+        events = Client().get("/public/events?type=event&upcoming=1")
+        self.assertEqual(events.status_code, 200, events.content)
+        self.assertEqual(
+            [item["title"] for item in events.json()["data"]],
+            ["Annual sports day"],
+        )
+        bad_kind = Client().get("/public/events?type=gossip")
+        self.assertEqual(bad_kind.status_code, 400, bad_kind.content)
+
+        # Super-admin CRUD bumps the content version so ETags rotate.
+        version_before = WebsiteConfig.objects.get(pk=1).content_version
+        created = self.post(
+            "/website/news-events",
+            {"title": "Science fair", "eventDate": today.isoformat(), "type": "event"},
+        )
+        self.assertEqual(created.status_code, 201, created.content)
+        cfg = WebsiteConfig.objects.get(pk=1)
+        self.assertEqual(cfg.content_version, (version_before or 0) + 1)
+        updated = self.patch(
+            f"/website/news-events/{created.json()['data']['id']}",
+            {"isPublished": True},
+        )
+        self.assertEqual(updated.status_code, 200, updated.content)
+        self.assertTrue(updated.json()["data"]["isPublished"])
+
+    def test_public_site_etag_changes_when_board_changes(self):
+        from datetime import date
+
+        from .models import SiteNewsEvent
+
+        first = Client().get("/public/site", HTTP_ACCEPT="application/json")
+        etag = first["ETag"]
+        SiteNewsEvent.objects.create(
+            title="Half-yearly exam routine",
+            event_date=date.today(),
+            type=SiteNewsEvent.Kind.EXAM,
+            is_published=True,
+        )
+        second = Client().get(
+            "/public/site",
+            HTTP_ACCEPT="application/json",
+            HTTP_IF_NONE_MATCH=etag,
+        )
+        self.assertEqual(second.status_code, 200, second.content)
+        self.assertNotEqual(second["ETag"], etag)
+
+    def test_features_testimonials_faq_crud(self):
+        feature = self.post(
+            "/website/features",
+            {"icon": "★", "title": "Qualified teachers", "body": "Experienced faculty."},
+        )
+        self.assertEqual(feature.status_code, 201, feature.content)
+        testimonial = self.post(
+            "/website/testimonials",
+            {"quote": "A caring school.", "name": "A parent", "role": "Parent"},
+        )
+        self.assertEqual(testimonial.status_code, 201, testimonial.content)
+        faq = self.post(
+            "/website/faq",
+            {"question": "How do I apply?", "answer": "Use the admission page."},
+        )
+        self.assertEqual(faq.status_code, 201, faq.content)
+
+        public = Client().get("/public/site", HTTP_ACCEPT="application/json")
+        data = public.json()["data"]
+        self.assertEqual(data["home"]["features"]["items"][0]["title"], "Qualified teachers")
+        self.assertEqual(data["home"]["testimonials"]["items"][0]["name"], "A parent")
+        self.assertEqual(data["home"]["faq"]["items"][0]["question"], "How do I apply?")
+
+        feature_id = feature.json()["data"]["id"]
+        updated = self.patch(
+            f"/website/features/{feature_id}", {"title": "Expert teachers"}
+        )
+        self.assertEqual(updated.status_code, 200, updated.content)
+        self.assertEqual(updated.json()["data"]["title"], "Expert teachers")
+
+        testimonial_id = testimonial.json()["data"]["id"]
+        deleted = self.client.delete(
+            f"/website/testimonials/{testimonial_id}", **self.auth()
+        )
+        self.assertEqual(deleted.status_code, 200, deleted.content)
+
+        faq_id = faq.json()["data"]["id"]
+        deleted = self.client.delete(f"/website/faq/{faq_id}", **self.auth())
+        self.assertEqual(deleted.status_code, 200, deleted.content)
+
+    def test_home_texts_flags_and_public_payload(self):
+        response = self.client.put(
+            "/website/home",
+            {
+                "admissionHeading": "Admission 2026",
+                "admissionBody": "Join our family.",
+                "featuresHeading": "Why choose us",
+                "featuresBody": "Five reasons.",
+                "noticeBoardHeading": "Notice board",
+                "noticeBoardBody": "Latest updates.",
+                "noticeBoardLimit": 3,
+                "testimonialsHeading": "What parents say",
+                "testimonialsBody": "Real voices.",
+                "faqHeading": "Questions",
+                "faqBody": "Answers.",
+                "sections": {"admission": False, "features": False},
+            },
+            content_type="application/json",
+            **self.auth(),
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        data = response.json()["data"]
+        self.assertEqual(data["admissionHeading"], "Admission 2026")
+        self.assertEqual(data["noticeBoardLimit"], 3)
+        self.assertFalse(data["sections"]["admission"])
+        self.assertFalse(data["sections"]["features"])
+        self.assertTrue(data["sections"]["faq"])
+
+        public = Client().get("/public/site", HTTP_ACCEPT="application/json")
+        home = public.json()["data"]["home"]
+        self.assertEqual(home["admissionSpotlight"]["heading"], "Admission 2026")
+        self.assertEqual(home["features"]["heading"], "Why choose us")
+        self.assertEqual(home["noticeBoard"]["limit"], 3)
+        self.assertEqual(home["testimonials"]["heading"], "What parents say")
+        self.assertEqual(home["faq"]["heading"], "Questions")
+        self.assertFalse(home["sections"]["admission"])
+        self.assertFalse(home["sections"]["features"])
+
+    def test_admission_spotlight_falls_back_to_admission_content(self):
+        from website.models import AdmissionContent
+
+        AdmissionContent.objects.update_or_create(
+            pk=1,
+            defaults={
+                "heading": "Admission open",
+                "intro": "Apply today.",
+                "requirements": ["Birth certificate", "Photo", "Test", "Interview", "Extra"],
+            },
+        )
+        public = Client().get("/public/site", HTTP_ACCEPT="application/json")
+        spotlight = public.json()["data"]["home"]["admissionSpotlight"]
+        self.assertEqual(spotlight["heading"], "Admission open")
+        self.assertEqual(spotlight["body"], "Apply today.")
+        # The home block stays compact: at most four requirement bullets.
+        self.assertEqual(len(spotlight["requirements"]), 4)
+
+    def test_notices_nav_and_sitemap(self):
+        public = Client().get("/public/site", HTTP_ACCEPT="application/json")
+        nav = {item["key"]: item for item in public.json()["data"]["nav"]}
+        self.assertIn("notices", nav)
+        self.assertEqual(nav["notices"]["path"], "/notices")
+
+        sitemap = self.client.get("/sitemap.xml")
+        self.assertEqual(sitemap.status_code, 200)
+        self.assertIn("/notices", sitemap.content.decode("utf-8"))
+
+    def test_notices_slug_is_reserved_for_custom_pages(self):
+        from website.serializers import validate_slug
+
+        with self.assertRaises(ValueError):
+            validate_slug("notices")
+
+
 class UploadTests(WebsiteTestBase):
     def setUp(self):
         self.enable_website(published=True)
@@ -354,6 +1003,301 @@ class CustomPageTests(WebsiteTestBase):
         public = self.client.get("/public/site")
         slugs = [page["slug"] for page in public.json()["data"]["pages"]]
         self.assertNotIn("hidden", slugs)
+
+
+class DigiClassSectionTests(WebsiteTestBase):
+    def setUp(self):
+        self.enable_website(published=True)
+        from accounts.models import User
+
+        super_admin = User.objects.create_user(
+            username="sa5", password="pass12345x", role="superadmin"
+        )
+        super_admin.is_staff = True
+        super_admin.is_superuser = True
+        super_admin.save()
+        self.client.defaults["HTTP_AUTHORIZATION"] = f"Bearer {self.login_token(super_admin)}"
+
+    def create_section(self, title="Sports facilities", subtitle="Fields and courts."):
+        return self.client.post(
+            "/website/digi-class/sections",
+            {"title": title, "subtitle": subtitle},
+            content_type="application/json",
+        )
+
+    def test_default_sections_are_seeded(self):
+        payload = self.client.get("/public/site").json()["data"]["digiClass"]
+        keys = [section["key"] for section in payload["sections"]]
+        self.assertIn("facility", keys)
+        self.assertIn("classroom", keys)
+
+    def test_create_section_and_add_item_to_it(self):
+        response = self.create_section()
+        self.assertEqual(response.status_code, 201, response.content)
+        section = response.json()["data"]
+        self.assertEqual(section["title"], "Sports facilities")
+        self.assertEqual(section["subtitle"], "Fields and courts.")
+        self.assertTrue(section["key"])
+
+        item = self.client.post(
+            "/website/digi-class/items",
+            {"title": "Indoor gym", "group": section["key"], "category": "Sports"},
+            content_type="application/json",
+        )
+        self.assertEqual(item.status_code, 201, item.content)
+
+        payload = self.client.get("/public/site").json()["data"]["digiClass"]
+        public_sections = {row["key"]: row for row in payload["sections"]}
+        self.assertIn(section["key"], public_sections)
+        self.assertEqual(public_sections[section["key"]]["subtitle"], "Fields and courts.")
+        groups = [row["group"] for row in payload["items"]]
+        self.assertIn(section["key"], groups)
+
+    def test_duplicate_titles_get_unique_keys(self):
+        first = self.create_section().json()["data"]
+        second = self.create_section().json()["data"]
+        self.assertNotEqual(first["key"], second["key"])
+
+    def test_item_order_restarts_inside_each_section(self):
+        first = self.create_section("Section A").json()["data"]
+        second = self.create_section("Section B").json()["data"]
+
+        def add_item(title, group):
+            response = self.client.post(
+                "/website/digi-class/items",
+                {"title": title, "group": group},
+                content_type="application/json",
+            )
+            self.assertEqual(response.status_code, 201, response.content)
+
+        add_item("A1", first["key"])
+        add_item("A2", first["key"])
+        add_item("B1", second["key"])
+
+        rows = self.client.get("/website/digi-class/items").json()["data"]
+        by_title = {row["title"]: row for row in rows}
+        self.assertEqual(by_title["A1"]["sortOrder"], 0)
+        self.assertEqual(by_title["A2"]["sortOrder"], 1)
+        self.assertEqual(by_title["B1"]["sortOrder"], 0)
+
+    def test_moving_item_appends_it_to_target_section(self):
+        first = self.create_section("Section A").json()["data"]
+        second = self.create_section("Section B").json()["data"]
+        for title, group in (("A1", first["key"]), ("B1", second["key"])):
+            self.client.post(
+                "/website/digi-class/items",
+                {"title": title, "group": group},
+                content_type="application/json",
+            )
+
+        from website.models import DigiClassItem
+
+        moved = DigiClassItem.objects.get(title="A1")
+        response = self.client.patch(
+            f"/website/digi-class/items/{moved.pk}",
+            {"group": second["key"]},
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        moved.refresh_from_db()
+        self.assertEqual(moved.group, second["key"])
+        self.assertEqual(moved.sort_order, 1)
+
+    def test_rename_keeps_items_attached(self):
+        section = self.create_section().json()["data"]
+        self.client.post(
+            "/website/digi-class/items",
+            {"title": "Cricket nets", "group": section["key"]},
+            content_type="application/json",
+        )
+        renamed = self.client.patch(
+            f"/website/digi-class/sections/{section['id']}",
+            {"title": "Athletics", "subtitle": "Track and field."},
+            content_type="application/json",
+        )
+        self.assertEqual(renamed.status_code, 200, renamed.content)
+        self.assertEqual(renamed.json()["data"]["title"], "Athletics")
+
+        payload = self.client.get("/public/site").json()["data"]["digiClass"]
+        rows = {row["key"]: row for row in payload["sections"]}
+        self.assertEqual(rows[section["key"]]["title"], "Athletics")
+        self.assertIn(section["key"], [row["group"] for row in payload["items"]])
+
+    def test_delete_rejected_while_section_has_items(self):
+        section = self.create_section().json()["data"]
+        self.client.post(
+            "/website/digi-class/items",
+            {"title": "Long jump pit", "group": section["key"]},
+            content_type="application/json",
+        )
+        response = self.client.delete(f"/website/digi-class/sections/{section['id']}")
+        self.assertEqual(response.status_code, 400, response.content)
+
+        self.client.delete(
+            f"/website/digi-class/items/{self._item_id(section['key'])}"
+        )
+        response = self.client.delete(f"/website/digi-class/sections/{section['id']}")
+        self.assertEqual(response.status_code, 200, response.content)
+
+    def _item_id(self, group):
+        from website.models import DigiClassItem
+
+        return DigiClassItem.objects.get(group=group).pk
+
+
+class NoticeTests(WebsiteTestBase):
+    def setUp(self):
+        self.enable_website(published=True)
+        from accounts.models import User
+
+        super_admin = User.objects.create_user(
+            username="sa-notices", password="pass12345x", role="superadmin"
+        )
+        super_admin.is_staff = True
+        super_admin.is_superuser = True
+        super_admin.save()
+        self.token = self.login_token(super_admin)
+        self.client.defaults["HTTP_AUTHORIZATION"] = f"Bearer {self.token}"
+
+    def test_public_payload_lists_active_notices_in_order(self):
+        from website.models import SiteNotice
+
+        SiteNotice.objects.create(text="Admission open", url="/admission", sort_order=0)
+        SiteNotice.objects.create(text="Hidden notice", is_active=False, sort_order=1)
+        SiteNotice.objects.create(text="Discount on fees", sort_order=2)
+
+        response = self.client.get("/public/site")
+        notices = response.json()["data"]["notices"]
+        self.assertEqual([n["text"] for n in notices], ["Admission open", "Discount on fees"])
+        self.assertEqual(notices[0]["url"], "/admission")
+
+    def test_crud_and_public_reflects_changes(self):
+        created = self.client.post(
+            "/website/notices",
+            {"text": "Holiday tomorrow", "url": "/about"},
+            content_type="application/json",
+        )
+        self.assertEqual(created.status_code, 201, created.content)
+        notice_id = created.json()["data"]["id"]
+
+        listed = self.client.get("/website/notices")
+        self.assertEqual(listed.status_code, 200)
+        self.assertEqual(listed.json()["data"][0]["text"], "Holiday tomorrow")
+
+        updated = self.client.patch(
+            f"/website/notices/{notice_id}",
+            {"text": "Holiday moved", "isActive": False},
+            content_type="application/json",
+        )
+        self.assertEqual(updated.status_code, 200, updated.content)
+        self.assertFalse(updated.json()["data"]["isActive"])
+
+        public = self.client.get("/public/site")
+        self.assertEqual(public.json()["data"]["notices"], [])
+
+        deleted = self.client.delete(f"/website/notices/{notice_id}")
+        self.assertEqual(deleted.status_code, 200)
+        self.assertEqual(self.client.get("/website/notices").json()["data"], [])
+
+    def test_blank_text_rejected(self):
+        response = self.client.post(
+            "/website/notices", {"text": "   "}, content_type="application/json"
+        )
+        self.assertEqual(response.status_code, 400)
+
+    def test_non_super_admin_forbidden(self):
+        from accounts.models import User
+
+        admin = User.objects.create_user(
+            username="notice-admin", password="pass12345x", role="admin"
+        )
+        client = Client()
+        response = client.post(
+            "/website/notices",
+            {"text": "X"},
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {self.login_token(admin)}",
+        )
+        self.assertEqual(response.status_code, 403)
+
+
+class CommitteeTests(WebsiteTestBase):
+    def setUp(self):
+        self.enable_website(published=True)
+        from accounts.models import User
+
+        super_admin = User.objects.create_user(
+            username="sa-committee", password="pass12345x", role="superadmin"
+        )
+        super_admin.is_staff = True
+        super_admin.is_superuser = True
+        super_admin.save()
+        self.token = self.login_token(super_admin)
+        self.client.defaults["HTTP_AUTHORIZATION"] = f"Bearer {self.token}"
+
+    def test_public_payload_lists_active_members_in_order(self):
+        from website.models import CommitteeMember
+
+        CommitteeMember.objects.create(
+            position="Chairperson", name="Shoma Zahid", sort_order=0
+        )
+        CommitteeMember.objects.create(
+            position="Members Secretary", name="Hidden Person",
+            is_active=False, sort_order=1,
+        )
+        CommitteeMember.objects.create(
+            position="Treasurer", name="Noor Jahan Shams", sort_order=2
+        )
+
+        response = self.client.get("/public/site")
+        committee = response.json()["data"]["committee"]
+        self.assertEqual(
+            [(m["position"], m["name"]) for m in committee],
+            [("Chairperson", "Shoma Zahid"), ("Treasurer", "Noor Jahan Shams")],
+        )
+
+    def test_crud_keeps_optional_contact_fields(self):
+        created = self.client.post(
+            "/website/committee",
+            {
+                "position": "Teacher's Representative",
+                "name": "Md. Harun Or-rashid",
+                "designation": "Senior Teacher",
+                "phone": "01896-281601",
+                "email": "harun@mahaad.edu.bd",
+                "note": "Available after 2 pm",
+            },
+            content_type="application/json",
+        )
+        self.assertEqual(created.status_code, 201, created.content)
+        member = created.json()["data"]
+        self.assertEqual(member["designation"], "Senior Teacher")
+        self.assertEqual(member["phone"], "01896-281601")
+        self.assertEqual(member["email"], "harun@mahaad.edu.bd")
+        self.assertEqual(member["note"], "Available after 2 pm")
+
+        updated = self.client.patch(
+            f"/website/committee/{member['id']}",
+            {"phone": "01753-555222", "isActive": False},
+            content_type="application/json",
+        )
+        self.assertEqual(updated.status_code, 200, updated.content)
+        self.assertEqual(updated.json()["data"]["phone"], "01753-555222")
+
+        public = self.client.get("/public/site")
+        self.assertEqual(public.json()["data"]["committee"], [])
+
+        deleted = self.client.delete(f"/website/committee/{member['id']}")
+        self.assertEqual(deleted.status_code, 200)
+        self.assertEqual(self.client.get("/website/committee").json()["data"], [])
+
+    def test_position_and_name_required(self):
+        response = self.client.post(
+            "/website/committee",
+            {"position": "Chairperson", "name": "   "},
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 400)
 
 
 class ThemeFallbackTests(WebsiteTestBase):
@@ -473,7 +1417,7 @@ class SeoSurfaceTests(WebsiteTestBase):
         self.assertIn("application/xml", response["Content-Type"])
         body = response.content.decode("utf-8")
         # Fixed pages (with root)…
-        for path in ("/", "/about", "/messages", "/admission", "/digi-class",
+        for path in ("/", "/about", "/messages", "/admission", "/digital-class",
                      "/gallery", "/contact"):
             self.assertIn(f"http://{self.HOST}{path}</loc>", body)
         # Published custom page in; draft page out.
@@ -510,3 +1454,68 @@ class SeoSurfaceTests(WebsiteTestBase):
         """The sitemap must not exist while unpublished; robots still answers."""
         self.assertEqual(self.client.get("/robots.txt").status_code, 200)
         self.assertEqual(self.client.get("/sitemap.xml").status_code, 404)
+
+
+class MapResolverTests(SimpleTestCase):
+    """Google Maps share links become embeddable URLs (no network needed)."""
+
+    def test_place_link_uses_pin_coordinates(self):
+        from website.maps import resolve_map_embed
+
+        src = resolve_map_embed(
+            "https://www.google.com/maps/place/MA+HAAD/@23.8697714,90.3852616,17z"
+            "/data=!4m6!3m5!8m2!3d23.8697714!4d90.3870305"
+        )
+        self.assertEqual(
+            src,
+            "https://maps.google.com/maps?q=23.8697714,90.3870305&z=17&output=embed",
+        )
+
+    def test_embed_url_passes_through(self):
+        from website.maps import resolve_map_embed
+
+        url = "https://www.google.com/maps/embed?pb=abc123"
+        self.assertEqual(resolve_map_embed(url), url)
+
+    def test_text_query_link_embeds_without_network(self):
+        from website.maps import resolve_map_embed
+
+        src = resolve_map_embed("https://maps.google.com/?q=Gulshan+Avenue+Dhaka")
+        self.assertEqual(
+            src,
+            "https://maps.google.com/maps?q=Gulshan+Avenue+Dhaka&output=embed",
+        )
+
+    def test_non_maps_links_rejected(self):
+        from website.maps import resolve_map_embed
+
+        self.assertEqual(resolve_map_embed("https://example.com/map"), "")
+        self.assertEqual(resolve_map_embed("javascript:alert(1)"), "")
+        self.assertEqual(resolve_map_embed(""), "")
+
+    def test_short_link_follows_redirect(self):
+        from unittest import mock
+
+        from website import maps
+
+        final = (
+            "https://www.google.com/maps/place/X/@23.86,90.38,17z"
+            "/data=!8m2!3d23.8697714!4d90.3870305"
+        )
+        with mock.patch.object(maps, "_follow", return_value=final):
+            src = maps.resolve_map_embed("https://maps.app.goo.gl/NJwkidbEyKVhPR3N7")
+        self.assertEqual(
+            src,
+            "https://maps.google.com/maps?q=23.8697714,90.3870305&z=17&output=embed",
+        )
+
+    def test_short_link_unreachable_returns_empty(self):
+        from unittest import mock
+        import urllib.error
+
+        from website import maps
+
+        with mock.patch.object(
+            maps, "_follow", side_effect=urllib.error.URLError("no network")
+        ):
+            self.assertEqual(maps.resolve_map_embed("https://maps.app.goo.gl/abc"), "")

@@ -34,7 +34,7 @@ from core.frontend_views import (
     SubscriptionModulesView,
     SystemConfigView,
 )
-from events.frontend_views import EventViewSet
+from events.frontend_views import EventImageView, EventViewSet
 from exams.school_views import ParentResultsView, SchoolResultViewSet
 from exams.teacher_views import TeacherExamViewSet
 from finance.frontend_views import (
@@ -237,6 +237,7 @@ urlpatterns = [
     # Events
     path("events", EventViewSet.as_view({"get": "list", "post": "create"}), name="events-list"),
     path("events/<int:pk>", EventViewSet.as_view(event_detail), name="events-detail"),
+    path("events/image", EventImageView.as_view(), name="events-image"),
     # Core platform
     path("filter-options", FilterOptionsView.as_view(), name="filter-options"),
     path("filter-options/<str:public_id>", FilterOptionsView.as_view(), name="filter-options-detail"),

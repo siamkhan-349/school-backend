@@ -30,6 +30,7 @@ class Event(TimeStampedModel):
         max_length=20, choices=Type.choices, default=Type.NOTICE, db_index=True
     )
     location = models.CharField(max_length=128, blank=True)
+    image = models.CharField(max_length=255, blank=True)
     audience = models.CharField(
         max_length=20, choices=Audience.choices, default=Audience.ALL
     )

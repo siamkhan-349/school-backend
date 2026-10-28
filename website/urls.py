@@ -12,12 +12,20 @@ from .admin_views import (
     AlbumWriteView,
     CampusDetailView,
     CampusView,
+    CommitteeDetailView,
+    CommitteeView,
     ContactInfoView,
     DigiClassContentView,
     DigiItemDetailView,
     DigiItemView,
+    DigiSectionDetailView,
+    DigiSectionView,
     EmailSettingsView,
     EmailTestView,
+    FaqDetailView,
+    FaqView,
+    FeatureDetailView,
+    FeatureView,
     GalleryImageDetailView,
     GalleryImageUploadView,
     HomeContentView,
@@ -25,6 +33,10 @@ from .admin_views import (
     InboxView,
     MessageDetailView,
     MessagesView,
+    NoticeDetailView,
+    NoticeView,
+    NewsEventDetailView,
+    NewsEventView,
     PageDetailView,
     PagesView,
     SliderDetailView,
@@ -32,16 +44,19 @@ from .admin_views import (
     SlideOrderView,
     StatDetailView,
     StatView,
+    TestimonialDetailView,
+    TestimonialView,
     WebsiteConfigView,
     WebsiteUploadFileView,
     WebsiteUploadView,
 )
-from .public_views import SiteContactView, SitePublicView
+from .public_views import SiteContactView, SitePublicEventView, SitePublicView
 from .seo_views import robots_txt, sitemap_xml
 
 urlpatterns = [
     # Public (no auth)
     path("public/site", SitePublicView.as_view(), name="public-site"),
+    path("public/events", SitePublicEventView.as_view(), name="public-events"),
     path("public/contact", SiteContactView.as_view(), name="public-contact"),
     # SEO surface — crawler-facing, no auth, plain text/XML (spec §12)
     path("sitemap.xml", sitemap_xml, name="public-sitemap"),
@@ -55,17 +70,42 @@ urlpatterns = [
     path("website/slides/order", SlideOrderView.as_view(), name="website-slide-order"),
     path("website/stats", StatView.as_view(), name="website-stats"),
     path("website/stats/<int:pk>", StatDetailView.as_view(), name="website-stat-detail"),
+    path("website/notices", NoticeView.as_view(), name="website-notices"),
+    path("website/notices/<int:pk>", NoticeDetailView.as_view(), name="website-notice-detail"),
+    # News & events board — the public /notices page is fed exclusively by
+    # these rows; the school-management events module stays internal.
+    path("website/news-events", NewsEventView.as_view(), name="website-news-events"),
+    path(
+        "website/news-events/<int:pk>",
+        NewsEventDetailView.as_view(),
+        name="website-news-event-detail",
+    ),
+    path("website/features", FeatureView.as_view(), name="website-features"),
+    path("website/features/<int:pk>", FeatureDetailView.as_view(), name="website-feature-detail"),
+    path("website/testimonials", TestimonialView.as_view(), name="website-testimonials"),
+    path("website/testimonials/<int:pk>", TestimonialDetailView.as_view(), name="website-testimonial-detail"),
+    path("website/faq", FaqView.as_view(), name="website-faq"),
+    path("website/faq/<int:pk>", FaqDetailView.as_view(), name="website-faq-detail"),
     path("website/campuses", CampusView.as_view(), name="website-campuses"),
     path("website/campuses/<int:pk>", CampusDetailView.as_view(), name="website-campus-detail"),
+    # Managing committee
+    path("website/committee", CommitteeView.as_view(), name="website-committee"),
+    path(
+        "website/committee/<int:pk>",
+        CommitteeDetailView.as_view(),
+        name="website-committee-detail",
+    ),
     # About / messages / admission
     path("website/about", AboutContentView.as_view(), name="website-about"),
     path("website/messages", MessagesView.as_view(), name="website-messages"),
     path("website/messages/<int:pk>", MessageDetailView.as_view(), name="website-message-detail"),
     path("website/admission", AdmissionContentView.as_view(), name="website-admission"),
-    # Digi class
+    # Digital class
     path("website/digi-class", DigiClassContentView.as_view(), name="website-digi-class"),
     path("website/digi-class/items", DigiItemView.as_view(), name="website-digi-items"),
     path("website/digi-class/items/<int:pk>", DigiItemDetailView.as_view(), name="website-digi-item-detail"),
+    path("website/digi-class/sections", DigiSectionView.as_view(), name="website-digi-sections"),
+    path("website/digi-class/sections/<int:pk>", DigiSectionDetailView.as_view(), name="website-digi-section-detail"),
     # Gallery
     path("website/albums", AlbumView.as_view(), name="website-albums"),
     path("website/albums/<int:pk>", AlbumWriteView.as_view(), name="website-album-detail"),

@@ -18,8 +18,11 @@ from website.models import (
     GalleryAlbum,
     HeroSlide,
     HomeContent,
+    SiteFaq,
+    SiteFeature,
     SiteMessage,
     SiteStat,
+    SiteTestimonial,
     WebsiteConfig,
 )
 
@@ -118,6 +121,49 @@ class Command(BaseCommand):
             GalleryAlbum.objects.get_or_create(
                 slug="campus-life", defaults={"title": "Campus Life"}
             )
+        if SiteFeature.objects.count() == 0:
+            for icon, title, body, order in (
+                ("👩‍🏫", "Qualified teachers", "Experienced, trained subject specialists.", 0),
+                ("💻", "Digital classrooms", "Smart boards and computer labs on campus.", 1),
+                ("🛡️", "Safe campus", "Gated entry, CCTV and a full-time nurse.", 2),
+                ("👥", "Small class size", "Every child is known by name.", 3),
+            ):
+                SiteFeature.objects.create(
+                    icon=icon, title=title, body=body, sort_order=order
+                )
+        if SiteTestimonial.objects.count() == 0:
+            SiteTestimonial.objects.create(
+                quote="The teachers know my child as a person, not just a roll number.",
+                name="A parent",
+                role="Parent, Class 6",
+                sort_order=0,
+            )
+            SiteTestimonial.objects.create(
+                quote="Hands-on science classes made me want to study engineering.",
+                name="An alumnus",
+                role="Alumni, 2024 batch",
+                sort_order=1,
+            )
+        if SiteFaq.objects.count() == 0:
+            for question, answer, order in (
+                (
+                    "How do I apply for admission?",
+                    "Fill in the online application and visit the office with the "
+                    "birth certificate and last report card.",
+                    0,
+                ),
+                (
+                    "What are the fees?",
+                    "Fees depend on the class. Ask the office for the current schedule.",
+                    1,
+                ),
+                (
+                    "Is school transport available?",
+                    "Yes — routes and seat availability are confirmed at admission.",
+                    2,
+                ),
+            ):
+                SiteFaq.objects.create(question=question, answer=answer, sort_order=order)
         if CustomPage.objects.count() == 0:
             CustomPage.objects.get_or_create(
                 slug="facilities",

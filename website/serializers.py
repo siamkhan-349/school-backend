@@ -5,6 +5,9 @@ File paths are relative on the record; URLs are exposed as ``/media/<path>``.
 """
 
 import re
+from urllib.parse import quote_plus
+
+from django.utils import timezone
 
 from core.api import as_date_iso, as_datetime_iso
 from core.photos import photo_url
@@ -13,6 +16,7 @@ from .models import (
     AboutContent,
     AdmissionContent,
     Campus,
+    CommitteeMember,
     ContactInfo,
     ContactMessage,
     CustomPage,
@@ -22,20 +26,43 @@ from .models import (
     GalleryImage,
     HeroSlide,
     HomeContent,
+    SiteFaq,
+    SiteFeature,
     SiteMessage,
+    SiteNotice,
     SiteStat,
+    SiteTestimonial,
     WebsiteConfig,
 )
 
 _SLUG_RE = re.compile(r"^[a-z0-9-]+$")
+
+# Public home-page block order. Hero is always first and is never reordered;
+# the super admin drags the rest. Missing keys are appended in this order.
+HOME_SECTION_KEYS = (
+    "hero",
+    "admission",
+    "stats",
+    "about",
+    "features",
+    "noticeBoard",
+    "messages",
+    "campuses",
+    "maps",
+    "gallery",
+    "testimonials",
+    "faq",
+    "cta",
+)
 
 # Slugs a custom page can never take: they are routes of the app/panel
 # itself, plus the seven fixed site pages. Blocked at creation and edit.
 RESERVED_SLUGS = {
     "admin", "login", "logout", "super-admin", "parent", "teacher", "live",
     "api", "media", "static", "access-denied", "module-unavailable",
-    "suspended", "about", "messages", "admission", "digi-class", "gallery",
-    "contact", "home",
+    "suspended", "about", "messages", "managing-committee", "admission", "digital-class",
+    "digi-class",  # legacy URL of the Digital Class page (redirects)
+    "gallery", "contact", "home", "notices",
 }
 
 
@@ -61,9 +88,12 @@ def config_data(config):
         "tagline": config.tagline,
         "themeKey": config.theme_key,
         "logoUrl": photo_url(config.logo),
+        "logoFullUrl": photo_url(config.logo_full),
         "faviconUrl": photo_url(config.favicon),
         # Management-only raw paths (the public payload ignores these).
         "logoPath": config.logo,
+        "logoFullPath": config.logo_full,
+        "logoMode": config.logo_mode or "icon",
         "faviconPath": config.favicon,
         "ogImagePath": config.og_image,
         "isPublished": config.is_published,
@@ -116,17 +146,130 @@ def stat_data(stat):
     }
 
 
+def notice_data(notice):
+    return {
+        "id": notice.pk,
+        "text": notice.text,
+        "url": notice.url,
+        "isActive": notice.is_active,
+        "sortOrder": notice.sort_order,
+    }
+
+
+def feature_data(feature):
+    return {
+        "id": feature.pk,
+        "icon": feature.icon,
+        "title": feature.title,
+        "body": feature.body,
+        "isActive": feature.is_active,
+        "sortOrder": feature.sort_order,
+    }
+
+
+def testimonial_data(testimonial):
+    return {
+        "id": testimonial.pk,
+        "quote": testimonial.quote,
+        "name": testimonial.name,
+        "role": testimonial.role,
+        "photoPath": testimonial.photo,
+        "photoUrl": photo_url(testimonial.photo),
+        "isActive": testimonial.is_active,
+        "sortOrder": testimonial.sort_order,
+    }
+
+
+def faq_data(faq):
+    return {
+        "id": faq.pk,
+        "question": faq.question,
+        "answer": faq.answer,
+        "isActive": faq.is_active,
+        "sortOrder": faq.sort_order,
+    }
+
+
+def site_news_event_data(row):
+    """Public board shape — same keys the /notices page has always read.
+
+    Intentionally mirrors the old ``events.public.public_event_data`` shape
+    (kind/kindLabel/publishedOn/…) so the site views keep working untouched;
+    these rows are always public-audience (website visitors only).
+    """
+    return {
+        "id": row.pk,
+        "kind": row.type,
+        "kindLabel": row.get_type_display(),
+        "title": row.title,
+        "body": row.description,
+        "publishedOn": as_date_iso(row.created_at.date()),
+        "eventDate": as_date_iso(row.event_date),
+        "location": row.location,
+        "imageUrl": f"/media/{row.image}" if row.image else "",
+        "audience": "public",
+        # Anchor to the full card so the compact home preview can link to it.
+        "url": f"/notices#notice-{row.pk}",
+        "isUpcoming": row.event_date >= timezone.localdate(),
+    }
+
+
+def news_event_admin_data(row):
+    """Super-admin row for the Website → News & Events tab."""
+    return {
+        "id": row.pk,
+        "title": row.title,
+        "description": row.description,
+        "eventDate": as_date_iso(row.event_date),
+        "type": row.type,
+        "location": row.location,
+        "image": row.image,
+        "imageUrl": f"/media/{row.image}" if row.image else "",
+        "isPublished": row.is_published,
+    }
+
+
+def admission_spotlight_data(admission, home=None):
+    """Home-page admission spotlight built from the Admission page content.
+
+    The home block reuses ``AdmissionContent`` (one source of truth); only the
+    heading/lead can be overridden from Home Content. Requirements are trimmed
+    to the four most useful bullets so the block stays compact.
+    """
+    if admission is None:
+        admission = AdmissionContent(pk=1)
+    heading = (home.admission_heading if home else "") or admission.heading
+    body = (home.admission_body if home else "") or admission.intro
+    return {
+        "heading": heading,
+        "body": body,
+        "requirements": list(admission.requirements or [])[:4],
+        "deadline": as_date_iso(admission.deadline),
+        "applyUrl": admission.apply_url,
+        "brochureUrl": f"/media/{admission.brochure}" if admission.brochure else "",
+        "imageUrl": photo_url(admission.image),
+    }
+
+
 def home_data(home):
     if home is None:
         home = HomeContent(pk=1)
     return {
+        "heroMode": home.hero_mode or "slider",
+        "heroInterval": home.hero_interval,
+        "statsHeading": home.stats_heading,
+        "statsBody": home.stats_body,
         "aboutEyebrow": home.about_eyebrow,
         "aboutHeading": home.about_heading,
         "aboutBody": home.about_body,
         "aboutImagePath": home.about_image,
         "aboutImageUrl": photo_url(home.about_image),
         "aboutCtaLabel": home.about_cta_label,
+        "aboutCtaUrl": home.about_cta_url,
         "messageTeaserHeading": home.message_teaser_heading,
+        "messageTeaserRole": home.message_teaser_role,
+        "messageTeaserCtaLabel": home.message_teaser_cta_label,
+        "messageTeaserCtaUrl": home.message_teaser_cta_url,
         "galleryHeading": home.gallery_heading,
         "galleryLimit": home.gallery_limit,
         "ctaHeading": home.cta_heading,
@@ -137,6 +280,103 @@ def home_data(home):
         "ctaImageUrl": photo_url(home.cta_image),
         "campusHeading": home.campus_heading,
         "campusBody": home.campus_body,
+        "mapHeading": home.map_heading,
+        "mapBody": home.map_body,
+        "mapEmbed": home.map_embed,
+        "mapUrl": home.map_url,
+        "mapCampusId": home.map_campus_id,
+        "admissionHeading": home.admission_heading,
+        "admissionBody": home.admission_body,
+        "featuresHeading": home.features_heading,
+        "featuresBody": home.features_body,
+        "noticeBoardHeading": home.notice_board_heading,
+        "noticeBoardBody": home.notice_board_body,
+        "noticeBoardLimit": home.notice_board_limit,
+        "testimonialsHeading": home.testimonials_heading,
+        "testimonialsBody": home.testimonials_body,
+        "faqHeading": home.faq_heading,
+        "faqBody": home.faq_body,
+        "sections": home_sections(home),
+        "sectionOrder": home_section_order(home),
+    }
+
+
+def normalise_home_section_order(values):
+    """Valid, de-duplicated block order with hero pinned first.
+
+    Unknown keys are dropped and missing blocks are appended in the canonical
+    order, so a stale/partial list can never hide a section.
+    """
+    order = []
+    for key in values or []:
+        if key in HOME_SECTION_KEYS and key not in order:
+            order.append(key)
+    for key in HOME_SECTION_KEYS:
+        if key not in order:
+            order.append(key)
+    return ["hero"] + [key for key in order if key != "hero"]
+
+
+def home_section_order(home):
+    """Stored drag-and-drop order for the public home page."""
+    if home is None:
+        home = HomeContent(pk=1)
+    return normalise_home_section_order(home.section_order)
+
+
+def home_sections(home):
+    """Which home-page sections the public site should render."""
+    if home is None:
+        home = HomeContent(pk=1)
+    return {
+        "hero": home.show_hero,
+        "admission": home.show_admission,
+        "stats": home.show_stats,
+        "about": home.show_about,
+        "messages": home.show_messages,
+        "features": home.show_features,
+        "noticeBoard": home.show_notice_board,
+        "testimonials": home.show_testimonials,
+        "campuses": home.show_campuses,
+        "maps": home.show_maps,
+        "gallery": home.show_gallery,
+        "faq": home.show_faq,
+        "cta": home.show_cta,
+    }
+
+
+def home_map_data(home):
+    """Public shape for the "Find us" map block.
+
+    The super admin either picks a campus (its address becomes the embed) or
+    pastes a Google Maps embed/iframe; custom embeds win over the campus.
+    """
+    if home is None:
+        home = HomeContent(pk=1)
+    campus = home.map_campus if home.map_campus_id else None
+    heading = home.map_heading
+    if not heading and campus:
+        heading = f"Find {campus.name}"
+    embed_src = _map_embed_src(home.map_embed)
+    if not embed_src and campus and campus.map_embed:
+        embed_src = campus.map_embed
+    if not embed_src and campus and campus.address:
+        embed_src = (
+            "https://www.google.com/maps?q="
+            + quote_plus(campus.address)
+            + "&output=embed"
+        )
+    if not embed_src and home.map_url and (
+        "output=embed" in home.map_url or "/maps/embed" in home.map_url
+    ):
+        embed_src = home.map_url
+    return {
+        "heading": heading,
+        "body": home.map_body,
+        "campusName": campus.name if campus else "",
+        "address": campus.address if campus else "",
+        "mapUrl": campus.map_url if campus and campus.map_url else home.map_url,
+        "embedSrc": embed_src,
     }
 
 
@@ -146,14 +386,32 @@ def campus_data(campus):
         "name": campus.name,
         "address": campus.address,
         "phone": campus.phone,
+        "phones": [part.strip() for part in (campus.phone or "").split(",") if part.strip()],
         "email": campus.email,
         "imageUrl": photo_url(campus.image),
         "imagePath": campus.image,
         "mapUrl": campus.map_url,
+        "mapEmbedSrc": campus.map_embed,
         "facilities": list(campus.facilities or []),
         "isMain": campus.is_main,
         "isActive": campus.is_active,
         "sortOrder": campus.sort_order,
+    }
+
+
+def committee_member_data(member):
+    return {
+        "id": member.pk,
+        "position": member.position,
+        "name": member.name,
+        "designation": member.designation,
+        "phone": member.phone,
+        "email": member.email,
+        "note": member.note,
+        "photoPath": member.photo,
+        "photoUrl": photo_url(member.photo),
+        "isActive": member.is_active,
+        "sortOrder": member.sort_order,
     }
 
 
@@ -168,6 +426,7 @@ def about_data(about):
         "mission": about.mission,
         "vision": about.vision,
         "values": list(about.values or []),
+        "sections": list(about.sections or []),
         "establishedYear": about.established_year,
         "imagePath": about.image,
         "imageUrl": photo_url(about.image),
@@ -206,7 +465,7 @@ def admission_data(admission):
     }
 
 
-def digi_class_data(content, items=None):
+def digi_class_data(content, items=None, sections=None):
     if content is None:
         content = DigiClassContent(pk=1)
     payload = {
@@ -222,8 +481,23 @@ def digi_class_data(content, items=None):
             item if isinstance(item, dict) else digi_item_data(item)
             for item in (items if items is not None else [])
         ],
+        "sections": [
+            section if isinstance(section, dict) else digi_section_data(section)
+            for section in (sections if sections is not None else [])
+        ],
     }
     return payload
+
+
+def digi_section_data(section):
+    return {
+        "id": section.pk,
+        "key": section.key,
+        "title": section.title,
+        "subtitle": section.subtitle,
+        "sortOrder": section.sort_order,
+        "isActive": section.is_active,
+    }
 
 
 def digi_item_data(item):
@@ -235,6 +509,7 @@ def digi_item_data(item):
         "imageUrl": photo_url(item.image),
         "link": item.link,
         "category": item.category,
+        "group": item.group,
         "isActive": item.is_active,
         "sortOrder": item.sort_order,
     }
@@ -292,6 +567,21 @@ def _sanitise_map_embed(value):
     if len(text) > 500 and "<" not in text[:1]:
         return ""
     return text
+
+
+_IFRAME_SRC_RE = re.compile(r"""src\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+
+
+def _map_embed_src(value):
+    """Normalise a pasted iframe (or bare URL) into a safe iframe ``src``."""
+    text = _sanitise_map_embed(value)
+    if not text:
+        return ""
+    match = _IFRAME_SRC_RE.search(text)
+    source = (match.group(1) if match else text).strip()
+    if not source.lower().startswith(("https://", "http://")):
+        return ""
+    return source
 
 
 def contact_message_data(row):

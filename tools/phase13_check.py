@@ -265,11 +265,11 @@ def main():
         check("13.24 nav-off custom page absent from server-built nav",
               f"/{QA_PAGE_SLUG}" not in nav_paths, str(nav_paths))
 
-        st, res = api("PUT", "/website/config", sa, body={"hiddenNavKeys": ["digi-class"]})
+        st, res = api("PUT", "/website/config", sa, body={"hiddenNavKeys": ["digital-class"]})
         st, res = api("GET", "/public/site")
         nav_keys = [i.get("key") for i in (data_of(res) or {}).get("nav", [])]
-        check("13.25 hiddenNavKeys removes digi-class from nav",
-              "digi-class" not in nav_keys and "about" in nav_keys, str(nav_keys))
+        check("13.25 hiddenNavKeys removes digital-class from nav",
+              "digital-class" not in nav_keys and "about" in nav_keys, str(nav_keys))
         api("PUT", "/website/config", sa, body={"hiddenNavKeys": []})
 
         # non-super roles refused everywhere on /website/*

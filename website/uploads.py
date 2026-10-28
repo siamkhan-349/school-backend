@@ -42,7 +42,7 @@ def save_image(uploaded_file, kind, display_name):
     Returns the relative path under ``photos/<kind>/``. Raises ValueError
     with a user-facing message on any rejection.
     """
-    if kind not in ("website", "gallery", "branding"):
+    if kind not in ("website", "gallery", "branding", "news"):
         raise ValueError("Invalid upload folder.")
     filename = getattr(uploaded_file, "name", "") or ""
     ext = Path(filename).suffix.lower()

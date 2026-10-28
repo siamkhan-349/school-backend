@@ -6,9 +6,11 @@ authentication machinery, unlike the public views. Writes bump
 """
 
 from datetime import datetime
+from uuid import uuid4
 
 from django.db import models as db_models
 from django.shortcuts import get_object_or_404
+from django.utils.text import slugify
 from rest_framework.response import Response
 from rest_framework.status import HTTP_400_BAD_REQUEST, HTTP_404_NOT_FOUND
 from rest_framework.views import APIView
@@ -21,22 +23,30 @@ from .models import (
     AboutContent,
     AdmissionContent,
     Campus,
+    CommitteeMember,
     ContactInfo,
     ContactMessage,
     CustomPage,
     DigiClassContent,
     DigiClassItem,
+    DigiClassSection,
     GalleryAlbum,
     GalleryImage,
     HeroSlide,
     HomeContent,
+    SiteFaq,
+    SiteFeature,
     SiteMessage,
+    SiteNewsEvent,
+    SiteNotice,
     SiteStat,
+    SiteTestimonial,
     WebsiteConfig,
     WebsiteEmailSettings,
 )
 from .crypto import encrypt, decrypt
 from .mailer import send_contact_email, send_test_email
+from .maps import resolve_map_embed
 from .serializers import (
     _clean_list,
     _clean_steps,
@@ -45,23 +55,85 @@ from .serializers import (
     admission_data,
     album_data,
     campus_data,
+    committee_member_data,
     config_data,
     contact_info_data,
     contact_message_data,
     custom_page_data,
     digi_class_data,
     digi_item_data,
+    digi_section_data,
     email_settings_data,
+    faq_data,
+    feature_data,
     home_data,
     message_data,
+    news_event_admin_data,
+    normalise_home_section_order,
+    notice_data,
     slide_data,
     stat_data,
+    testimonial_data,
     validate_slug,
 )
 from .serializers import (
     _sanitise_map_embed,
 )
 from .uploads import save_brochure, save_image
+
+
+HOME_SECTION_FLAGS = {
+    "hero": "show_hero",
+    "admission": "show_admission",
+    "stats": "show_stats",
+    "about": "show_about",
+    "messages": "show_messages",
+    "features": "show_features",
+    "noticeBoard": "show_notice_board",
+    "testimonials": "show_testimonials",
+    "campuses": "show_campuses",
+    "maps": "show_maps",
+    "gallery": "show_gallery",
+    "faq": "show_faq",
+    "cta": "show_cta",
+}
+
+
+def _clean_bool(value):
+    """JSON booleans (plus 0/1 and common strings); "false" must not read True."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
+
+
+def _unique_section_key(title):
+    """Slug key for a new section; never reused, so items stay attached."""
+    base = slugify(title)[:50].strip("-")
+    if not base:
+        base = f"section-{uuid4().hex[:6]}"
+    key = base
+    suffix = 2
+    while DigiClassSection.objects.filter(key=key).exists():
+        key = f"{base}-{suffix}"
+        suffix += 1
+    return key
+
+
+def _digi_item_group(value):
+    """Item groups are section keys; blank/unknown falls back to the first section."""
+    key = str(value or "").strip()
+    if key and DigiClassSection.objects.filter(key=key).exists():
+        return key
+    first = (
+        DigiClassSection.objects.order_by("sort_order", "id")
+        .values_list("key", flat=True)
+        .first()
+    )
+    return first or "facility"
 
 
 def _config():
@@ -74,6 +146,53 @@ def bump():
     if cfg:
         cfg.content_version = (cfg.content_version or 0) + 1
         cfg.save(update_fields=["content_version", "updated_at"])
+
+
+def _safe_int(value, default=0):
+    """Best-effort non-negative int for sort orders / limits."""
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_date(value):
+    """DateField value from a YYYY-MM-DD payload; None when blank/invalid."""
+
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        return datetime.strptime(raw, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def _next_sort_order(model):
+    """Append new rows instead of letting them jump to the top."""
+    last = model.objects.order_by("-sort_order").values_list("sort_order", flat=True).first()
+    return 0 if last is None else last + 1
+
+
+def _next_item_sort_order(group):
+    """The next card position *inside one section*, so every tab starts at 0."""
+    last = (
+        DigiClassItem.objects.filter(group=group)
+        .order_by("-sort_order")
+        .values_list("sort_order", flat=True)
+        .first()
+    )
+    return 0 if last is None else last + 1
+
+
+def _renumber_items(group):
+    """Close gaps after a delete so a section's order stays 0, 1, 2…"""
+    for index, item in enumerate(
+        DigiClassItem.objects.filter(group=group).order_by("sort_order", "id")
+    ):
+        if item.sort_order != index:
+            item.sort_order = index
+            item.save(update_fields=["sort_order", "updated_at"])
 
 
 class WebsiteConfigView(EnvelopeMixin, APIView):
@@ -115,7 +234,12 @@ class WebsiteConfigView(EnvelopeMixin, APIView):
         if "metaDescription" in payload:
             cfg.meta_description = _clean_str(payload["metaDescription"], 1000)
             changed = True
-        for key, attr in (("logo", "logo"), ("favicon", "favicon"), ("ogImage", "og_image")):
+        for key, attr in (
+            ("logo", "logo"),
+            ("logoFull", "logo_full"),
+            ("favicon", "favicon"),
+            ("ogImage", "og_image"),
+        ):
             if key in payload:
                 path = _clean_str(payload[key], 255)
                 old = getattr(cfg, attr)
@@ -123,6 +247,15 @@ class WebsiteConfigView(EnvelopeMixin, APIView):
                 changed = True
                 if old and old != path:
                     delete_photo(old)
+        if "logoMode" in payload:
+            mode = _clean_str(payload["logoMode"], 10)
+            if mode not in ("icon", "full"):
+                return Response(
+                    {"success": False, "message": "Unknown logo type.", "errors": {}},
+                    status=HTTP_400_BAD_REQUEST,
+                )
+            cfg.logo_mode = mode
+            changed = True
         if "themeKey" in payload:
             theme = _clean_str(payload["themeKey"], 32)
             if theme not in ("classic", "modern"):
@@ -138,9 +271,9 @@ class WebsiteConfigView(EnvelopeMixin, APIView):
         if "hiddenNavKeys" in payload:
             keys = _clean_list(payload["hiddenNavKeys"], item_limit=64)
             known = {i["key"] for i in (
-                {"key": "digi-class"}, {"key": "home"}, {"key": "about"},
-                {"key": "messages"}, {"key": "admission"}, {"key": "gallery"},
-                {"key": "contact"},
+                {"key": "digital-class"}, {"key": "home"}, {"key": "about"},
+                {"key": "committee"}, {"key": "messages"}, {"key": "admission"},
+                {"key": "notices"}, {"key": "gallery"}, {"key": "contact"},
             )}
             cfg.hidden_nav_keys = [k for k in keys if k in known]
             changed = True
@@ -165,7 +298,9 @@ class SliderView(EnvelopeMixin, APIView):
                 status=HTTP_400_BAD_REQUEST,
             )
         slide = HeroSlide.objects.create(
-            image=_clean_str(payload.get("image"), 255),
+            image=_clean_str(
+                payload["image"] if "image" in payload else payload.get("imagePath"), 255
+            ),
             title=title,
             subtitle=_clean_str(payload.get("subtitle"), 512),
             cta_label=_clean_str(payload.get("ctaLabel"), 64),
@@ -196,12 +331,14 @@ class SliderDetailView(EnvelopeMixin, APIView):
             if key in payload:
                 setattr(slide, attr, payload[key])
         old = slide.image
-        if "image" in payload:
-            slide.image = _clean_str(payload["image"], 255)
+        # Admin payloads round-trip `imagePath` (the GET name); accept both.
+        image_supplied = "image" in payload or "imagePath" in payload
+        if image_supplied:
+            slide.image = _clean_str(payload.get("image", payload.get("imagePath")), 255)
         if "isActive" in payload:
             slide.is_active = payload["isActive"] is not False
         slide.save()
-        if "image" in payload and old and old != slide.image:
+        if image_supplied and old and old != slide.image:
             delete_photo(old)
         bump()
         return ok(slide_data(slide), message="Slide updated")
@@ -273,6 +410,362 @@ class StatDetailView(EnvelopeMixin, APIView):
         return ok(None, message="Stat deleted")
 
 
+class NoticeView(EnvelopeMixin, APIView):
+    """Scrolling notice-bar items: list + create."""
+
+    permission_classes = [IsSuperAdmin]
+
+    def get(self, request):
+        return ok(
+            [notice_data(n) for n in SiteNotice.objects.all()],
+            message="Notices retrieved",
+        )
+
+    def post(self, request):
+        payload = request.data or {}
+        text = _clean_str(payload.get("text"), 200)
+        if not text:
+            return Response(
+                {"success": False, "message": "Notice text is required.", "errors": {}},
+                status=HTTP_400_BAD_REQUEST,
+            )
+        notice = SiteNotice.objects.create(
+            text=text,
+            url=_clean_str(payload.get("url"), 255),
+            is_active=payload.get("isActive", True) is not False,
+            sort_order=_safe_int(payload.get("sortOrder"), 0),
+        )
+        bump()
+        return ok(notice_data(notice), message="Notice created", status=201)
+
+
+class NoticeDetailView(EnvelopeMixin, APIView):
+    permission_classes = [IsSuperAdmin]
+
+    def patch(self, request, pk):
+        notice = get_object_or_404(SiteNotice, pk=pk)
+        payload = request.data or {}
+        if "text" in payload:
+            text = _clean_str(payload["text"], 200)
+            if not text:
+                return Response(
+                    {"success": False, "message": "Notice text is required.", "errors": {}},
+                    status=HTTP_400_BAD_REQUEST,
+                )
+            notice.text = text
+        if "url" in payload:
+            notice.url = _clean_str(payload["url"], 255)
+        if "isActive" in payload:
+            notice.is_active = payload["isActive"] is not False
+        if "sortOrder" in payload:
+            notice.sort_order = _safe_int(payload["sortOrder"], 0)
+        notice.save()
+        bump()
+        return ok(notice_data(notice), message="Notice updated")
+
+    def delete(self, request, pk):
+        get_object_or_404(SiteNotice, pk=pk).delete()
+        bump()
+        return ok(None, message="Notice deleted")
+
+
+class NewsEventView(EnvelopeMixin, APIView):
+    """Website → News & Events tab: cards of the public ``/notices`` board.
+
+    These rows are the site's only news/event source (the school-management
+    Notice & Events module stays internal), so every write bumps the content
+    version to rotate the public ETag.
+    """
+
+    permission_classes = [IsSuperAdmin]
+
+    def get(self, request):
+        rows = SiteNewsEvent.objects.order_by("-event_date", "-id")
+        return ok(
+            [news_event_admin_data(row) for row in rows],
+            message="News & events retrieved",
+        )
+
+    def post(self, request):
+        payload = request.data or {}
+        title = _clean_str(payload.get("title"), 255)
+        if not title:
+            return Response(
+                {"success": False, "message": "Title is required.", "errors": {}},
+                status=HTTP_400_BAD_REQUEST,
+            )
+        kind = _clean_str(payload.get("type") or "", 10)
+        if kind and kind not in SiteNewsEvent.Kind.values:
+            return Response(
+                {"success": False, "message": "Unknown type.", "errors": {}},
+                status=HTTP_400_BAD_REQUEST,
+            )
+        event_date = _as_date(payload.get("eventDate")) or datetime.today().date()
+        row = SiteNewsEvent.objects.create(
+            title=title,
+            description=_clean_str(payload.get("description"), None),
+            event_date=event_date,
+            type=kind or SiteNewsEvent.Kind.NOTICE,
+            location=_clean_str(payload.get("location"), 128),
+            image=_clean_str(payload.get("image"), 255),
+            is_published=_clean_bool(payload.get("isPublished", False)),
+        )
+        bump()
+        return ok(news_event_admin_data(row), message="News & event created", status=201)
+
+
+class NewsEventDetailView(EnvelopeMixin, APIView):
+    permission_classes = [IsSuperAdmin]
+
+    def patch(self, request, pk):
+        row = get_object_or_404(SiteNewsEvent, pk=pk)
+        payload = request.data or {}
+        if "title" in payload:
+            title = _clean_str(payload["title"], 255)
+            if not title:
+                return Response(
+                    {"success": False, "message": "Title is required.", "errors": {}},
+                    status=HTTP_400_BAD_REQUEST,
+                )
+            row.title = title
+        if "description" in payload:
+            row.description = _clean_str(payload["description"], None)
+        if "eventDate" in payload:
+            event_date = _as_date(payload["eventDate"])
+            if event_date is None:
+                return Response(
+                    {"success": False, "message": "A valid date is required.", "errors": {}},
+                    status=HTTP_400_BAD_REQUEST,
+                )
+            row.event_date = event_date
+        if "type" in payload:
+            kind = _clean_str(payload["type"], 10)
+            if kind not in SiteNewsEvent.Kind.values:
+                return Response(
+                    {"success": False, "message": "Unknown type.", "errors": {}},
+                    status=HTTP_400_BAD_REQUEST,
+                )
+            row.type = kind
+        if "location" in payload:
+            row.location = _clean_str(payload["location"], 128)
+        if "image" in payload:
+            old = row.image
+            row.image = _clean_str(payload["image"], 255)
+            if old and old != row.image:
+                delete_photo(old)
+        if "isPublished" in payload:
+            row.is_published = _clean_bool(payload["isPublished"])
+        row.save()
+        bump()
+        return ok(news_event_admin_data(row), message="News & event updated")
+
+    def delete(self, request, pk):
+        row = get_object_or_404(SiteNewsEvent, pk=pk)
+        if row.image:
+            delete_photo(row.image)
+        row.delete()
+        bump()
+        return ok(None, message="News & event deleted")
+
+
+class FeatureView(EnvelopeMixin, APIView):
+    """Why-choose-us cards."""
+
+    permission_classes = [IsSuperAdmin]
+
+    def get(self, request):
+        return ok([feature_data(f) for f in SiteFeature.objects.all()], message="Features retrieved")
+
+    def post(self, request):
+        payload = request.data or {}
+        title = _clean_str(payload.get("title"), 255)
+        if not title:
+            return Response(
+                {"success": False, "message": "Title is required.", "errors": {}},
+                status=HTTP_400_BAD_REQUEST,
+            )
+        feature = SiteFeature.objects.create(
+            icon=_clean_str(payload.get("icon"), 32),
+            title=title,
+            body=_clean_str(payload.get("body"), 2000),
+            is_active=_clean_bool(payload.get("isActive", True)),
+            sort_order=_safe_int(payload.get("sortOrder"), _next_sort_order(SiteFeature)),
+        )
+        bump()
+        return ok(feature_data(feature), message="Feature created", status=201)
+
+
+class FeatureDetailView(EnvelopeMixin, APIView):
+    permission_classes = [IsSuperAdmin]
+
+    def patch(self, request, pk):
+        feature = get_object_or_404(SiteFeature, pk=pk)
+        payload = request.data or {}
+        if "title" in payload:
+            title = _clean_str(payload["title"], 255)
+            if not title:
+                return Response(
+                    {"success": False, "message": "Title is required.", "errors": {}},
+                    status=HTTP_400_BAD_REQUEST,
+                )
+            feature.title = title
+        if "icon" in payload:
+            feature.icon = _clean_str(payload["icon"], 32)
+        if "body" in payload:
+            feature.body = _clean_str(payload["body"], 2000)
+        if "isActive" in payload:
+            feature.is_active = _clean_bool(payload["isActive"])
+        if "sortOrder" in payload:
+            feature.sort_order = _safe_int(payload["sortOrder"], feature.sort_order)
+        feature.save()
+        bump()
+        return ok(feature_data(feature), message="Feature updated")
+
+    def delete(self, request, pk):
+        get_object_or_404(SiteFeature, pk=pk).delete()
+        bump()
+        return ok(None, message="Feature deleted")
+
+
+class TestimonialView(EnvelopeMixin, APIView):
+    permission_classes = [IsSuperAdmin]
+
+    def get(self, request):
+        return ok(
+            [testimonial_data(t) for t in SiteTestimonial.objects.all()],
+            message="Testimonials retrieved",
+        )
+
+    def post(self, request):
+        payload = request.data or {}
+        quote = _clean_str(payload.get("quote"), 2000)
+        name = _clean_str(payload.get("name"), 255)
+        if not quote or not name:
+            return Response(
+                {"success": False, "message": "Quote and name are required.", "errors": {}},
+                status=HTTP_400_BAD_REQUEST,
+            )
+        testimonial = SiteTestimonial.objects.create(
+            quote=quote,
+            name=name,
+            role=_clean_str(payload.get("role"), 128),
+            photo=_clean_str(payload.get("photo"), 255),
+            is_active=_clean_bool(payload.get("isActive", True)),
+            sort_order=_safe_int(payload.get("sortOrder"), _next_sort_order(SiteTestimonial)),
+        )
+        bump()
+        return ok(testimonial_data(testimonial), message="Testimonial created", status=201)
+
+
+class TestimonialDetailView(EnvelopeMixin, APIView):
+    permission_classes = [IsSuperAdmin]
+
+    def patch(self, request, pk):
+        testimonial = get_object_or_404(SiteTestimonial, pk=pk)
+        payload = request.data or {}
+        if "quote" in payload:
+            quote = _clean_str(payload["quote"], 2000)
+            if not quote:
+                return Response(
+                    {"success": False, "message": "Quote is required.", "errors": {}},
+                    status=HTTP_400_BAD_REQUEST,
+                )
+            testimonial.quote = quote
+        if "name" in payload:
+            name = _clean_str(payload["name"], 255)
+            if not name:
+                return Response(
+                    {"success": False, "message": "Name is required.", "errors": {}},
+                    status=HTTP_400_BAD_REQUEST,
+                )
+            testimonial.name = name
+        if "role" in payload:
+            testimonial.role = _clean_str(payload["role"], 128)
+        if "photo" in payload or "photoPath" in payload:
+            old = testimonial.photo
+            testimonial.photo = _clean_str(
+                payload.get("photo", payload.get("photoPath")), 255
+            )
+            if old and old != testimonial.photo:
+                delete_photo(old)
+        if "isActive" in payload:
+            testimonial.is_active = _clean_bool(payload["isActive"])
+        if "sortOrder" in payload:
+            testimonial.sort_order = _safe_int(payload["sortOrder"], testimonial.sort_order)
+        testimonial.save()
+        bump()
+        return ok(testimonial_data(testimonial), message="Testimonial updated")
+
+    def delete(self, request, pk):
+        testimonial = get_object_or_404(SiteTestimonial, pk=pk)
+        if testimonial.photo:
+            delete_photo(testimonial.photo)
+        testimonial.delete()
+        bump()
+        return ok(None, message="Testimonial deleted")
+
+
+class FaqView(EnvelopeMixin, APIView):
+    permission_classes = [IsSuperAdmin]
+
+    def get(self, request):
+        return ok([faq_data(f) for f in SiteFaq.objects.all()], message="FAQs retrieved")
+
+    def post(self, request):
+        payload = request.data or {}
+        question = _clean_str(payload.get("question"), 255)
+        answer = _clean_str(payload.get("answer"), 5000)
+        if not question or not answer:
+            return Response(
+                {"success": False, "message": "Question and answer are required.", "errors": {}},
+                status=HTTP_400_BAD_REQUEST,
+            )
+        faq = SiteFaq.objects.create(
+            question=question,
+            answer=answer,
+            is_active=_clean_bool(payload.get("isActive", True)),
+            sort_order=_safe_int(payload.get("sortOrder"), _next_sort_order(SiteFaq)),
+        )
+        bump()
+        return ok(faq_data(faq), message="FAQ created", status=201)
+
+
+class FaqDetailView(EnvelopeMixin, APIView):
+    permission_classes = [IsSuperAdmin]
+
+    def patch(self, request, pk):
+        faq = get_object_or_404(SiteFaq, pk=pk)
+        payload = request.data or {}
+        if "question" in payload:
+            question = _clean_str(payload["question"], 255)
+            if not question:
+                return Response(
+                    {"success": False, "message": "Question is required.", "errors": {}},
+                    status=HTTP_400_BAD_REQUEST,
+                )
+            faq.question = question
+        if "answer" in payload:
+            answer = _clean_str(payload["answer"], 5000)
+            if not answer:
+                return Response(
+                    {"success": False, "message": "Answer is required.", "errors": {}},
+                    status=HTTP_400_BAD_REQUEST,
+                )
+            faq.answer = answer
+        if "isActive" in payload:
+            faq.is_active = _clean_bool(payload["isActive"])
+        if "sortOrder" in payload:
+            faq.sort_order = _safe_int(payload["sortOrder"], faq.sort_order)
+        faq.save()
+        bump()
+        return ok(faq_data(faq), message="FAQ updated")
+
+    def delete(self, request, pk):
+        get_object_or_404(SiteFaq, pk=pk).delete()
+        bump()
+        return ok(None, message="FAQ deleted")
+
+
 class HomeContentView(EnvelopeMixin, APIView):
     permission_classes = [IsSuperAdmin]
 
@@ -283,11 +776,16 @@ class HomeContentView(EnvelopeMixin, APIView):
         home = HomeContent.objects.filter(pk=1).first() or HomeContent(pk=1)
         payload = request.data or {}
         mapping = {
+            "statsHeading": "stats_heading",
+            "statsBody": "stats_body",
             "aboutEyebrow": "about_eyebrow",
             "aboutHeading": "about_heading",
             "aboutBody": "about_body",
             "aboutCtaLabel": "about_cta_label",
+            "aboutCtaUrl": "about_cta_url",
             "messageTeaserHeading": "message_teaser_heading",
+            "messageTeaserCtaLabel": "message_teaser_cta_label",
+            "messageTeaserCtaUrl": "message_teaser_cta_url",
             "galleryHeading": "gallery_heading",
             "ctaHeading": "cta_heading",
             "ctaBody": "cta_body",
@@ -295,19 +793,92 @@ class HomeContentView(EnvelopeMixin, APIView):
             "ctaUrl": "cta_url",
             "campusHeading": "campus_heading",
             "campusBody": "campus_body",
+            "mapHeading": "map_heading",
+            "mapBody": "map_body",
+            "mapUrl": "map_url",
+            "admissionHeading": "admission_heading",
+            "admissionBody": "admission_body",
+            "featuresHeading": "features_heading",
+            "featuresBody": "features_body",
+            "noticeBoardHeading": "notice_board_heading",
+            "noticeBoardBody": "notice_board_body",
+            "testimonialsHeading": "testimonials_heading",
+            "testimonialsBody": "testimonials_body",
+            "faqHeading": "faq_heading",
+            "faqBody": "faq_body",
         }
         for key, attr in mapping.items():
             if key in payload:
                 setattr(home, attr, _clean_str(payload[key]))
+        if "messageTeaserRole" in payload:
+            role = _clean_str(payload["messageTeaserRole"], 12)
+            if role not in ("", "chairperson", "principal"):
+                return Response(
+                    {"success": False, "message": "Unknown message teaser role.", "errors": {}},
+                    status=HTTP_400_BAD_REQUEST,
+                )
+            home.message_teaser_role = role
         if "galleryLimit" in payload:
             try:
                 home.gallery_limit = max(1, min(int(payload["galleryLimit"]), 24))
+            except (TypeError, ValueError):
+                pass
+        if "noticeBoardLimit" in payload:
+            try:
+                home.notice_board_limit = max(1, min(int(payload["noticeBoardLimit"]), 12))
+            except (TypeError, ValueError):
+                pass
+        if "heroMode" in payload:
+            mode = _clean_str(payload["heroMode"], 10)
+            if mode not in ("slider", "single"):
+                return Response(
+                    {"success": False, "message": "Unknown hero mode.", "errors": {}},
+                    status=HTTP_400_BAD_REQUEST,
+                )
+            home.hero_mode = mode
+        if "heroInterval" in payload:
+            try:
+                home.hero_interval = max(2, min(int(payload["heroInterval"]), 20))
             except (TypeError, ValueError):
                 pass
         if "aboutImage" in payload:
             self._replace(home, "about_image", payload["aboutImage"])
         if "ctaImage" in payload:
             self._replace(home, "cta_image", payload["ctaImage"])
+        if "mapEmbed" in payload:
+            home.map_embed = _sanitise_map_embed(payload["mapEmbed"])
+        if "mapCampusId" in payload:
+            raw = payload["mapCampusId"]
+            campus = None
+            if raw not in (None, "", 0, "0"):
+                try:
+                    campus = Campus.objects.filter(pk=int(raw)).first()
+                except (TypeError, ValueError):
+                    campus = None
+            # Older rows may predate the auto-resolve: fill it in now so the
+            # public map works without re-saving the campus itself.
+            if campus and not campus.map_embed and campus.map_url:
+                campus.map_embed = resolve_map_embed(campus.map_url)
+                campus.save()
+            home.map_campus = campus
+        if "sections" in payload:
+            sections = payload.get("sections")
+            if not isinstance(sections, dict):
+                return Response(
+                    {"success": False, "message": "sections must be an object.", "errors": {}},
+                    status=HTTP_400_BAD_REQUEST,
+                )
+            for key, attr in HOME_SECTION_FLAGS.items():
+                if key in sections:
+                    setattr(home, attr, _clean_bool(sections[key]))
+        if "sectionOrder" in payload:
+            raw_order = payload.get("sectionOrder")
+            if not isinstance(raw_order, list):
+                return Response(
+                    {"success": False, "message": "sectionOrder must be a list.", "errors": {}},
+                    status=HTTP_400_BAD_REQUEST,
+                )
+            home.section_order = normalise_home_section_order(raw_order)
         home.save()
         bump()
         return ok(home_data(home), message="Home content updated")
@@ -340,8 +911,11 @@ class CampusView(EnvelopeMixin, APIView):
             address=_clean_str(payload.get("address"), 512),
             phone=_clean_str(payload.get("phone"), 64),
             email=_clean_str(payload.get("email"), 254),
-            image=_clean_str(payload.get("image"), 255),
+            image=_clean_str(
+                payload["image"] if "image" in payload else payload.get("imagePath"), 255
+            ),
             map_url=_clean_str(payload.get("mapUrl"), 255),
+            map_embed=resolve_map_embed(_clean_str(payload.get("mapUrl"), 255)),
             facilities=_clean_list(payload.get("facilities")),
             is_main=payload.get("isMain") is True,
             is_active=payload.get("isActive", True) is not False,
@@ -371,11 +945,16 @@ class CampusDetailView(EnvelopeMixin, APIView):
             campus.is_active = payload["isActive"] is not False
         if "sortOrder" in payload:
             campus.sort_order = int(payload["sortOrder"] or 0)
+        # A changed share link gets re-resolved into an embeddable URL.
+        if "mapUrl" in payload:
+            campus.map_embed = resolve_map_embed(campus.map_url)
         old = campus.image
-        if "image" in payload:
-            campus.image = _clean_str(payload["image"], 255)
+        # Admin payloads round-trip `imagePath` (the GET name); accept both.
+        image_supplied = "image" in payload or "imagePath" in payload
+        if image_supplied:
+            campus.image = _clean_str(payload.get("image", payload.get("imagePath")), 255)
         campus.save()
-        if "image" in payload and old and old != campus.image:
+        if image_supplied and old and old != campus.image:
             delete_photo(old)
         bump()
         return ok(campus_data(campus), message="Campus updated")
@@ -387,6 +966,90 @@ class CampusDetailView(EnvelopeMixin, APIView):
         campus.delete()
         bump()
         return ok(None, message="Campus deleted")
+
+
+class CommitteeView(EnvelopeMixin, APIView):
+    permission_classes = [IsSuperAdmin]
+
+    def get(self, request):
+        return ok(
+            [committee_member_data(m) for m in CommitteeMember.objects.all()],
+            message="Committee members retrieved",
+        )
+
+    def post(self, request):
+        payload = request.data or {}
+        position = _clean_str(payload.get("position"), 128)
+        name = _clean_str(payload.get("name"), 255)
+        if not position or not name:
+            return Response(
+                {
+                    "success": False,
+                    "message": "Position and name are required.",
+                    "errors": {},
+                },
+                status=HTTP_400_BAD_REQUEST,
+            )
+        member = CommitteeMember.objects.create(
+            position=position,
+            name=name,
+            designation=_clean_str(payload.get("designation"), 255),
+            phone=_clean_str(payload.get("phone"), 64),
+            email=_clean_str(payload.get("email"), 254),
+            note=_clean_str(payload.get("note"), 2000),
+            photo=_clean_str(payload.get("photo"), 255),
+            is_active=payload.get("isActive", True) is not False,
+            sort_order=_safe_int(payload.get("sortOrder")),
+        )
+        bump()
+        return ok(committee_member_data(member), message="Committee member created", status=201)
+
+
+class CommitteeDetailView(EnvelopeMixin, APIView):
+    permission_classes = [IsSuperAdmin]
+
+    def patch(self, request, pk):
+        member = get_object_or_404(CommitteeMember, pk=pk)
+        payload = request.data or {}
+        for key, attr, limit in (
+            ("position", "position", 128),
+            ("name", "name", 255),
+            ("designation", "designation", 255),
+            ("phone", "phone", 64),
+            ("email", "email", 254),
+            ("note", "note", 2000),
+        ):
+            if key in payload:
+                setattr(member, attr, _clean_str(payload[key], limit))
+        if not member.position or not member.name:
+            return Response(
+                {
+                    "success": False,
+                    "message": "Position and name are required.",
+                    "errors": {},
+                },
+                status=HTTP_400_BAD_REQUEST,
+            )
+        if "isActive" in payload:
+            member.is_active = payload["isActive"] is not False
+        if "sortOrder" in payload:
+            member.sort_order = _safe_int(payload["sortOrder"])
+        old = member.photo
+        if "photo" in payload:
+            member.photo = _clean_str(payload["photo"], 255)
+        member.save()
+        if "photo" in payload and old and old != member.photo:
+            delete_photo(old)
+        bump()
+        return ok(committee_member_data(member), message="Committee member updated")
+
+    def delete(self, request, pk):
+        member = get_object_or_404(CommitteeMember, pk=pk)
+        if member.photo:
+            delete_photo(member.photo)
+        member.delete()
+        bump()
+        return ok(None, message="Committee member deleted")
 
 
 class AboutContentView(EnvelopeMixin, APIView):
@@ -405,20 +1068,24 @@ class AboutContentView(EnvelopeMixin, APIView):
         ):
             if key in payload:
                 setattr(about, attr, _clean_str(payload[key]))
-        # Values may be [{title, body}] strings — normalised to the dict shape.
-        if "values" in payload:
-            raw = payload["values"]
-            if isinstance(raw, list):
-                values = []
-                for value in raw[:20]:
-                    if isinstance(value, dict):
-                        title = _clean_str(value.get("title"), 255)
-                        body = _clean_str(value.get("body"), 2000)
-                        if title:
-                            values.append({"title": title, "body": body})
-                    elif isinstance(value, str) and value.strip():
-                        values.append({"title": value.strip()[:255], "body": ""})
-                about.values = values
+        # Values / extra sections may be [{title, body}] or plain strings —
+        # both are normalised to the dict shape.
+        for field in ("values", "sections"):
+            if field not in payload:
+                continue
+            raw = payload[field]
+            if not isinstance(raw, list):
+                continue
+            rows = []
+            for row in raw[:20]:
+                if isinstance(row, dict):
+                    title = _clean_str(row.get("title"), 255)
+                    body = _clean_str(row.get("body"), 2000)
+                    if title:
+                        rows.append({"title": title, "body": body})
+                elif isinstance(row, str) and row.strip():
+                    rows.append({"title": row.strip()[:255], "body": ""})
+            setattr(about, field, rows)
         old = about.image
         if "image" in payload:
             about.image = _clean_str(payload["image"], 255)
@@ -555,8 +1222,13 @@ class DigiClassContentView(EnvelopeMixin, APIView):
             else DigiClassItem.objects.all()
         )
         content = DigiClassContent.objects.filter(pk=1).first()
-        payload = digi_class_data(content, items=[digi_item_data(i) for i in items])
-        return ok(payload, message="DigiClass content retrieved")
+        sections = DigiClassSection.objects.all()
+        payload = digi_class_data(
+            content,
+            items=[digi_item_data(i) for i in items],
+            sections=[digi_section_data(s) for s in sections],
+        )
+        return ok(payload, message="Digital Class content retrieved")
 
     def put(self, request):
         content = DigiClassContent.objects.filter(pk=1).first() or DigiClassContent(pk=1)
@@ -571,7 +1243,11 @@ class DigiClassContentView(EnvelopeMixin, APIView):
         if old and old != content.image:
             delete_photo(old)
         bump()
-        return ok(digi_class_data(content), message="DigiClass content updated")
+        sections = DigiClassSection.objects.all()
+        return ok(
+            digi_class_data(content, sections=[digi_section_data(s) for s in sections]),
+            message="Digital Class content updated",
+        )
 
 
 class DigiItemView(EnvelopeMixin, APIView):
@@ -580,7 +1256,7 @@ class DigiItemView(EnvelopeMixin, APIView):
     def get(self, request):
         items = DigiClassItem.objects.all()
         return ok(
-            [digi_item_data(i) for i in items], message="DigiClass items retrieved"
+            [digi_item_data(i) for i in items], message="Digital Class items retrieved"
         )
 
     def post(self, request):
@@ -591,14 +1267,21 @@ class DigiItemView(EnvelopeMixin, APIView):
                 {"success": False, "message": "Title is required.", "errors": {}},
                 status=HTTP_400_BAD_REQUEST,
             )
+        raw_order = payload.get("sortOrder")
+        group = _digi_item_group(payload.get("group"))
         item = DigiClassItem.objects.create(
             title=title,
             description=_clean_str(payload.get("description")),
             image=_clean_str(payload.get("image"), 255),
             link=_clean_str(payload.get("link"), 255),
             category=_clean_str(payload.get("category"), 64),
+            group=group,
             is_active=payload.get("isActive", True) is not False,
-            sort_order=int(payload.get("sortOrder") or 0),
+            sort_order=(
+                _safe_int(raw_order)
+                if raw_order not in (None, "")
+                else _next_item_sort_order(group)
+            ),
         )
         bump()
         data = digi_class_data(DigiClassContent.objects.filter(pk=1).first())
@@ -617,12 +1300,22 @@ class DigiItemDetailView(EnvelopeMixin, APIView):
         ):
             if key in payload:
                 setattr(item, attr, _clean_str(payload[key]) if attr != "sort_order" else payload[key])
+        old_group = item.group
+        if "group" in payload:
+            new_group = _digi_item_group(payload["group"])
+            item.group = new_group
+            # Moving a card between sections puts it at the end of the target
+            # section instead of reusing a position from the old one.
+            if new_group != old_group and "sortOrder" not in payload:
+                item.sort_order = _next_item_sort_order(new_group)
         if "isActive" in payload:
             item.is_active = payload["isActive"] is not False
         old = item.image
         if "image" in payload:
             item.image = _clean_str(payload["image"], 255)
         item.save()
+        if item.group != old_group:
+            _renumber_items(old_group)
         if old and old != item.image:
             delete_photo(old)
         bump()
@@ -630,11 +1323,87 @@ class DigiItemDetailView(EnvelopeMixin, APIView):
 
     def delete(self, request, pk):
         item = get_object_or_404(DigiClassItem, pk=pk)
+        group = item.group
         if item.image:
             delete_photo(item.image)
         item.delete()
+        _renumber_items(group)
         bump()
         return ok(None, message="Item deleted")
+
+
+class DigiSectionView(EnvelopeMixin, APIView):
+    permission_classes = [IsSuperAdmin]
+
+    def get(self, request):
+        sections = DigiClassSection.objects.all()
+        return ok(
+            [digi_section_data(s) for s in sections], message="Sections retrieved"
+        )
+
+    def post(self, request):
+        payload = request.data or {}
+        title = _clean_str(payload.get("title"), 255)
+        if not title:
+            return Response(
+                {"success": False, "message": "Section title is required.", "errors": {}},
+                status=HTTP_400_BAD_REQUEST,
+            )
+        raw_order = payload.get("sortOrder")
+        section = DigiClassSection.objects.create(
+            key=_unique_section_key(title),
+            title=title,
+            subtitle=_clean_str(payload.get("subtitle")),
+            sort_order=(
+                _safe_int(raw_order)
+                if raw_order not in (None, "")
+                else _next_sort_order(DigiClassSection)
+            ),
+            is_active=payload.get("isActive", True) is not False,
+        )
+        bump()
+        return ok(digi_section_data(section), message="Section created", status=201)
+
+
+class DigiSectionDetailView(EnvelopeMixin, APIView):
+    permission_classes = [IsSuperAdmin]
+
+    def patch(self, request, pk):
+        section = get_object_or_404(DigiClassSection, pk=pk)
+        payload = request.data or {}
+        if "title" in payload:
+            title = _clean_str(payload["title"], 255)
+            if not title:
+                return Response(
+                    {"success": False, "message": "Section title is required.", "errors": {}},
+                    status=HTTP_400_BAD_REQUEST,
+                )
+            section.title = title
+        if "subtitle" in payload:
+            section.subtitle = _clean_str(payload["subtitle"])
+        if "sortOrder" in payload:
+            section.sort_order = int(payload["sortOrder"] or 0)
+        if "isActive" in payload:
+            section.is_active = payload["isActive"] is not False
+        section.save()
+        bump()
+        return ok(digi_section_data(section), message="Section updated")
+
+    def delete(self, request, pk):
+        section = get_object_or_404(DigiClassSection, pk=pk)
+        used = DigiClassItem.objects.filter(group=section.key).count()
+        if used:
+            return Response(
+                {
+                    "success": False,
+                    "message": f"Move or delete the {used} item(s) in this section first.",
+                    "errors": {},
+                },
+                status=HTTP_400_BAD_REQUEST,
+            )
+        section.delete()
+        bump()
+        return ok(None, message="Section deleted")
 
 
 class AlbumView(EnvelopeMixin, APIView):

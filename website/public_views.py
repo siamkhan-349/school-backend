@@ -13,6 +13,7 @@ when the website module is off — a disabled site simply does not exist.
 import hashlib
 import json
 
+from django.utils import timezone
 from rest_framework.permissions import AllowAny
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
@@ -24,42 +25,62 @@ from .models import (
     AboutContent,
     AdmissionContent,
     Campus,
+    CommitteeMember,
     ContactInfo,
     ContactMessage,
     CustomPage,
     DigiClassContent,
     DigiClassItem,
+    DigiClassSection,
     GalleryAlbum,
     HeroSlide,
     HomeContent,
+    SiteFaq,
+    SiteFeature,
     SiteMessage,
+    SiteNewsEvent,
+    SiteNotice,
     SiteStat,
+    SiteTestimonial,
     WebsiteConfig,
 )
 from .serializers import (
     about_data,
     admission_data,
+    admission_spotlight_data,
     album_data,
     campus_data,
+    committee_member_data,
     config_data,
     contact_info_data,
     contact_message_data,
     custom_page_data,
     digi_class_data,
     digi_item_data,
+    digi_section_data,
+    faq_data,
+    feature_data,
     home_data,
+    home_map_data,
+    home_section_order,
+    home_sections,
     message_data,
+    site_news_event_data,
+    notice_data,
     slide_data,
     stat_data,
+    testimonial_data,
 )
 from .mailer import send_contact_email
 
 FIXED_NAV = [
     {"key": "home", "label": "Home", "path": "/"},
     {"key": "about", "label": "About Us", "path": "/about"},
+    {"key": "committee", "label": "Managing Committee", "path": "/managing-committee"},
     {"key": "messages", "label": "Messages", "path": "/messages"},
     {"key": "admission", "label": "Admission", "path": "/admission"},
-    {"key": "digi-class", "label": "Digital Class", "path": "/digi-class"},
+    {"key": "notices", "label": "Notices", "path": "/notices"},
+    {"key": "digital-class", "label": "Digital Class", "path": "/digital-class"},
     {"key": "gallery", "label": "Gallery", "path": "/gallery"},
     {"key": "contact", "label": "Contact Us", "path": "/contact"},
 ]
@@ -142,29 +163,76 @@ class SitePublicView(APIView):
         slides = [slide_data(s) for s in HeroSlide.objects.filter(is_active=True)]
         stats = [stat_data(s) for s in SiteStat.objects.filter(is_active=True)]
         campuses = [campus_data(c) for c in Campus.objects.filter(is_active=True)]
+        notices = [notice_data(n) for n in SiteNotice.objects.filter(is_active=True)]
+        # The /notices board is fed exclusively by the Website → News & Events
+        # tab. Rows the super admin has not published yet stay hidden unless a
+        # super admin is previewing the draft.
+        board_news = SiteNewsEvent.objects.order_by("-event_date", "-id")
+        if not preview:
+            board_news = board_news.filter(is_published=True)
+        board_notices = [site_news_event_data(row) for row in board_news]
+        board_limit = max(1, min((home.notice_board_limit if home else 5) or 5, 12))
+        today = timezone.localdate()
+        latest_notices = sorted(
+            (
+                row
+                for row in board_notices
+                if row["kind"] not in ("event", "meeting")
+            ),
+            key=lambda row: (row["publishedOn"], row["id"]),
+            reverse=True,
+        )[:board_limit]
+        upcoming_events = sorted(
+            (
+                row
+                for row in board_notices
+                if row["kind"] in ("event", "meeting") and row["eventDate"] >= today.isoformat()
+            ),
+            key=lambda row: row["eventDate"],
+        )[:board_limit]
+        features = [
+            feature_data(f) for f in SiteFeature.objects.filter(is_active=True)
+        ]
+        testimonials = [
+            testimonial_data(t)
+            for t in SiteTestimonial.objects.filter(is_active=True)
+        ]
+        faqs = [faq_data(f) for f in SiteFaq.objects.filter(is_active=True)]
 
-        # Homepage message teaser: first active principal (or chairperson).
+        # Homepage message teaser: the role pinned in Home Content, else the
+        # first active principal, else the first active message of any role.
         teaser = None
-        msg = SiteMessage.objects.filter(
-            is_active=True, role=SiteMessage.Role.PRINCIPAL
-        ).first() or SiteMessage.objects.filter(is_active=True).first()
+        wanted_role = home.message_teaser_role if home else ""
+        msg = None
+        if wanted_role in ("chairperson", "principal"):
+            msg = SiteMessage.objects.filter(
+                is_active=True, role=wanted_role
+            ).first()
+        if msg is None:
+            msg = SiteMessage.objects.filter(
+                is_active=True, role=SiteMessage.Role.PRINCIPAL
+            ).first() or SiteMessage.objects.filter(is_active=True).first()
         if msg is not None:
             excerpt = " ".join(msg.body.split())
             if len(excerpt) > 220:
                 excerpt = excerpt[:220].rstrip() + "…"
+            fallback_heading = (
+                "Message from our Chairperson"
+                if msg.role == "chairperson"
+                else "Message from our Principal"
+            )
             teaser = {
-                "heading": (
-                    home.message_teaser_heading
-                    if home
-                    else ("Message from our Principal" if msg.role == "principal" else "Message")
-                ),
+                "heading": (home.message_teaser_heading if home else "") or fallback_heading,
                 "name": msg.name,
                 "designation": msg.designation,
                 "photoUrl": f"/media/{msg.photo}" if msg.photo else "",
                 "excerpt": excerpt,
+                "ctaLabel": (home.message_teaser_cta_label if home else "") or "Read full message",
+                "ctaUrl": (home.message_teaser_cta_url if home else "") or "/messages",
             }
 
         dgi_items = list(DigiClassItem.objects.filter(is_active=True))
+        digi_sections = list(DigiClassSection.objects.filter(is_active=True))
         albums = []
         for album in GalleryAlbum.objects.filter(is_active=True):
             images = list(album.images.all())
@@ -176,19 +244,30 @@ class SitePublicView(APIView):
 
         published_pages = [custom_page_data(p) for p in CustomPage.objects.filter(is_published=True)]
 
+        config_payload = config_data(config)
+        # Raw storage paths are management-only; the public payload only needs
+        # the ready-to-use URLs above.
+        for path_key in ("logoPath", "logoFullPath", "faviconPath", "ogImagePath"):
+            config_payload.pop(path_key, None)
+
         payload = {
-            "config": config_data(config),
+            "config": config_payload,
             "nav": self._nav(config, preview),
+            "notices": notices,
             "home": {
+                "heroMode": (home.hero_mode or "slider") if home else "slider",
+                "heroInterval": (home.hero_interval if home else 6) or 6,
                 "slides": slides,
                 "stats": stats,
+                "statsHeading": home.stats_heading if home else "",
+                "statsBody": home.stats_body if home else "",
                 "aboutTeaser": {
                     "eyebrow": home.about_eyebrow if home else "",
                     "heading": home.about_heading if home else "",
                     "body": home.about_body if home else "",
                     "imageUrl": f"/media/{home.about_image}" if home and home.about_image else "",
                     "ctaLabel": home.about_cta_label if home else "",
-                    "ctaUrl": "/about",
+                    "ctaUrl": (home.about_cta_url if home else "") or "/about",
                 },
                 "messageTeaser": teaser,
                 "galleryPreview": [
@@ -207,21 +286,54 @@ class SitePublicView(APIView):
                 "campusHeading": home.campus_heading if home else "",
                 "campusBody": home.campus_body if home else "",
                 "galleryHeading": home.gallery_heading if home else "",
+                "map": home_map_data(home),
+                "admissionSpotlight": admission_spotlight_data(admission, home),
+                "noticeBoard": {
+                    "heading": home.notice_board_heading if home else "",
+                    "body": home.notice_board_body if home else "",
+                    "limit": board_limit,
+                    "notices": latest_notices,
+                    "events": upcoming_events,
+                },
+                "features": {
+                    "heading": home.features_heading if home else "",
+                    "body": home.features_body if home else "",
+                    "items": features,
+                },
+                "testimonials": {
+                    "heading": home.testimonials_heading if home else "",
+                    "body": home.testimonials_body if home else "",
+                    "items": testimonials,
+                },
+                "faq": {
+                    "heading": home.faq_heading if home else "",
+                    "body": home.faq_body if home else "",
+                    "items": faqs,
+                },
+                "sections": home_sections(home),
+                "sectionOrder": home_section_order(home),
             },
+            "boardNotices": board_notices,
             "about": about_data(about),
+            "committee": [
+                committee_member_data(m)
+                for m in CommitteeMember.objects.filter(is_active=True)
+            ],
             "messages": [
                 message_data(m) for m in SiteMessage.objects.filter(is_active=True)
             ],
             "admission": admission_data(admission),
             "digiClass": digi_class_data(
-                digi, items=[digi_item_data(i) for i in dgi_items]
+                digi,
+                items=[digi_item_data(i) for i in dgi_items],
+                sections=[digi_section_data(s) for s in digi_sections],
             ),
             "albums": albums,
             "contact": contact_info_data(contact),
             "pages": published_pages,
         }
 
-        etag = self._etag(config, payload)
+        etag = self._etag(config, board_notices)
         response = ok(payload, message="Site content")
         response["ETag"] = etag
         # ``no-cache`` (not ``max-age``): the browser may store the payload but
@@ -241,6 +353,10 @@ class SitePublicView(APIView):
     @staticmethod
     def _nav(config, preview):
         hidden = set(config.hidden_nav_keys or [])
+        # The page used to be /digi-class; keep hiding it for configs saved
+        # before the rename.
+        if "digi-class" in hidden:
+            hidden.add("digital-class")
         items = [item for item in FIXED_NAV if item["key"] not in hidden]
         for page in CustomPage.objects.filter(
             is_published=True, show_in_nav=True
@@ -249,18 +365,70 @@ class SitePublicView(APIView):
         return items
 
     @staticmethod
-    def _etag(config, payload):
+    def _etag(config, board_notices):
         """Strong ETag from the content version + a hash of computed extras.
 
-        The version bumps on every management write; the hash covers the
-        fields derived from live school data rather than website content, so
-        a config change the bump cannot see still validates correctly.
+        The version bumps on every management write — including the Website →
+        News & Events tab, which feeds the board — so the hash is a belt-and-
+        braces guard for anything the version could miss. Without it a browser
+        revalidating after a board edit could keep its old 304.
         """
         facet = json.dumps(
-            {"v": config.content_version, "hidden": config.hidden_nav_keys or []},
+            {
+                "v": config.content_version,
+                "hidden": config.hidden_nav_keys or [],
+                "board": board_notices,
+            },
             sort_keys=True,
+            default=str,
         )
         return 'W/"site-%s-%s"' % (config.content_version, hashlib.md5(facet.encode("utf-8")).hexdigest()[:12])
+
+
+class SitePublicEventView(APIView):
+    """``GET /public/events`` — the public board rows on their own.
+
+    The aggregate ``/public/site`` payload already embeds the same rows; this
+    endpoint exists for clients that only need the board (filters: ``type``,
+    ``upcoming=1``, ``limit``). The rows are the Website → News & Events items
+    — the school-management module never surfaces here.
+    """
+
+    permission_classes = [AllowAny]
+    authentication_classes = [ForgivingJWTAuthentication]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "public_site"
+
+    def get(self, request):
+        if not module_enabled("website"):
+            return _unavailable()
+        config = WebsiteConfig.objects.filter(pk=1).first()
+        if config is None or not config.is_published:
+            return _unavailable()
+
+        rows = SiteNewsEvent.objects.filter(is_published=True)
+        kind = str(request.query_params.get("type") or "").strip()
+        if kind:
+            if kind not in SiteNewsEvent.Kind.values:
+                from rest_framework.response import Response
+
+                return Response(
+                    {"success": False, "message": "Unknown event type.", "errors": {}},
+                    status=400,
+                )
+            rows = rows.filter(type=kind)
+        if request.query_params.get("upcoming") in ("1", "true"):
+            rows = rows.filter(event_date__gte=timezone.localdate())
+
+        try:
+            limit = int(request.query_params.get("limit") or 100)
+        except (TypeError, ValueError):
+            limit = 100
+        limit = max(1, min(limit, 100))
+        return ok(
+            [site_news_event_data(row) for row in rows[:limit]],
+            message="Public events",
+        )
 
 
 class SiteContactView(APIView):

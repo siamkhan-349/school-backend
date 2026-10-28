@@ -22,9 +22,11 @@ from .models import CustomPage, WebsiteConfig
 
 FIXED_SITEMAP_PATHS = [
     "/about",
+    "/managing-committee",
     "/messages",
     "/admission",
-    "/digi-class",
+    "/notices",
+    "/digital-class",
     "/gallery",
     "/contact",
 ]

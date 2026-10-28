@@ -6,11 +6,13 @@ from django.db.models import Q
 from rest_framework import serializers
 from rest_framework.response import Response
 from rest_framework.status import HTTP_400_BAD_REQUEST
+from rest_framework.views import APIView
 from rest_framework.viewsets import ModelViewSet
 
 from core.api import EnvelopeMixin, as_datetime_iso, ok
 from core.permissions import ModuleGatePermission
 from students.permissions import MANAGEMENT_ROLES, IsManagementStaffOrReadOnly
+from website.uploads import save_image
 
 from .models import Event
 
@@ -23,6 +25,7 @@ class EventFrontSerializer(serializers.Serializer):
     publishDate = serializers.DateField(source="publish_date", required=False, allow_null=True, format="%Y-%m-%d")
     type = serializers.CharField()
     location = serializers.CharField()
+    imageUrl = serializers.CharField(source="image", required=False, allow_blank=True)
     audience = serializers.CharField()
     status = serializers.CharField()
     createdAt = serializers.SerializerMethodField()
@@ -93,6 +96,7 @@ class EventViewSet(EnvelopeMixin, ModelViewSet):
             publish_date=payload.get("publishDate"),
             type=payload.get("type", Event.Type.NOTICE),
             location=payload.get("location", ""),
+            image=payload.get("imageUrl", "") or "",
             audience=audience,
             status=payload.get("status", Event.Status.DRAFT),
         )
@@ -113,6 +117,7 @@ class EventViewSet(EnvelopeMixin, ModelViewSet):
             "publishDate": "publish_date",
             "type": "type",
             "location": "location",
+            "imageUrl": "image",
             "audience": "audience",
             "status": "status",
         }
@@ -132,3 +137,32 @@ class EventViewSet(EnvelopeMixin, ModelViewSet):
         event = self.get_object()
         event.delete()
         return ok(None, message="Event deleted")
+
+
+class EventImageView(EnvelopeMixin, APIView):
+    """``POST /events/image`` — multipart image upload for a Notice & Event.
+
+    The client uploads here first, then stores the returned ``path`` as
+    ``imageUrl`` on the event (upload and save stay separate). Stored under
+    ``photos/news/`` by the shared website pipeline.
+    """
+
+    permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
+
+    def post(self, request):
+        uploaded = request.FILES.get("file") or request.FILES.get("image")
+        if uploaded is None:
+            return Response(
+                {"success": False, "message": "No image uploaded.", "errors": {}},
+                status=HTTP_400_BAD_REQUEST,
+            )
+        try:
+            path = save_image(uploaded, "news", request.data.get("name") or uploaded.name)
+        except ValueError as exc:
+            return Response(
+                {"success": False, "message": str(exc), "errors": {}},
+                status=HTTP_400_BAD_REQUEST,
+            )
+        from core.photos import photo_url
+
+        return ok({"path": path, "url": photo_url(path)}, message="Image uploaded", status=201)
