@@ -200,15 +200,21 @@ home.save()
 
 HeroSlide.objects.all().delete()
 HeroSlide.objects.bulk_create([
-    HeroSlide(image="photos/website/hero_1.svg", title="Welcome to Sunrise Model School",
+    HeroSlide(image="photos/website/hero_1.svg", eyebrow="Inspiring Young Minds",
+              title="Sunrise Model School",
               subtitle="Nurturing curious minds for 35 years — from playgroup to higher secondary.",
-              cta_label="Explore Admissions", cta_url="/admission", sort_order=0),
-    HeroSlide(image="photos/website/hero_2.svg", title="Knowledge that travels far",
+              cta_label="Explore Admissions", cta_url="/admission",
+              secondary_cta_label="Our Programs", secondary_cta_url="/digital-class", sort_order=0),
+    HeroSlide(image="photos/website/hero_2.svg", eyebrow="Beyond the Classroom",
+              title="Knowledge that travels far",
               subtitle="A library, labs and clubs that turn classroom lessons into lifelong skills.",
-              cta_label="Our Programs", cta_url="/digital-class", sort_order=1),
-    HeroSlide(image="photos/website/hero_3.svg", title="Where curiosity meets opportunity",
+              cta_label="Our Programs", cta_url="/digital-class",
+              secondary_cta_label="About Us", secondary_cta_url="/about", sort_order=1),
+    HeroSlide(image="photos/website/hero_3.svg", eyebrow="Where Curiosity Meets Opportunity",
+              title="Science, Sport and the Arts",
               subtitle="Science fairs, Olympiad teams and a robotics studio under one roof.",
-              cta_label="Visit Campus", cta_url="/contact", sort_order=2),
+              cta_label="Visit Campus", cta_url="/contact",
+              secondary_cta_label="Watch Film", secondary_cta_url="/gallery", sort_order=2),
 ])
 
 SiteStat.objects.all().delete()

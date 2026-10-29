@@ -16,7 +16,7 @@ from rest_framework.status import HTTP_400_BAD_REQUEST, HTTP_404_NOT_FOUND
 from rest_framework.views import APIView
 
 from accounts.permissions import IsSuperAdmin
-from core.api import EnvelopeMixin, ok, as_date_iso
+from core.api import EnvelopeMixin, EnvelopePagination, ok, as_date_iso
 from core.photos import photo_url, delete_photo
 
 from .models import (
@@ -43,6 +43,7 @@ from .models import (
     SiteTestimonial,
     WebsiteConfig,
     WebsiteEmailSettings,
+    WebPageCopy,
 )
 from .crypto import encrypt, decrypt
 from .mailer import send_contact_email, send_test_email
@@ -64,6 +65,7 @@ from .serializers import (
     digi_item_data,
     digi_section_data,
     email_settings_data,
+    page_copy_data,
     faq_data,
     feature_data,
     home_data,
@@ -302,9 +304,12 @@ class SliderView(EnvelopeMixin, APIView):
                 payload["image"] if "image" in payload else payload.get("imagePath"), 255
             ),
             title=title,
+            eyebrow=_clean_str(payload.get("eyebrow"), 80),
             subtitle=_clean_str(payload.get("subtitle"), 512),
             cta_label=_clean_str(payload.get("ctaLabel"), 64),
             cta_url=_clean_str(payload.get("ctaUrl"), 255),
+            secondary_cta_label=_clean_str(payload.get("secondaryCtaLabel"), 64),
+            secondary_cta_url=_clean_str(payload.get("secondaryCtaUrl"), 255),
             is_active=payload.get("isActive", True) is not False,
             sort_order=int(payload.get("sortOrder") or 0),
         )
@@ -324,8 +329,10 @@ class SliderDetailView(EnvelopeMixin, APIView):
                 status=HTTP_400_BAD_REQUEST,
             )
         mapping = {
-            "title": "title", "subtitle": "subtitle", "ctaLabel": "cta_label",
-            "ctaUrl": "cta_url", "sortOrder": "sort_order",
+            "title": "title", "eyebrow": "eyebrow", "subtitle": "subtitle",
+            "ctaLabel": "cta_label", "ctaUrl": "cta_url",
+            "secondaryCtaLabel": "secondary_cta_label",
+            "secondaryCtaUrl": "secondary_cta_url", "sortOrder": "sort_order",
         }
         for key, attr in mapping.items():
             if key in payload:
@@ -481,9 +488,17 @@ class NewsEventView(EnvelopeMixin, APIView):
 
     def get(self, request):
         rows = SiteNewsEvent.objects.order_by("-event_date", "-id")
-        return ok(
-            [news_event_admin_data(row) for row in rows],
-            message="News & events retrieved",
+        # Standard {items, pagination} page (page/perPage query params), the
+        # same contract the school frontend's AppPagination component expects.
+        paginator = EnvelopePagination()
+        page = paginator.paginate_queryset(rows, request, view=self)
+        if page is None:
+            return ok(
+                [news_event_admin_data(row) for row in rows],
+                message="News & events retrieved",
+            )
+        return paginator.get_paginated_response(
+            [news_event_admin_data(row) for row in page]
         )
 
     def post(self, request):
@@ -811,8 +826,8 @@ class HomeContentView(EnvelopeMixin, APIView):
             if key in payload:
                 setattr(home, attr, _clean_str(payload[key]))
         if "messageTeaserRole" in payload:
-            role = _clean_str(payload["messageTeaserRole"], 12)
-            if role not in ("", "chairperson", "principal"):
+            role = _clean_str(payload["messageTeaserRole"], 40)
+            if role != "" and not SiteMessage.objects.filter(role=role).exists():
                 return Response(
                     {"success": False, "message": "Unknown message teaser role.", "errors": {}},
                     status=HTTP_400_BAD_REQUEST,
@@ -1097,7 +1112,7 @@ class AboutContentView(EnvelopeMixin, APIView):
 
 
 class MessagesView(EnvelopeMixin, APIView):
-    """Chairperson + Principal message rows (the fixed /messages page)."""
+    """The school's people messages, shown first-to-last on /messages."""
 
     permission_classes = [IsSuperAdmin]
 
@@ -1107,12 +1122,6 @@ class MessagesView(EnvelopeMixin, APIView):
 
     def post(self, request):
         payload = request.data or {}
-        role = str(payload.get("role") or "")
-        if role not in (SiteMessage.Role.CHAIRPERSON, SiteMessage.Role.PRINCIPAL):
-            return Response(
-                {"success": False, "message": "Role must be chairperson or principal.", "errors": {}},
-                status=HTTP_400_BAD_REQUEST,
-            )
         name = _clean_str(payload.get("name"), 255)
         body = _clean_str(payload.get("body"))
         if not name or not body:
@@ -1120,16 +1129,42 @@ class MessagesView(EnvelopeMixin, APIView):
                 {"success": False, "message": "Name and message body are required.", "errors": {}},
                 status=HTTP_400_BAD_REQUEST,
             )
-        # One row per role: re-upsert that role's row so the /messages page
-        # can never grow duplicate chairpersons.
-        row = SiteMessage.objects.filter(role=role).first() or SiteMessage(role=role)
+        # Roles are no longer a fixed pair. Sending an id saves that exact row;
+        # saves without an id still upsert one row per role (how the legacy
+        # chairperson/principal tabs worked), while a fresh role sprawns a new
+        # row with a slug derived from the designation or name.
+        role = slugify(str(payload.get("role") or ""))[:64]
+        if payload.get("id"):
+            row = SiteMessage.objects.filter(pk=payload["id"]).first()
+            if not row:
+                return Response(
+                    {"success": False, "message": "Message not found.", "errors": {}},
+                    status=HTTP_404_NOT_FOUND,
+                )
+            if role:
+                row.role = role
+        else:
+            if not role:
+                role = slugify(_clean_str(payload.get("designation"), 255) or name)[:64] or "message"
+            # One row per role keeps saves idempotent — repeatable "Chairperson"
+            # saves never grow duplicate chairpersons.
+            row = SiteMessage.objects.filter(role=role).first() or SiteMessage(role=role)
         row.name = name
         row.designation = _clean_str(payload.get("designation"), 255)
         old = row.photo
         row.photo = _clean_str(payload.get("photo"), 255)
-        row.body = _clean_str(payload.get("body"))
+        row.body = body
         row.is_active = payload.get("isActive", True) is not False
-        row.sort_order = 0 if role == SiteMessage.Role.CHAIRPERSON else 1
+        # Explicit order wins; updates without one keep their place; new rows
+        # join at the end of the board.
+        if "sortOrder" in payload:
+            try:
+                row.sort_order = max(0, int(payload["sortOrder"]))
+            except (TypeError, ValueError):
+                pass
+        elif not row.pk:
+            last = SiteMessage.objects.aggregate(db_models.Max("sort_order"))["sort_order__max"]
+            row.sort_order = (last or 0) + 1
         row.save()
         if old and old != row.photo:
             delete_photo(old)
@@ -1164,6 +1199,39 @@ class MessageDetailView(EnvelopeMixin, APIView):
         row.delete()
         bump()
         return ok(None, message="Message deleted")
+
+
+class PageCopyView(EnvelopeMixin, APIView):
+    """Hero titles/leads for the hardcoded-heading public pages (notices,
+    gallery, messages, committee, contact). Blank fields keep the in-code
+    defaults on the site."""
+
+    permission_classes = [IsSuperAdmin]
+
+    FIELDS = (
+        ("noticesHeading", "notices_heading"),
+        ("noticesLead", "notices_lead"),
+        ("galleryHeading", "gallery_heading"),
+        ("galleryLead", "gallery_lead"),
+        ("messagesHeading", "messages_heading"),
+        ("committeeHeading", "committee_heading"),
+        ("committeeLead", "committee_lead"),
+        ("contactHeading", "contact_heading"),
+    )
+
+    def get(self, request):
+        copy = WebPageCopy.objects.filter(pk=1).first() or WebPageCopy(pk=1)
+        return ok(page_copy_data(copy), message="Page copy retrieved")
+
+    def post(self, request):
+        copy = WebPageCopy.objects.filter(pk=1).first() or WebPageCopy(pk=1)
+        payload = request.data or {}
+        for key, attr in self.FIELDS:
+            if key in payload:
+                setattr(copy, attr, _clean_str(payload[key]))
+        copy.save()
+        bump()
+        return ok(page_copy_data(copy), message="Page copy updated")
 
 
 class AdmissionContentView(EnvelopeMixin, APIView):

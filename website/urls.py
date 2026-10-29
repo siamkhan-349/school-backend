@@ -37,6 +37,7 @@ from .admin_views import (
     NoticeView,
     NewsEventDetailView,
     NewsEventView,
+    PageCopyView,
     PageDetailView,
     PagesView,
     SliderDetailView,
@@ -99,6 +100,8 @@ urlpatterns = [
     path("website/about", AboutContentView.as_view(), name="website-about"),
     path("website/messages", MessagesView.as_view(), name="website-messages"),
     path("website/messages/<int:pk>", MessageDetailView.as_view(), name="website-message-detail"),
+    # Shared hero-copy fields for /notices /gallery /messages /committee /contact
+    path("website/page-copy", PageCopyView.as_view(), name="website-page-copy"),
     path("website/admission", AdmissionContentView.as_view(), name="website-admission"),
     # Digital class
     path("website/digi-class", DigiClassContentView.as_view(), name="website-digi-class"),

@@ -43,6 +43,7 @@ from .models import (
     SiteStat,
     SiteTestimonial,
     WebsiteConfig,
+    WebPageCopy,
 )
 from .serializers import (
     about_data,
@@ -65,6 +66,7 @@ from .serializers import (
     home_section_order,
     home_sections,
     message_data,
+    page_copy_data,
     site_news_event_data,
     notice_data,
     slide_data,
@@ -204,10 +206,8 @@ class SitePublicView(APIView):
         teaser = None
         wanted_role = home.message_teaser_role if home else ""
         msg = None
-        if wanted_role in ("chairperson", "principal"):
-            msg = SiteMessage.objects.filter(
-                is_active=True, role=wanted_role
-            ).first()
+        if wanted_role:
+            msg = SiteMessage.objects.filter(is_active=True, role=wanted_role).first()
         if msg is None:
             msg = SiteMessage.objects.filter(
                 is_active=True, role=SiteMessage.Role.PRINCIPAL
@@ -216,11 +216,8 @@ class SitePublicView(APIView):
             excerpt = " ".join(msg.body.split())
             if len(excerpt) > 220:
                 excerpt = excerpt[:220].rstrip() + "…"
-            fallback_heading = (
-                "Message from our Chairperson"
-                if msg.role == "chairperson"
-                else "Message from our Principal"
-            )
+            label = msg.designation or msg.role.replace("-", " ").title()
+            fallback_heading = f"Message from our {label}"
             teaser = {
                 "heading": (home.message_teaser_heading if home else "") or fallback_heading,
                 "name": msg.name,
@@ -253,6 +250,9 @@ class SitePublicView(APIView):
         payload = {
             "config": config_payload,
             "nav": self._nav(config, preview),
+            "pageCopy": page_copy_data(
+                WebPageCopy.objects.filter(pk=1).first() or WebPageCopy(pk=1)
+            ),
             "notices": notices,
             "home": {
                 "heroMode": (home.hero_mode or "slider") if home else "slider",

@@ -126,10 +126,13 @@ def slide_data(slide):
         "id": slide.pk,
         "imagePath": slide.image,
         "imageUrl": photo_url(slide.image),
+        "eyebrow": slide.eyebrow,
         "title": slide.title,
         "subtitle": slide.subtitle,
         "ctaLabel": slide.cta_label,
         "ctaUrl": slide.cta_url,
+        "secondaryCtaLabel": slide.secondary_cta_label,
+        "secondaryCtaUrl": slide.secondary_cta_url,
         "isActive": slide.is_active,
         "sortOrder": slide.sort_order,
     }
@@ -430,6 +433,20 @@ def about_data(about):
         "establishedYear": about.established_year,
         "imagePath": about.image,
         "imageUrl": photo_url(about.image),
+    }
+
+
+def page_copy_data(copy):
+    """Hero titles/leads for the pages whose headings used to be hardcoded."""
+    return {
+        "noticesHeading": copy.notices_heading,
+        "noticesLead": copy.notices_lead,
+        "galleryHeading": copy.gallery_heading,
+        "galleryLead": copy.gallery_lead,
+        "messagesHeading": copy.messages_heading,
+        "committeeHeading": copy.committee_heading,
+        "committeeLead": copy.committee_lead,
+        "contactHeading": copy.contact_heading,
     }
 
 

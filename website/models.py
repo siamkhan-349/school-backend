@@ -64,10 +64,15 @@ class WebsiteConfig(SingletonModel):
 
 class HeroSlide(TimeStampedModel):
     image = models.CharField(max_length=255, blank=True)
+    # Small badge text shown above the title (e.g. "Welcome to ...").
+    eyebrow = models.CharField(max_length=80, blank=True)
     title = models.CharField(max_length=255)
     subtitle = models.CharField(max_length=512, blank=True)
     cta_label = models.CharField(max_length=64, blank=True)
     cta_url = models.CharField(max_length=255, blank=True)
+    # Second (ghost) button; blank label keeps the default "Learn More" CTA.
+    secondary_cta_label = models.CharField(max_length=64, blank=True)
+    secondary_cta_url = models.CharField(max_length=255, blank=True)
     is_active = models.BooleanField(default=True)
     sort_order = models.PositiveIntegerField(default=0)
 
@@ -224,7 +229,7 @@ class HomeContent(SingletonModel):
     message_teaser_heading = models.CharField(max_length=255, blank=True)
     # Which message the home teaser features: "" = auto (principal first),
     # or "chairperson" / "principal" to pin one explicitly.
-    message_teaser_role = models.CharField(max_length=12, blank=True)
+    message_teaser_role = models.CharField(max_length=40, blank=True)
     message_teaser_cta_label = models.CharField(max_length=64, blank=True)
     message_teaser_cta_url = models.CharField(max_length=255, blank=True)
     gallery_heading = models.CharField(max_length=255, blank=True)
@@ -370,7 +375,10 @@ class SiteMessage(TimeStampedModel):
         CHAIRPERSON = "chairperson", "Chairperson"
         PRINCIPAL = "principal", "Principal"
 
-    role = models.CharField(max_length=20, choices=Role.choices)
+    # Free-form grouping key ("chairperson", "principal", "founder", …) so a
+    # school can publish a message for any of its people, not just two slots.
+    # The Role constants stay as fallbacks for the home teaser.
+    role = models.CharField(max_length=64, db_index=True)
     name = models.CharField(max_length=255)
     designation = models.CharField(max_length=255, blank=True)
     photo = models.CharField(max_length=255, blank=True)
@@ -402,6 +410,28 @@ class AdmissionContent(SingletonModel):
 
     def __str__(self):
         return "Admission Content"
+
+
+class WebPageCopy(SingletonModel):
+    """Editable hero titles/leads for public pages whose headings used to be
+    hardcoded in the templates — notices, gallery, messages, committee, contact.
+    Blank fields fall back to the in-page defaults."""
+
+    notices_heading = models.CharField(max_length=255, blank=True)
+    notices_lead = models.TextField(blank=True)
+    gallery_heading = models.CharField(max_length=255, blank=True)
+    gallery_lead = models.CharField(max_length=255, blank=True)
+    messages_heading = models.CharField(max_length=255, blank=True)
+    committee_heading = models.CharField(max_length=255, blank=True)
+    committee_lead = models.TextField(blank=True)
+    contact_heading = models.CharField(max_length=255, blank=True)
+
+    class Meta:
+        verbose_name = "Web Page Copy"
+        verbose_name_plural = "Web Page Copy"
+
+    def __str__(self):
+        return "Web Page Copy"
 
 
 class DigiClassContent(SingletonModel):

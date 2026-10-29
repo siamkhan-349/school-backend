@@ -6,6 +6,8 @@ Idempotent — get_or_create only, never overwrites edited content. Seeds
 placeholder text (no binary assets); the UI shows empty states for images.
 """
 
+from datetime import date, timedelta
+
 from django.core.management.base import BaseCommand
 
 from website.models import (
@@ -21,6 +23,7 @@ from website.models import (
     SiteFaq,
     SiteFeature,
     SiteMessage,
+    SiteNewsEvent,
     SiteStat,
     SiteTestimonial,
     WebsiteConfig,
@@ -28,7 +31,10 @@ from website.models import (
 
 
 class Command(BaseCommand):
-    help = "Seed demo website content (config, sections, slides, stats, campuses, messages, album)."
+    help = (
+        "Seed demo website content (config, sections, slides, stats, campuses, "
+        "messages, album, news & events)."
+    )
 
     def handle(self, *args, **options):
         WebsiteConfig.objects.get_or_create(
@@ -57,6 +63,7 @@ class Command(BaseCommand):
 
         if HeroSlide.objects.count() == 0:
             HeroSlide.objects.create(
+                eyebrow="Welcome",
                 title="Welcome to Our School",
                 subtitle="Learning today, leading tomorrow.",
                 cta_label="Learn More",
@@ -64,10 +71,13 @@ class Command(BaseCommand):
                 sort_order=0,
             )
             HeroSlide.objects.create(
+                eyebrow="Admission",
                 title="Admission Open for the New Session",
                 subtitle="Seats are limited. Contact the office.",
                 cta_label="Admission",
                 cta_url="/admission",
+                secondary_cta_label="Contact Us",
+                secondary_cta_url="/contact",
                 sort_order=1,
             )
         if SiteStat.objects.count() == 0:
@@ -172,5 +182,174 @@ class Command(BaseCommand):
                     "body": "Placeholder page. Edit this from the Website panel.",
                 },
             )
+
+        # News & Events board: seed per type (4 entries each) so a page can be
+        # seeded later without duplicating manually typed categories. Relative
+        # dates keep the board alive: some upcoming, some recent past.
+        today = date.today()
+        news_event_seed = {
+            SiteNewsEvent.Kind.NOTICE: [
+                (
+                    "Admission open for the new session",
+                    "Applications for the 2027 academic session are now being accepted. "
+                    "Collect the form from the office or apply online.\n"
+                    "Last date of submission: within 15 days.",
+                    -3,
+                    "School Office",
+                ),
+                (
+                    "Tuition fee payment reminder",
+                    "Guardians are requested to clear the current month's tuition fee "
+                    "by the 10th. Late payment may cause a seat review.",
+                    -30,
+                    "",
+                ),
+                (
+                    "Winter uniform notice",
+                    "From next month, the full winter uniform is mandatory for all "
+                    "classes during assembly and class hours.",
+                    -14,
+                    "",
+                ),
+                (
+                    "Holiday on account of annual sports day",
+                    "Classes remain suspended tomorrow for the annual sports day "
+                    "preparation. Regular classes resume the following day.",
+                    5,
+                    "",
+                ),
+            ],
+            SiteNewsEvent.Kind.NEWS: [
+                (
+                    "Students shine in inter-school science fair",
+                    "Our senior science team secured first place among 14 schools with "
+                    "a low-cost water-purification model.",
+                    -7,
+                    "District Science Fair",
+                ),
+                (
+                    "New computer lab inaugurated",
+                    "A 30-seat computer lab with high-speed internet is now open for "
+                    "students of classes 6 and above.",
+                    -21,
+                    "Main Campus",
+                ),
+                (
+                    "Scholarship awarded to five students",
+                    "Five students from classes 8–10 received merit scholarships "
+                    "covering one full year of tuition.",
+                    -45,
+                    "",
+                ),
+                (
+                    "Alumni donation funds new library books",
+                    "The 2015 batch donated 400 new titles to the school library, "
+                    "including reference books for board classes.",
+                    -60,
+                    "School Library",
+                ),
+            ],
+            SiteNewsEvent.Kind.EVENT: [
+                (
+                    "Annual sports day",
+                    "March-past, track events, kabaddi and prize distribution. "
+                    "Guardians are cordially invited; gates open at 8:00 AM.",
+                    14,
+                    "Main Campus Playground",
+                ),
+                (
+                    "Science & art exhibition",
+                    "Class-wise projects on display. Parents may visit between "
+                    "10:00 AM and 3:00 PM.",
+                    25,
+                    "School Auditorium",
+                ),
+                (
+                    "Cultural program: annual day celebration",
+                    "Songs, drama and dances performed by students of every house. "
+                    "Entry by invitation card.",
+                    40,
+                    "School Auditorium",
+                ),
+                (
+                    "Parent–teacher meeting day",
+                    "Discuss the mid-term report card with class teachers. "
+                    "Slots are allocated section-wise.",
+                    7,
+                    "Respective Classrooms",
+                ),
+            ],
+            SiteNewsEvent.Kind.EXAM: [
+                (
+                    "First term examination begins",
+                    "For classes 1–10 as per the published routine. Students must "
+                    "reach the exam hall 15 minutes early with admit cards.",
+                    20,
+                    "Main Campus",
+                ),
+                (
+                    "Pre-test examination for class 10",
+                    "Board-preparation pre-test. Full syllabus; marks count toward "
+                    "internal assessment.",
+                    32,
+                    "Exam Hall",
+                ),
+                (
+                    "Class 5 scholarship screening test",
+                    "Eligible students receive admit cards from their class teachers "
+                    "three days before the test.",
+                    10,
+                    "Junior Campus",
+                ),
+                (
+                    "Practical examination: science subjects",
+                    "Physics, chemistry and biology practicals for classes 9–10, "
+                    "held group-wise as posted on the notice board.",
+                    28,
+                    "Science Laboratories",
+                ),
+            ],
+            SiteNewsEvent.Kind.MEETING: [
+                (
+                    "Monthly staff meeting",
+                    "All teaching and non-teaching staff. Agenda: exam routine, "
+                    "discipline updates and sports day duty roster.",
+                    4,
+                    "Conference Room",
+                ),
+                (
+                    "Managing committee meeting",
+                    "Quarterly review of infrastructure, fees and upcoming events. "
+                    "Members are requested to attend on time.",
+                    12,
+                    "Committee Room",
+                ),
+                (
+                    "Guardians' meeting for classes 8–10",
+                    "Board-class guardians meet subject teachers to review "
+                    "preparation before the pre-test.",
+                    18,
+                    "School Auditorium",
+                ),
+                (
+                    "House captain coordination meeting",
+                    "Student leaders plan sports-day responsibilities with the "
+                    "games teacher.",
+                    9,
+                    "School Playground",
+                ),
+            ],
+        }
+        for kind, items in news_event_seed.items():
+            if SiteNewsEvent.objects.filter(type=kind).count() == 0:
+                for title, description, day_offset, location in items:
+                    SiteNewsEvent.objects.create(
+                        title=title,
+                        description=description,
+                        event_date=today + timedelta(days=day_offset),
+                        type=kind,
+                        location=location,
+                        is_published=True,
+                    )
 
         self.stdout.write(self.style.SUCCESS("Website demo content seeded."))
