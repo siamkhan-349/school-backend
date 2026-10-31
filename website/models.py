@@ -339,6 +339,9 @@ class CommitteeMember(TimeStampedModel):
     photo = models.CharField(max_length=255, blank=True)
     is_active = models.BooleanField(default=True)
     sort_order = models.PositiveIntegerField(default=0)
+    # Modern public page renders an inverted tree: this is the band number the
+    # member sits on (1 = biggest/first band, 2, 3 …). Admin-controlled.
+    tree_level = models.PositiveSmallIntegerField(default=1)
 
     class Meta:
         ordering = ("sort_order", "id")

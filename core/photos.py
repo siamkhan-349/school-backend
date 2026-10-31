@@ -18,7 +18,7 @@ from django.utils import timezone
 
 ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 MAX_BYTES = 5 * 1024 * 1024
-PHOTO_KINDS = ("students", "teachers", "website", "gallery", "branding")
+PHOTO_KINDS = ("students", "teachers", "website", "gallery", "branding", "applications")
 
 
 def slugify_name(name):

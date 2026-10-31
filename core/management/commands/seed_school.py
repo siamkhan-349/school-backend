@@ -27,6 +27,7 @@ MODULES = [
     ("users", "Users", "Login management — create & manage accounts", "admin", False),
     ("settings", "Settings", "School profile, holidays & preferences", "admin", False),
     ("website", "Website", "Public school website — pages, themes & contact", "communication", False),
+    ("online_apply", "Online Apply", "Apply Online — public admission applications & office review", "admin", False),
 ]
 
 
@@ -134,7 +135,7 @@ class Command(BaseCommand):
             user.save()
 
         self.stdout.write(self.style.SUCCESS(
-            "Seeded 17 modules + active subscription + config + SMS balance.\n"
+            "Seeded 18 modules + active subscription + config + SMS balance.\n"
             "Seeded Classes 1-10 (9 & 10 with Science/Arts/Commerce departments).\n"
             "Seeded NCTB subject catalogue for every class.\n"
             "Logins: superadmin/super123, admin/admin123, accountant/account123, teacher/teacher123, parent/parent123"

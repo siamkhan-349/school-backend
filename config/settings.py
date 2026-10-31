@@ -106,6 +106,7 @@ INSTALLED_APPS = [
     'sms',
     'events',
     'website',
+    'admissions',
 ]
 
 AUTH_USER_MODEL = 'accounts.User'
@@ -275,6 +276,9 @@ REST_FRAMEWORK = {
         # generous scope. The contact form is deliberately tight.
         'public_site': '120/minute',
         'contact': '5/hour',
+        # The public admission form writes a DB row (and possibly a photo),
+        # so it gets the tightest scope of all.
+        'apply': '3/hour',
     },
     'DEFAULT_PAGINATION_CLASS': 'core.api.EnvelopePagination',
     'PAGE_SIZE': 20,

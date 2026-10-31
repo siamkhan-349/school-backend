@@ -1015,6 +1015,7 @@ class CommitteeView(EnvelopeMixin, APIView):
             photo=_clean_str(payload.get("photo"), 255),
             is_active=payload.get("isActive", True) is not False,
             sort_order=_safe_int(payload.get("sortOrder")),
+            tree_level=max(1, min(9, _safe_int(payload.get("treeLevel"), 1))),
         )
         bump()
         return ok(committee_member_data(member), message="Committee member created", status=201)
@@ -1049,6 +1050,8 @@ class CommitteeDetailView(EnvelopeMixin, APIView):
             member.is_active = payload["isActive"] is not False
         if "sortOrder" in payload:
             member.sort_order = _safe_int(payload["sortOrder"])
+        if "treeLevel" in payload:
+            member.tree_level = max(1, min(9, _safe_int(payload["treeLevel"], 1)))
         old = member.photo
         if "photo" in payload:
             member.photo = _clean_str(payload["photo"], 255)

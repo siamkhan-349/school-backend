@@ -314,6 +314,10 @@ class SitePublicView(APIView):
                 "sectionOrder": home_section_order(home),
             },
             "boardNotices": board_notices,
+            # Drives the site's "Apply for Admission" CTA (header + admission
+            # page): ON → internal /apply; OFF → today's external link. Its
+            # own facet in the ETag so a module toggle revalidates caches.
+            "applyEnabled": module_enabled("online_apply"),
             "about": about_data(about),
             "committee": [
                 committee_member_data(m)
@@ -333,7 +337,9 @@ class SitePublicView(APIView):
             "pages": published_pages,
         }
 
-        etag = self._etag(config, board_notices)
+        etag = self._etag(
+            config, board_notices, module_enabled("online_apply")
+        )
         response = ok(payload, message="Site content")
         response["ETag"] = etag
         # ``no-cache`` (not ``max-age``): the browser may store the payload but
@@ -365,19 +371,22 @@ class SitePublicView(APIView):
         return items
 
     @staticmethod
-    def _etag(config, board_notices):
+    def _etag(config, board_notices, apply_enabled=False):
         """Strong ETag from the content version + a hash of computed extras.
 
         The version bumps on every management write — including the Website →
         News & Events tab, which feeds the board — so the hash is a belt-and-
         braces guard for anything the version could miss. Without it a browser
-        revalidating after a board edit could keep its old 304.
+        revalidating after a board edit could keep its old 304. The apply
+        flag sits here too: enabling/disabling the Online Apply module swaps
+        the site's CTA target, and that swap must rotate the 304s.
         """
         facet = json.dumps(
             {
                 "v": config.content_version,
                 "hidden": config.hidden_nav_keys or [],
                 "board": board_notices,
+                "apply": bool(apply_enabled),
             },
             sort_keys=True,
             default=str,

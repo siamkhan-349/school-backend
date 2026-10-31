@@ -415,6 +415,7 @@ def committee_member_data(member):
         "photoUrl": photo_url(member.photo),
         "isActive": member.is_active,
         "sortOrder": member.sort_order,
+        "treeLevel": member.tree_level,
     }
 
 

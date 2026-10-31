@@ -257,4 +257,6 @@ urlpatterns = [
     # Public website (module-backed; must sit before configs could matter —
     # none of these prefixes conflict with the routes above)
     path("", include("website.urls")),
+    # Online admissions (own module, public form + office review).
+    path("", include("admissions.urls")),
 ]
