@@ -223,7 +223,7 @@ class SitePublicView(APIView):
                 "heading": (home.message_teaser_heading if home else "") or fallback_heading,
                 "name": msg.name,
                 "designation": msg.designation,
-                "photoUrl": f"/media/{msg.photo}" if msg.photo else "",
+                "photoUrl": photo_url(msg.photo),
                 "excerpt": excerpt,
                 "ctaLabel": (home.message_teaser_cta_label if home else "") or "Read full message",
                 "ctaUrl": (home.message_teaser_cta_url if home else "") or "/messages",

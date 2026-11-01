@@ -96,7 +96,7 @@ def photo_url(rel_path):
         return ""
     if rel.startswith(("http://", "https://")):
         return rel
-    if object_storage.is_enabled():
+    if object_storage.has_public_url() or object_storage.is_enabled():
         return object_storage.public_url(rel)
     base = str(getattr(settings, "MEDIA_URL", "media/")).strip("/") or "media"
     url = f"/{base}/{rel}"

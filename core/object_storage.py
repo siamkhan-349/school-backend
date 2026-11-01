@@ -45,6 +45,11 @@ def is_enabled() -> bool:
     return _flag_on() and bool(all(os.environ.get(key, "").strip() for key in _REQUIRED_ENV))
 
 
+def has_public_url() -> bool:
+    """True if storage is flagged on and public endpoint is configured."""
+    return _flag_on() and bool((os.environ.get("AWS_ENDPOINT_URL_S3") or "").strip())
+
+
 def _client() -> Any:
     # boto3 is imported lazily so a machine without the dependency can still
     # run the disabled/disk code path (is_enabled() guards every call site).

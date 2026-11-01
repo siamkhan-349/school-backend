@@ -41,4 +41,4 @@ services:
       - key: AWS_ACCESS_KEY_ID
         value: "nak_live_671d246252754107afdeec0a3d1e4c68"
       - key: AWS_SECRET_ACCESS_KEY
-        sync: false
+        value: "nsk_live_ef78e03a7e359845ed83810a02589cf634db0e754792d5ab928de13c6c72a637"
