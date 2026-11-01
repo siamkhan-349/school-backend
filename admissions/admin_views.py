@@ -49,7 +49,7 @@ class AdmissionApplicationListCreateView(APIView):
 
     def get(self, request):
         rows = AdmissionApplication.objects.select_related(
-            "unit", "reviewed_by", "converted_student"
+            "unit", "department", "section", "reviewed_by", "converted_student"
         )
         status_filter = request.query_params.get("status", "").strip()
         if status_filter in AdmissionApplication.Status.values:

@@ -53,6 +53,20 @@ class AdmissionApplication(TimeStampedModel):
         on_delete=models.PROTECT,
         related_name="admission_applications",
     )
+    department = models.ForeignKey(
+        "academics.Department",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="admission_applications",
+    )
+    section = models.ForeignKey(
+        "academics.Section",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="admission_applications",
+    )
 
     # Review workflow.
     status = models.CharField(

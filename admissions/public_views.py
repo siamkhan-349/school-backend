@@ -117,8 +117,20 @@ class ApplyOptionsView(APIView):
             or (system.platform_name if system else "")
         )
         classes = [
-            {"id": unit.public_id, "label": unit.label}
-            for unit in Unit.objects.all().order_by("sort_order", "id")
+            {
+                "id": unit.public_id,
+                "label": unit.label,
+                "hasDepartments": unit.has_departments,
+                "departments": [
+                    {"id": d.public_id, "label": d.label}
+                    for d in unit.departments.all().order_by("label")
+                ],
+                "sections": [
+                    {"id": s.public_id, "label": s.label}
+                    for s in unit.sections.all().order_by("label")
+                ],
+            }
+            for unit in Unit.objects.prefetch_related("departments", "sections").order_by("sort_order", "id")
         ]
         return ok(
             {"classes": classes, "schoolName": school_name},
@@ -216,6 +228,18 @@ class AdmissionApplicationPublicView(APIView):
             created_at__gte=timezone.now() - timedelta(days=7),
         ).exists()
 
+        from academics.models import Department, Section
+
+        dept_id = str(payload.get("departmentId") or payload.get("department_id") or "").strip()
+        department = None
+        if dept_id and unit:
+            department = Department.objects.filter(public_id=dept_id, unit=unit).first()
+
+        sec_id = str(payload.get("sectionId") or payload.get("section_id") or "").strip()
+        section = None
+        if sec_id and unit:
+            section = Section.objects.filter(public_id=sec_id, unit=unit).first()
+
         row = AdmissionApplication.objects.create(
             application_no=_next_application_no(),
             name=name,
@@ -230,6 +254,8 @@ class AdmissionApplicationPublicView(APIView):
             guardian_phone=guardian_phone,
             guardian_phone2=guardian_phone2,
             unit=unit,
+            department=department,
+            section=section,
             is_duplicate=is_duplicate,
             ip=_client_ip(request) or None,
             user_agent=request.META.get("HTTP_USER_AGENT", "")[:255],
@@ -279,7 +305,7 @@ class AdmissionApplicationStatusCheckView(APIView):
                 application_no__iexact=application_no,
                 guardian_phone=phone,
             )
-            .select_related("unit")
+            .select_related("unit", "department", "section")
             .first()
         )
         if row is None:
@@ -297,6 +323,8 @@ class AdmissionApplicationStatusCheckView(APIView):
                 "applicationNo": row.application_no,
                 "name": row.name,
                 "classLabel": row.unit.label if row.unit else "",
+                "departmentLabel": row.department.label if row.department else "",
+                "sectionLabel": row.section.label if row.section else "",
                 "status": row.status,
                 "createdAt": row.created_at.isoformat(timespec="seconds"),
             },
