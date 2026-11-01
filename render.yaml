@@ -26,3 +26,19 @@ services:
         value: "7"
       - key: MEDIA_PUBLIC_BASE
         value: "https://school-management-backend-peo1.onrender.com"
+      # Media uploads → Neon Object Storage (branch-scoped S3 bucket).
+      # The secret's VALUE is deliberately NOT stored in this repository —
+      # it is declared with sync:false and entered once in the Render
+      # dashboard; Render keeps repo copies out of the environment.
+      - key: MEDIA_STORAGE
+        value: "1"
+      - key: MEDIA_BUCKET
+        value: "media"
+      - key: AWS_ENDPOINT_URL_S3
+        value: "https://br-young-salad-a1ywfk92.storage.c-1.ap-southeast-1.aws.neon.tech"
+      - key: AWS_REGION
+        value: "ap-southeast-1"
+      - key: AWS_ACCESS_KEY_ID
+        value: "nak_live_671d246252754107afdeec0a3d1e4c68"
+      - key: AWS_SECRET_ACCESS_KEY
+        sync: false
