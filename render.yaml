@@ -24,3 +24,5 @@ services:
         value: "60"
       - key: JWT_REFRESH_DAYS
         value: "7"
+      - key: MEDIA_PUBLIC_BASE
+        value: "https://school-management-backend-peo1.onrender.com"

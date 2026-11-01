@@ -1,14 +1,23 @@
-"""Shared photo upload for students / teachers.
+"""Shared photo upload for students / teachers / website media.
 
-Files land under ``MEDIA_ROOT/photos/<students|teachers>/`` — one folder
-per kind, created on demand. On save the file is renamed to
-``<name>_<YYYYMMDD-HHMMSS>_<unique8><ext>`` (name first, then a
-timestamp + unique token so two uploads can never collide), and the
-relative path (``photos/students/...``) is what gets stored on the
-record. The API exposes ``photoUrl`` as ``/media/<path>`` — the
-frontend loads the image from the backend with that URL.
+Where a file lands, decided by the environment:
+
+- **Storage on** (strictly opt-in: ``MEDIA_STORAGE=1`` plus the AWS_* bucket
+  credentials — Neon Object Storage, see ``core.object_storage``): the
+  validated bytes go to the ``media``
+  bucket under ``photos/<kind>/`` and ``photo_url()`` maps the relative
+  path to the bucket's public URL. Files survive redeploys because no
+  app-server disk is involved.
+- **Storage off** (fresh clone, laptop dev): files land under
+  ``MEDIA_ROOT/photos/<kind>/`` as before and Django serves them at
+  ``/media/...`` (see ``config/urls.py``) — locally through the Vite
+  proxy, in production straight from the backend origin.
+
+Either way the DB keeps the same relative path (``photos/students/...``),
+so switching storage on never rewires the models.
 """
 
+import os
 import re
 import uuid
 from pathlib import Path
@@ -16,9 +25,28 @@ from pathlib import Path
 from django.conf import settings
 from django.utils import timezone
 
+from core import object_storage
+
 ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 MAX_BYTES = 5 * 1024 * 1024
 PHOTO_KINDS = ("students", "teachers", "website", "gallery", "branding", "applications")
+_CONTENT_TYPES = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".pdf": "application/pdf",
+}
+
+
+def content_type_for(ext):
+    """MIME type for a validated extension ('' falls back to octet-stream)."""
+    return _CONTENT_TYPES.get(str(ext or "").lower(), "application/octet-stream")
+
+
+def public_media_origin():
+    """Absolute origin that hosts ``/media/`` — always the app API in prod."""
+    return os.environ.get("MEDIA_PUBLIC_BASE", "").strip().rstrip("/")
 
 
 def slugify_name(name):
@@ -41,28 +69,48 @@ def save_photo(uploaded_file, kind, display_name):
     stamp = timezone.now().strftime("%Y%m%d-%H%M%S")
     token = uuid.uuid4().hex[:8]
     new_name = f"{slugify_name(display_name)}_{stamp}_{token}{ext}"
+    rel_path = f"photos/{kind}/{new_name}"
+    if object_storage.is_enabled():
+        uploaded_file.seek(0)
+        object_storage.save(rel_path, uploaded_file.read(), content_type_for(ext))
+        return rel_path
     folder = Path(settings.MEDIA_ROOT) / "photos" / kind
     folder.mkdir(parents=True, exist_ok=True)
     dest = folder / new_name
     with dest.open("wb+") as out:
         for chunk in uploaded_file.chunks():
             out.write(chunk)
-    return f"photos/{kind}/{new_name}"
+    return rel_path
 
 
 def photo_url(rel_path):
-    """Public URL for a stored relative path ('' = none)."""
+    """Public URL for a stored relative path ('' = none).
+
+    Already-absolute values pass through untouched. With object storage the
+    relative path becomes the bucket's public URL; otherwise it stays a
+    ``/media/`` URL, made absolute when MEDIA_PUBLIC_BASE is set (production)
+    and left origin-relative when not (local dev — Vite proxies it).
+    """
     rel = str(rel_path or "").strip().lstrip("/")
     if not rel:
         return ""
+    if rel.startswith(("http://", "https://")):
+        return rel
+    if object_storage.is_enabled():
+        return object_storage.public_url(rel)
     base = str(getattr(settings, "MEDIA_URL", "media/")).strip("/") or "media"
-    return f"/{base}/{rel}"
+    url = f"/{base}/{rel}"
+    origin = public_media_origin()
+    return f"{origin}{url}" if origin else url
 
 
 def delete_photo(rel_path):
     """Remove a previously stored photo file, if it still exists."""
     rel = str(rel_path or "").strip().lstrip("/")
     if not rel or ".." in Path(rel).parts:
+        return
+    if object_storage.is_enabled():
+        object_storage.delete(rel)
         return
     try:
         target = Path(settings.MEDIA_ROOT) / rel

@@ -9,6 +9,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from core.api import as_date_iso
+from core.photos import photo_url
 
 from .models import Event
 
@@ -41,7 +42,7 @@ def public_event_data(event):
         "publishedOn": as_date_iso(published_on),
         "eventDate": as_date_iso(event.event_date),
         "location": event.location,
-        "imageUrl": event.image or "",
+        "imageUrl": photo_url(event.image),
         "audience": event.audience,
         # The management row has no external URL. The public page anchors to
         # the full card so the compact home preview can link to it.

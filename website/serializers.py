@@ -209,7 +209,7 @@ def site_news_event_data(row):
         "publishedOn": as_date_iso(row.created_at.date()),
         "eventDate": as_date_iso(row.event_date),
         "location": row.location,
-        "imageUrl": f"/media/{row.image}" if row.image else "",
+        "imageUrl": photo_url(row.image),
         "audience": "public",
         # Anchor to the full card so the compact home preview can link to it.
         "url": f"/notices#notice-{row.pk}",
@@ -227,7 +227,7 @@ def news_event_admin_data(row):
         "type": row.type,
         "location": row.location,
         "image": row.image,
-        "imageUrl": f"/media/{row.image}" if row.image else "",
+        "imageUrl": photo_url(row.image),
         "isPublished": row.is_published,
     }
 
@@ -249,7 +249,7 @@ def admission_spotlight_data(admission, home=None):
         "requirements": list(admission.requirements or [])[:4],
         "deadline": as_date_iso(admission.deadline),
         "applyUrl": admission.apply_url,
-        "brochureUrl": f"/media/{admission.brochure}" if admission.brochure else "",
+        "brochureUrl": photo_url(admission.brochure),
         "imageUrl": photo_url(admission.image),
     }
 
@@ -477,7 +477,7 @@ def admission_data(admission):
         "deadline": as_date_iso(admission.deadline),
         "applyUrl": admission.apply_url,
         "brochurePath": admission.brochure,
-        "brochureUrl": f"/media/{admission.brochure}" if admission.brochure else "",
+        "brochureUrl": photo_url(admission.brochure),
         "imagePath": admission.image,
         "imageUrl": photo_url(admission.image),
     }

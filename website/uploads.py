@@ -1,9 +1,14 @@
 """Website image / brochure upload helpers.
 
-Extends the shared photo pipeline (core.photos) with the website kinds.
+Extends the shared photo pipeline (``core.photos``) with the website kinds.
 Magic-byte validation replaces ``imghdr`` (removed in Python 3.13). Filenames
 follow the same immutable ``<name>_<stamp>_<token>.<ext>`` scheme, so the
 web server can cache uploads forever.
+
+With Neon object storage enabled (AWS_* credentials — ``core.object_storage``)
+the validated bytes go to the ``media`` bucket and the relative key is
+returned, exactly as before. Without it, files land on ``MEDIA_ROOT`` disk as
+always for laptop development.
 """
 
 import uuid
@@ -12,7 +17,8 @@ from pathlib import Path
 from django.conf import settings
 from django.utils import timezone
 
-from core.photos import slugify_name
+from core import object_storage
+from core.photos import content_type_for, slugify_name
 
 MARKS = {
     ".jpg": b"\xFF\xD8\xFF",
@@ -58,13 +64,18 @@ def save_image(uploaded_file, kind, display_name):
     stamp = timezone.now().strftime("%Y%m%d-%H%M%S")
     token = uuid.uuid4().hex[:8]
     new_name = f"{slugify_name(display_name)}_{stamp}_{token}{ext}"
+    rel_path = f"photos/{kind}/{new_name}"
+    if object_storage.is_enabled():
+        uploaded_file.seek(0)
+        object_storage.save(rel_path, uploaded_file.read(), content_type_for(ext))
+        return rel_path
     folder = Path(settings.MEDIA_ROOT) / "photos" / kind
     folder.mkdir(parents=True, exist_ok=True)
     dest = folder / new_name
     with dest.open("wb+") as out:
         for chunk in uploaded_file.chunks():
             out.write(chunk)
-    return f"photos/{kind}/{new_name}"
+    return rel_path
 
 
 def save_brochure(uploaded_file, display_name):
@@ -83,10 +94,15 @@ def save_brochure(uploaded_file, display_name):
     stamp = timezone.now().strftime("%Y%m%d-%H%M%S")
     token = uuid.uuid4().hex[:8]
     new_name = f"{slugify_name(display_name)}_{stamp}_{token}.pdf"
+    rel_path = f"files/website/{new_name}"
+    if object_storage.is_enabled():
+        uploaded_file.seek(0)
+        object_storage.save(rel_path, uploaded_file.read(), content_type_for(".pdf"))
+        return rel_path
     folder = Path(settings.MEDIA_ROOT) / "files" / "website"
     folder.mkdir(parents=True, exist_ok=True)
     dest = folder / new_name
     with dest.open("wb+") as out:
         for chunk in uploaded_file.chunks():
             out.write(chunk)
-    return f"files/website/{new_name}"
+    return rel_path

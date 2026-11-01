@@ -14,3 +14,6 @@ cryptography==50.0.2
 gunicorn==23.0.0
 dj-database-url==3.1.2
 whitenoise==6.12.0
+
+# S3-compatible media storage (Neon Object Storage; see core/object_storage.py)
+boto3==1.43.123
