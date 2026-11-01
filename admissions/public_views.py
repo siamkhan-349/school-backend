@@ -165,8 +165,12 @@ class AdmissionApplicationPublicView(APIView):
 
         name = _clean(payload.get("name"), 255)
         gender = str(payload.get("gender") or "").strip().lower()
-        guardian_name = _clean(payload.get("guardianName"), 255)
-        guardian_phone = _valid_phone(payload.get("guardianPhone"))
+        guardian_name = _clean(
+            payload.get("guardianName") or payload.get("guardian_name"), 255
+        )
+        guardian_phone = _valid_phone(
+            payload.get("guardianPhone") or payload.get("guardian_phone")
+        )
         address = _clean(payload.get("address"), 2000)
 
         errors = {}
@@ -174,14 +178,15 @@ class AdmissionApplicationPublicView(APIView):
             errors["name"] = "Student name is required."
         if gender not in AdmissionApplication.Gender.values:
             errors["gender"] = "Please select a gender."
-        birth = _parse_date(payload.get("dateOfBirth"))
+        birth = _parse_date(
+            payload.get("dateOfBirth") or payload.get("date_of_birth")
+        )
         if birth is None:
             errors["dateOfBirth"] = "A valid date of birth is required."
         elif birth > date.today():
             errors["dateOfBirth"] = "Date of birth cannot be in the future."
-        unit = Unit.objects.filter(
-            public_id=_clean(payload.get("classId"), 64)
-        ).first()
+        class_id = _clean(payload.get("classId") or payload.get("class_id"), 64)
+        unit = Unit.objects.filter(public_id=class_id).first()
         if unit is None:
             errors["classId"] = "Please choose the class you are applying for."
         if len(guardian_name) < 2:
@@ -201,11 +206,17 @@ class AdmissionApplicationPublicView(APIView):
             )
 
         # Optional fields only the listed shapes are accepted.
-        blood = str(payload.get("bloodGroup") or "").strip()
+        blood = str(
+            payload.get("bloodGroup") or payload.get("blood_group") or ""
+        ).strip()
         if blood not in AdmissionApplication.BLOOD_GROUPS:
             blood = ""
-        guardian_phone2 = _valid_phone(payload.get("guardianPhone2"))
-        institute_name = _clean(payload.get("instituteName"), 255)
+        guardian_phone2 = _valid_phone(
+            payload.get("guardianPhone2") or payload.get("guardian_phone2")
+        )
+        institute_name = _clean(
+            payload.get("instituteName") or payload.get("institute_name"), 255
+        )
         note = _clean(payload.get("note"), 1000)
 
         photo_rel = ""
