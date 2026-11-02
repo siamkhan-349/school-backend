@@ -1,8 +1,12 @@
-"""Super-admin content management for the public website.
+"""Two-role content management for the public website.
 
-Every endpoint here is ``IsSuperAdmin``-only and sits behind the
-authentication machinery, unlike the public views. Writes bump
-``WebsiteConfig.content_version`` which drives the public ETag.
+Content endpoints (notices, news/events, gallery, committee, messages, about,
+admission, digital-class, campuses, features, testimonials, FAQ, contact inbox,
+uploads) allow the platform super admin **and** the institute admin via
+``IsWebsiteCmsUser``. Control endpoints (config/theme, home layout, hero
+slides, stats, custom pages, SMTP email) stay ``IsSuperAdmin``-only.
+Everything sits behind the authentication machinery, unlike the public views.
+Writes bump ``WebsiteConfig.content_version`` which drives the public ETag.
 """
 
 from datetime import datetime
@@ -15,7 +19,7 @@ from rest_framework.response import Response
 from rest_framework.status import HTTP_400_BAD_REQUEST, HTTP_404_NOT_FOUND
 from rest_framework.views import APIView
 
-from accounts.permissions import IsSuperAdmin
+from accounts.permissions import IsSuperAdmin, IsWebsiteCmsUser
 from core.api import EnvelopeMixin, EnvelopePagination, ok, as_date_iso
 from core.photos import photo_url, delete_photo
 
@@ -420,7 +424,7 @@ class StatDetailView(EnvelopeMixin, APIView):
 class NoticeView(EnvelopeMixin, APIView):
     """Scrolling notice-bar items: list + create."""
 
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     def get(self, request):
         return ok(
@@ -447,7 +451,7 @@ class NoticeView(EnvelopeMixin, APIView):
 
 
 class NoticeDetailView(EnvelopeMixin, APIView):
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     def patch(self, request, pk):
         notice = get_object_or_404(SiteNotice, pk=pk)
@@ -484,7 +488,7 @@ class NewsEventView(EnvelopeMixin, APIView):
     version to rotate the public ETag.
     """
 
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     def get(self, request):
         rows = SiteNewsEvent.objects.order_by("-event_date", "-id")
@@ -530,7 +534,7 @@ class NewsEventView(EnvelopeMixin, APIView):
 
 
 class NewsEventDetailView(EnvelopeMixin, APIView):
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     def patch(self, request, pk):
         row = get_object_or_404(SiteNewsEvent, pk=pk)
@@ -586,7 +590,7 @@ class NewsEventDetailView(EnvelopeMixin, APIView):
 class FeatureView(EnvelopeMixin, APIView):
     """Why-choose-us cards."""
 
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     def get(self, request):
         return ok([feature_data(f) for f in SiteFeature.objects.all()], message="Features retrieved")
@@ -611,7 +615,7 @@ class FeatureView(EnvelopeMixin, APIView):
 
 
 class FeatureDetailView(EnvelopeMixin, APIView):
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     def patch(self, request, pk):
         feature = get_object_or_404(SiteFeature, pk=pk)
@@ -643,7 +647,7 @@ class FeatureDetailView(EnvelopeMixin, APIView):
 
 
 class TestimonialView(EnvelopeMixin, APIView):
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     def get(self, request):
         return ok(
@@ -673,7 +677,7 @@ class TestimonialView(EnvelopeMixin, APIView):
 
 
 class TestimonialDetailView(EnvelopeMixin, APIView):
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     def patch(self, request, pk):
         testimonial = get_object_or_404(SiteTestimonial, pk=pk)
@@ -721,7 +725,7 @@ class TestimonialDetailView(EnvelopeMixin, APIView):
 
 
 class FaqView(EnvelopeMixin, APIView):
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     def get(self, request):
         return ok([faq_data(f) for f in SiteFaq.objects.all()], message="FAQs retrieved")
@@ -746,7 +750,7 @@ class FaqView(EnvelopeMixin, APIView):
 
 
 class FaqDetailView(EnvelopeMixin, APIView):
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     def patch(self, request, pk):
         faq = get_object_or_404(SiteFaq, pk=pk)
@@ -908,7 +912,7 @@ class HomeContentView(EnvelopeMixin, APIView):
 
 
 class CampusView(EnvelopeMixin, APIView):
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     def get(self, request):
         return ok([campus_data(c) for c in Campus.objects.all()], message="Campuses retrieved")
@@ -941,7 +945,7 @@ class CampusView(EnvelopeMixin, APIView):
 
 
 class CampusDetailView(EnvelopeMixin, APIView):
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     def patch(self, request, pk):
         campus = get_object_or_404(Campus, pk=pk)
@@ -984,7 +988,7 @@ class CampusDetailView(EnvelopeMixin, APIView):
 
 
 class CommitteeView(EnvelopeMixin, APIView):
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     def get(self, request):
         return ok(
@@ -1022,7 +1026,7 @@ class CommitteeView(EnvelopeMixin, APIView):
 
 
 class CommitteeDetailView(EnvelopeMixin, APIView):
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     def patch(self, request, pk):
         member = get_object_or_404(CommitteeMember, pk=pk)
@@ -1071,7 +1075,7 @@ class CommitteeDetailView(EnvelopeMixin, APIView):
 
 
 class AboutContentView(EnvelopeMixin, APIView):
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     def get(self, request):
         return ok(about_data(AboutContent.objects.filter(pk=1).first()), message="About content retrieved")
@@ -1117,7 +1121,7 @@ class AboutContentView(EnvelopeMixin, APIView):
 class MessagesView(EnvelopeMixin, APIView):
     """The school's people messages, shown first-to-last on /messages."""
 
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     def get(self, request):
         rows = SiteMessage.objects.all() if request.query_params.get("all") else SiteMessage.objects.filter(is_active=True)
@@ -1176,7 +1180,7 @@ class MessagesView(EnvelopeMixin, APIView):
 
 
 class MessageDetailView(EnvelopeMixin, APIView):
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     def patch(self, request, pk):
         row = get_object_or_404(SiteMessage, pk=pk)
@@ -1209,7 +1213,7 @@ class PageCopyView(EnvelopeMixin, APIView):
     gallery, messages, committee, contact). Blank fields keep the in-code
     defaults on the site."""
 
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     FIELDS = (
         ("noticesHeading", "notices_heading"),
@@ -1238,7 +1242,7 @@ class PageCopyView(EnvelopeMixin, APIView):
 
 
 class AdmissionContentView(EnvelopeMixin, APIView):
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     def get(self, request):
         return ok(admission_data(AdmissionContent.objects.filter(pk=1).first()), message="Admission content retrieved")
@@ -1284,7 +1288,7 @@ class AdmissionContentView(EnvelopeMixin, APIView):
 
 
 class DigiClassContentView(EnvelopeMixin, APIView):
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     def get(self, request):
         items = (
@@ -1322,7 +1326,7 @@ class DigiClassContentView(EnvelopeMixin, APIView):
 
 
 class DigiItemView(EnvelopeMixin, APIView):
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     def get(self, request):
         items = DigiClassItem.objects.all()
@@ -1360,7 +1364,7 @@ class DigiItemView(EnvelopeMixin, APIView):
 
 
 class DigiItemDetailView(EnvelopeMixin, APIView):
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     def patch(self, request, pk):
         item = get_object_or_404(DigiClassItem, pk=pk)
@@ -1404,7 +1408,7 @@ class DigiItemDetailView(EnvelopeMixin, APIView):
 
 
 class DigiSectionView(EnvelopeMixin, APIView):
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     def get(self, request):
         sections = DigiClassSection.objects.all()
@@ -1437,7 +1441,7 @@ class DigiSectionView(EnvelopeMixin, APIView):
 
 
 class DigiSectionDetailView(EnvelopeMixin, APIView):
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     def patch(self, request, pk):
         section = get_object_or_404(DigiClassSection, pk=pk)
@@ -1478,7 +1482,7 @@ class DigiSectionDetailView(EnvelopeMixin, APIView):
 
 
 class AlbumView(EnvelopeMixin, APIView):
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     def get(self, request):
         if request.query_params.get("home"):
@@ -1495,7 +1499,7 @@ class AlbumView(EnvelopeMixin, APIView):
 
 
 class AlbumWriteView(EnvelopeMixin, APIView):
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     def _validate_title_slug(self, payload, instance=None):
         title = _clean_str(payload.get("title"), 255)
@@ -1581,7 +1585,7 @@ class AlbumWriteView(EnvelopeMixin, APIView):
 class GalleryImageUploadView(EnvelopeMixin, APIView):
     """POST /website/albums/<id>/images — one or many images per request."""
 
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     def post(self, request, album_id):
         album = get_object_or_404(GalleryAlbum, pk=album_id)
@@ -1621,7 +1625,7 @@ class GalleryImageUploadView(EnvelopeMixin, APIView):
 class GalleryImageDetailView(EnvelopeMixin, APIView):
     """PATCH (caption/order) and DELETE a single gallery image."""
 
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     def patch(self, request, album_id, img_id):
         image = get_object_or_404(GalleryImage, pk=img_id, album_id=album_id)
@@ -1650,7 +1654,7 @@ class GalleryImageDetailView(EnvelopeMixin, APIView):
 
 
 class ContactInfoView(EnvelopeMixin, APIView):
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     def get(self, request):
         return ok(contact_info_data(ContactInfo.objects.filter(pk=1).first()), message="Contact info retrieved")
@@ -1678,7 +1682,7 @@ class ContactInfoView(EnvelopeMixin, APIView):
 class InboxView(EnvelopeMixin, APIView):
     """Paginated contact-message inbox (?status=new|read|replied)."""
 
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
     pagination_class = None
 
     def get(self, request):
@@ -1698,7 +1702,7 @@ class InboxView(EnvelopeMixin, APIView):
 
 
 class InboxDetailView(EnvelopeMixin, APIView):
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     def patch(self, request, pk):
         row = get_object_or_404(ContactMessage, pk=pk)
@@ -1892,7 +1896,7 @@ class WebsiteUploadView(EnvelopeMixin, APIView):
     content field it is editing (separates upload from "save form").
     """
 
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     kind_map = {"website": "website", "gallery": "gallery", "branding": "branding"}
 
@@ -1917,7 +1921,7 @@ class WebsiteUploadView(EnvelopeMixin, APIView):
 class WebsiteUploadFileView(EnvelopeMixin, APIView):
     """POST /website/upload/file — admission brochure (PDF only)."""
 
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsWebsiteCmsUser]
 
     def post(self, request):
         uploaded = request.FILES.get("file")

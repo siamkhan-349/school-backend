@@ -260,6 +260,24 @@ class ManagementPermissionTests(WebsiteTestBase):
             response = self.write(user)
             self.assertEqual(response.status_code, 403, response.content)
 
+    def test_admin_cannot_touch_control_endpoints(self):
+        """Two-role CMS layout split: theme/branding (config), the home layout,
+        hero slides and pages stay super-admin only — the institute admin's
+        content rights (/website/notices etc.) must not leak onto controls."""
+        client = Client()
+        kwargs = {"HTTP_AUTHORIZATION": f"Bearer {self.login_token(self.admin)}"}
+        for path, method, payload in (
+            ("/website/config", "put", {"siteTitle": "Own the theme"}),
+            ("/website/home", "put", {"heroMode": "slides"}),
+            ("/website/slides", "post", {"title": "Hero"}),
+            ("/website/pages", "post", {"title": "Fan page", "slug": "fan-page"}),
+            ("/website/email", "put", {"host": "smtp.example.com"}),
+        ):
+            response = getattr(client, method)(
+                path, payload, content_type="application/json", **kwargs
+            )
+            self.assertEqual(response.status_code, 403, path)
+
     def test_management_read_requires_auth(self):
         response = self.client.get("/website/config")
         self.assertEqual(response.status_code, 401)
@@ -1205,7 +1223,9 @@ class NoticeTests(WebsiteTestBase):
         )
         self.assertEqual(response.status_code, 400)
 
-    def test_non_super_admin_forbidden(self):
+    def test_admin_writes_content_but_others_forbidden(self):
+        """Two-role CMS (WEBSITE_SPLIT_PLAN.md): the institute admin is part of
+        the content team (notices etc.), teachers/parents still get 403."""
         from accounts.models import User
 
         admin = User.objects.create_user(
@@ -1218,7 +1238,19 @@ class NoticeTests(WebsiteTestBase):
             content_type="application/json",
             HTTP_AUTHORIZATION=f"Bearer {self.login_token(admin)}",
         )
-        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.status_code, 201, response.content)
+
+        for role in ("teacher", "parent"):
+            other = User.objects.create_user(
+                username=f"notice-{role}", password="pass12345x", role=role
+            )
+            denied = client.post(
+                "/website/notices",
+                {"text": "X"},
+                content_type="application/json",
+                HTTP_AUTHORIZATION=f"Bearer {self.login_token(other)}",
+            )
+            self.assertEqual(denied.status_code, 403, role)
 
 
 class CommitteeTests(WebsiteTestBase):

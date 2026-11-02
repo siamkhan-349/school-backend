@@ -101,3 +101,29 @@ class IsInstituteAdmin(BasePermission):
             getattr(user, "is_authenticated", False)
             and (_is_superadmin(user) or is_institute_admin(user))
         )
+
+
+class IsWebsiteCmsUser(BasePermission):
+    """Website CMS content team: the platform super admin OR the institute admin.
+
+    The website dashboard now has two roles (WEBSITE_SPLIT_PLAN.md): the super
+    admin runs the whole show (theme, home layout, pages, SEO, SMTP), while
+    the institute admin contributes content — notices, news/events, gallery,
+    committee, messages, about/admission copy, digital-class, the contact
+    inbox. Every endpoint behind this class is content CRUD; the control
+    endpoints (WebsiteConfigView, HomeContentView, Slider*/Stat*, pages,
+    email settings) stay behind ``IsSuperAdmin`` so the institute admin can
+    never redraw the theme, hide a home component or create a page.
+    """
+
+    message = (
+        "Only a super admin or the institute admin can edit website content. "
+        "Theme, layout and pages belong to the super admin."
+    )
+
+    def has_permission(self, request, view):
+        user = getattr(request, "user", None)
+        return bool(
+            getattr(user, "is_authenticated", False)
+            and (_is_superadmin(user) or is_institute_admin(user))
+        )
