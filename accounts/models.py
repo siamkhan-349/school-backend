@@ -1,10 +1,12 @@
 import unicodedata
 
+from django.conf import settings
 from django.contrib.auth.base_user import AbstractBaseUser, BaseUserManager
 from django.contrib.auth.models import PermissionsMixin
 from django.contrib.contenttypes.fields import GenericForeignKey
 from django.contrib.contenttypes.models import ContentType
 from django.db import models
+from django.utils import timezone
 
 from core.models import TimeStampedModel
 
@@ -131,3 +133,69 @@ class User(AbstractBaseUser, PermissionsMixin, TimeStampedModel):
 
     def has_module_perms(self, app_label):
         return True
+
+
+class PasswordResetOTP(TimeStampedModel):
+    """A hashed, single-use forgot-password code for one login.
+
+    Phone-only accounts (parents/teachers auto-created with an unusable
+    password) get their first password exactly through this flow: request an
+    OTP on the stored phone, then set a password with it. The raw code is
+    never stored — the same hasher as passwords holds a one-way hash, so a
+    database read cannot reveal any live code.
+
+    One row per request. The confirm step always runs against the newest
+    unused row for that user, counts wrong guesses on it (``MAX_ATTEMPTS``),
+    and any used/expired row is dead weight kept only for history.
+    """
+
+    class Meta:
+        ordering = ("-created_at", "-pk")
+        indexes = [
+            models.Index(
+                fields=("user", "is_used"),
+                name="idx_otp_user_unused",
+            ),
+        ]
+
+    # The code is 6 digits — memorable on a phone screen, ~10^6 keyspace, and
+    # the attempt counter + TTL keeps brute force pointless at these rates.
+    MAX_ATTEMPTS = 5
+    TTL_SECONDS = 10 * 60
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="otp_codes",
+    )
+    code_hash = models.CharField(max_length=128)
+    expires_at = models.DateTimeField()
+    attempts = models.PositiveSmallIntegerField(default=0)
+    is_used = models.BooleanField(default=False, db_index=True)
+
+    def __str__(self):
+        return f"OTP for {self.user} ({'used' if self.is_used else 'open'})"
+
+    @classmethod
+    def issue(cls, user):
+        """Create a fresh code for the user, returning the raw phone code."""
+        import secrets
+
+        from django.contrib.auth.hashers import make_password
+
+        raw = f"{secrets.randbelow(10**6):06d}"
+        row = cls.objects.create(
+            user=user,
+            code_hash=make_password(raw),
+            expires_at=timezone.now() + timezone.timedelta(seconds=cls.TTL_SECONDS),
+        )
+        return row, raw
+
+    @property
+    def is_expired(self):
+        return timezone.now() >= self.expires_at
+
+    def matches(self, raw_code):
+        from django.contrib.auth.hashers import check_password
+
+        return check_password(str(raw_code or "").strip(), self.code_hash)

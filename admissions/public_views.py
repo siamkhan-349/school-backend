@@ -294,7 +294,7 @@ class AdmissionApplicationStatusCheckView(APIView):
     permission_classes = [AllowAny]
     authentication_classes = [ForgivingJWTAuthentication]
     throttle_classes = [ScopedRateThrottle]
-    throttle_scope = "apply"  # same 3/h as submit — a checker is rare
+    throttle_scope = "public_site"  # status checks should not share submit's 3/h cap
 
     def post(self, request):
         if not module_enabled("online_apply"):

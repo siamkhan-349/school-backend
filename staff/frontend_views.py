@@ -304,7 +304,17 @@ class TeacherViewSet(EnvelopeMixin, ModelViewSet):
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        serializer.save()
+        obj = serializer.save()
+        # Auto-create/link teacher login by phone (no password; set via forgot-password).
+        if getattr(obj, "phone", "") and getattr(obj, "user", None) is None:
+            from accounts.frontend_views import ensure_role_user_by_phone
+
+            user, _created = ensure_role_user_by_phone(
+                obj.phone, User.Role.TEACHER, obj.name
+            )
+            if user is not None:
+                obj.user = user
+                obj.save(update_fields=["user"])
         return ok(serializer.data, message="Teacher created successfully", status=201)
 
     def update(self, request, *args, **kwargs):

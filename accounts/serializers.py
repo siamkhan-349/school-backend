@@ -76,7 +76,13 @@ class LoginSerializer(TokenObtainPairSerializer):
         if user is None:
             digits = normalize_phone(identifier)
             if digits:
-                user = User.objects.filter(phone__iexact=digits).first()
+                # A number can sit on two logins (a teacher whose own child
+                # shares the guardian phone). Prefer the account whose
+                # username IS the digits — the auto-created convention —
+                # then the oldest row, so a phone sign-in is deterministic
+                # rather than name-ordering luck.
+                qs = User.objects.filter(phone__iexact=digits).order_by("created_at", "pk")
+                user = qs.filter(username__iexact=digits).first() or qs.first()
 
         if user is None or not user.check_password(password):
             raise serializers.ValidationError(

@@ -10,6 +10,7 @@ from rest_framework.filters import OrderingFilter
 from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.viewsets import ModelViewSet
 
+from accounts.frontend_views import sync_parent_login
 from accounts.models import User
 from academics.models import AcademicSession, Department, Section, Unit, Subject
 from core.api import (
@@ -553,6 +554,8 @@ class StudentFrontSerializer(serializers.Serializer):
             obj.save(update_fields=["card_assigned_at"])
         if any(guardian.values()):
             Guardian.objects.create(student=obj, **guardian)
+        # Auto-link/create parent login by guardian phone (no password; set via forgot-password).
+        sync_parent_login(obj, guardian.get("phone"), guardian.get("name"))
         sync_student_subjects(obj, subjects, unit)
         sync_fee_breakdown(obj, fee_breakdown)
         obj.recalculate_fees()
@@ -587,6 +590,14 @@ class StudentFrontSerializer(serializers.Serializer):
             "phone": validated_data.pop("guardianPhone", None),
             "phone2": validated_data.pop("guardianPhone2", None),
         }
+        # Reads the phone BEFORE update_or_create rewrites it: an edit that
+        # does not touch the phone must not churn the parent link, and one
+        # that does must know which old login to unlink from.
+        previous_phone = (
+            Guardian.objects.filter(student=obj).values_list("phone", flat=True).first()
+            if update_guardian.get("phone")
+            else ""
+        )
         if unit_id is not None:
             unit, section = self._unit_section(unit_id, section_id or "")
             obj.unit = unit
@@ -612,6 +623,16 @@ class StudentFrontSerializer(serializers.Serializer):
                 defaults={
                     k: (v or "") for k, v in update_guardian.items() if v is not None
                 },
+            )
+        # Update matches create: an explicit guardian phone keeps the parent
+        # login in step (moving the child between logins when the number
+        # changes). A phone the client left out changes nothing here.
+        if update_guardian.get("phone"):
+            sync_parent_login(
+                obj,
+                update_guardian["phone"],
+                update_guardian.get("name") if update_guardian.get("name") is not None else "",
+                previous_phone=previous_phone,
             )
         if subjects is not None:
             sync_student_subjects(obj, subjects, obj.unit)
@@ -798,6 +819,19 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
     def destroy(self, request, *args, **kwargs):
         instance = self.get_object()
         delete_photo(getattr(instance, "photo", "") or "")
+        # The parent login keeps the student only as a pk reference
+        # (children_refs) — with no FK, deleting here would leave every login
+        # pointing at a dead row, so the claim is cleaned up eagerly.
+        for parent in User.objects.filter(role=User.Role.PARENT, children_refs__isnull=False):
+            refs = parent.children_refs or []
+            kept = [
+                r
+                for r in refs
+                if str((r.get("id") if isinstance(r, dict) else r) or "") != str(instance.pk)
+            ]
+            if len(kept) != len(refs):
+                parent.children_refs = kept
+                parent.save(update_fields=["children_refs"])
         instance.delete()
         return ok(None, message="Student deleted successfully")
 

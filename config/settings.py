@@ -270,6 +270,9 @@ REST_FRAMEWORK = {
         'anon': '10/minute',
         'user': '600/minute',
         'login': '5/minute',
+        # Forgot-password OTP: its own scope so five login attempts can never
+        # eat the reset budget; the confirm also obeys the per-code counter.
+        'otp': '20/minute',
         # Public-website scopes: the aggregate site call is one request per
         # page view, but a visitor clicking through 7 pages in a minute would
         # still trip the global anon rate, so the site payload gets its own

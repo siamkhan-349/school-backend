@@ -7,8 +7,10 @@ the super-admin System page's single ``/system/admin`` login on top of the real
 
 import re
 
+from django.conf import settings
 from django.db.models import Q
 from rest_framework import serializers
+from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.status import (
     HTTP_200_OK,
@@ -21,8 +23,9 @@ from rest_framework.views import APIView
 from core.api import EnvelopeMixin, as_datetime_iso, ok
 from core.permissions import ModuleGatePermission
 
-from .models import User
+from .models import User, PasswordResetOTP
 from .permissions import IsInstituteAdmin, IsSuperAdmin
+from .throttles import LoginRateThrottle, OTPRateThrottle
 
 
 ALLOWED_ROLES = ("teacher", "parent", "accountant")
@@ -49,6 +52,86 @@ def normalize_phone(value):
     if len(digits) == 13 and digits.startswith("88"):
         digits = digits[2:]
     return digits
+
+
+def distinct_username(base):
+    """A free username derived from ``base`` (the normalized phone).
+
+    Auto-created logins use the phone as username. Two roles can legitimately
+    share one phone (a teacher whose own child is admitted), and both paths
+    independently default to ``username=phone`` — without this fallback the
+    second creation dies on the unique constraint as a 500 during student
+    admission, so the suffix ladder keeps the request alive instead.
+    """
+    candidate = base
+    suffix = 0
+    while User.objects.filter(username__iexact=candidate).exists():
+        suffix += 1
+        candidate = f"{base}{suffix}"
+    return candidate
+
+
+def ensure_role_user_by_phone(phone, role, name="", previously=None):
+    """Find-or-create the school login that owns ``phone`` for a given role.
+
+    The account lookup uses the normalized digits, and the stored phone is
+    written normalized too — "01712-345678" typed at admission and
+    "01712345678" typed on the Users page must mean one account, not two.
+
+    Returns ``(user, created)``; ``(None, False)`` when the number is empty.
+    An existing account of ANY role keeps its username; only a fresh row may
+    claim the phone as its login id (see ``distinct_username``).
+    """
+    norm = normalize_phone(phone)
+    if not norm:
+        return None, False
+    user = User.objects.filter(role=role, phone=norm).first()
+    if user is not None:
+        return user, False
+    user = User.objects.create_user(
+        username=distinct_username(norm),
+        password=None,
+        name=name or norm,
+        role=role,
+        phone=norm,
+    )
+    user.set_unusable_password()
+    user.save(update_fields=["password"])
+    # no password on purpose: the parent/teacher sets one through OTP.
+    return user, True
+
+
+def sync_parent_login(student, phone, guardian_name="", previous_phone=""):
+    """Point the student's parent login at the live guardian phone.
+
+    Create/admit and every later edit funnel here: the guardian gains the
+    student once, and a phone change moves the link — the login that held the
+    previous phone loses the child, the one holding the new phone (created if
+    absent) gains it, so ``children_refs`` never keeps a stale claim.
+    """
+    norm = normalize_phone(phone)
+    if not norm:
+        return None
+    parent, _created = ensure_role_user_by_phone(norm, User.Role.PARENT, guardian_name)
+    if parent is None:
+        return None
+
+    def holds(ref):
+        return str(ref.get("id", "")) == str(student.pk)
+
+    previous = normalize_phone(previous_phone)
+    if previous and previous != norm:
+        for stale in User.objects.filter(role=User.Role.PARENT, phone=previous):
+            refs = [r for r in (stale.children_refs or []) if not holds(r)]
+            if len(refs) != len(stale.children_refs or []):
+                stale.children_refs = refs
+                stale.save(update_fields=["children_refs"])
+    refs = list(parent.children_refs or [])
+    if not any(holds(r) for r in refs):
+        refs.append(student.pk)
+        parent.children_refs = refs
+        parent.save(update_fields=["children_refs"])
+    return parent
 
 
 def resolve_enabled_modules(enabled):
@@ -394,6 +477,35 @@ class CoachingUserView(EnvelopeMixin, APIView):
                 {"success": False, "message": "User not found", "errors": {}},
                 status=HTTP_404_NOT_FOUND,
             )
+        # Deletion is only available once nothing depends on the login; a
+        # linked login is blocked (deactivated) instead so the decision stays
+        # reversible and the dependent rows never dangle.
+        from staff.models import Teacher
+
+        if user.role == User.Role.PARENT and (user.children_refs or []):
+            return Response(
+                {
+                    "success": False,
+                    "message": "This parent login still has linked children — remove them from the login (or deactivate it) before deleting.",
+                    "errors": {},
+                },
+                status=HTTP_400_BAD_REQUEST,
+            )
+        if user.role == User.Role.TEACHER and (
+            Teacher.objects.filter(user=user).exists()
+            or (
+                user.profile is not None
+                and isinstance(user.profile, Teacher)
+            )
+        ):
+            return Response(
+                {
+                    "success": False,
+                    "message": "This login is still linked to a teacher/staff profile — unlink it from the login (or deactivate it) before deleting.",
+                    "errors": {},
+                },
+                status=HTTP_400_BAD_REQUEST,
+            )
         user.delete()
         return ok(None, message="User deleted")
 
@@ -543,3 +655,171 @@ class ChangePasswordView(EnvelopeMixin, APIView):
         user.set_password(new_password)
         user.save(update_fields=["password"])
         return ok(None, message="Password updated", status=HTTP_200_OK)
+
+
+def _resolve_account(identifier):
+    """The login a forgot-password request names: username or phone digits.
+
+    Returns ``(user, matched_field)`` where ``matched_field`` is ``"username"``
+    or ``"phone"`` — the OTP is only deliverable when a phone exists on the
+    account, so an unknown identifier must look identical to a known one whose
+    number is missing (anti-enumeration).
+    """
+    text = str(identifier or "").strip()
+    if not text:
+        return None, ""
+    norm = normalize_phone(text)
+    named = (
+        User.objects.filter(username__iexact=text).first()
+        or User.objects.filter(phone__iexact=text).first()
+    )
+    if named is not None:
+        return named, "username"
+    if norm:
+        byphone = User.objects.filter(phone__iexact=norm).first()
+        if byphone is not None:
+            return byphone, "phone"
+    return None, ""
+
+
+def _otp_generic():
+    """The one response every unknown-number request gets.
+
+    Revealing "no such number" would let anyone sweep the login table by
+    phone, so the message is fixed and the delivery fact simply omitted.
+    """
+    return Response(
+        {
+            "success": True,
+            "message": "If this number is registered as a login, an OTP has been sent to it.",
+            "data": None,
+            "errors": {},
+        },
+        status=HTTP_200_OK,
+    )
+
+
+def _otp_sms_row(user, raw_code):
+    """Record the OTP on the SMS log (the school's delivery record).
+
+    There is no live SMS gateway yet — the sms module keeps SmsMessage rows —
+    so the code is written into a real message row that the later gateway
+    plum already reads. Returns ``True`` when a row was created.
+    """
+    try:
+        from sms.models import SmsMessage
+
+        SmsMessage.objects.create(
+            recipient_type="forgot_password",
+            recipient_id=str(user.pk),
+            recipient_name=user.name,
+            phone=user.phone,
+            message=(
+                "Your login password reset code is "
+                f"{raw_code}. It expires in 10 minutes."
+            ),
+            status=SmsMessage.Status.SENT,
+        )
+        return True
+    except Exception:
+        # Record-keeping must never break the request: the code is still
+        # valid in the table, and dev mode surfaces it in the response.
+        return False
+
+
+class ForgotPasswordOTPRequestView(APIView):
+    """POST /auth/forgot-password — issue an OTP against a known login.
+
+    Public, throttled, and deliberately vague: the answer does not change
+    whether the number exists, so the flow cannot be used to enumerate
+    logins. The OTP lands as a message in the school's SMS log (no gateway
+    is wired yet); in DEBUG the code rides in the response for testing.
+    """
+
+    permission_classes = [AllowAny]
+    authentication_classes = ()
+    throttle_classes = (OTPRateThrottle,)
+    throttle_scope = "otp"
+
+    def post(self, request):
+        user, _matched = _resolve_account(request.data.get("identifier") or request.data.get("phone"))
+        if not user or not user.phone:
+            # Only phone-deliverable passwords reset here — the OTP has to
+            # reach the number stored on the login, not a guessed one.
+            return _otp_generic()
+        if user.status != User.Status.ACTIVE:
+            return _otp_generic()
+        _row, raw = PasswordResetOTP.issue(user)
+        _otp_sms_row(user, raw)
+        # The SMS log row is written with the code inside; only in DEBUG does
+        # the response carry it so developers can confirm without a gateway.
+        if settings.DEBUG:
+            return Response(
+                {
+                    "success": True,
+                    "message": "If this number is registered as a login, an OTP has been sent to it.",
+                    "data": {"devCode": raw},
+                    "errors": {},
+                },
+                status=HTTP_200_OK,
+            )
+        return _otp_generic()
+
+
+class ForgotPasswordOTPConfirmView(APIView):
+    """POST /auth/reset-password — verify the OTP and set a new password.
+
+    Runs against the newest unused OTP for the resolved account; wrong
+    guesses count on that row up to ``PasswordResetOTP.MAX_ATTEMPTS`` then it
+    must be reissued. A success consumes the row, sets the password and (for
+    previously password-less parent/teacher logins) that is the login's
+    first real password.
+    """
+
+    permission_classes = [AllowAny]
+    authentication_classes = ()
+    throttle_classes = (OTPRateThrottle,)
+    throttle_scope = "otp"
+
+    @staticmethod
+    def _error(message):
+        return Response(
+            {"success": False, "message": message, "errors": {}},
+            status=HTTP_400_BAD_REQUEST,
+        )
+
+    def post(self, request):
+        code = str(request.data.get("code") or "").strip()
+        new_password = str(request.data.get("newPassword") or "")
+        if not code:
+            return self._error("Enter the OTP you received.")
+        user, _matched = _resolve_account(
+            request.data.get("identifier") or request.data.get("phone")
+        )
+        if user is None:
+            return self._error("This code is not valid. Request a new OTP.")
+        otp = (
+            PasswordResetOTP.objects.filter(user=user, is_used=False)
+            .order_by("-created_at", "-pk")
+            .first()
+        )
+        if otp is None:
+            return self._error("This code is not valid. Request a new OTP.")
+        if otp.is_expired:
+            return self._error("This OTP has expired. Request a new one.")
+        if otp.attempts >= PasswordResetOTP.MAX_ATTEMPTS:
+            return self._error("Too many wrong attempts. Request a new OTP.")
+        if not otp.matches(code):
+            otp.attempts += 1
+            otp.save(update_fields=["attempts"])
+            left = PasswordResetOTP.MAX_ATTEMPTS - otp.attempts
+            return self._error(
+                f"Incorrect OTP. {left} attempt(s) remaining before a new code is needed."
+            )
+        if len(new_password) < 6:
+            return self._error("New password must be at least 6 characters")
+        otp.is_used = True
+        otp.save(update_fields=["is_used"])
+        user.set_password(new_password)
+        user.save(update_fields=["password"])
+        return ok(None, message="Password updated — sign in with your new password.")

@@ -13,6 +13,8 @@ from django.urls import include, path
 from accounts.frontend_views import (
     ChangePasswordView,
     CoachingUserView,
+    ForgotPasswordOTPConfirmView,
+    ForgotPasswordOTPRequestView,
     SchoolAdminView,
 )
 from academics.frontend_views import (
@@ -249,6 +251,10 @@ urlpatterns = [
     path("coaching/users/<str:public_id>", CoachingUserView.as_view(), name="coaching-users-detail"),
     # Accounts
     path("auth/change-password", ChangePasswordView.as_view(), name="auth-change-password"),
+    # Forgot-password OTP: request the code, then confirm it with a new
+    # password. Phone-only parent/teacher logins get their first password here.
+    path("auth/forgot-password", ForgotPasswordOTPRequestView.as_view(), name="auth-forgot-password"),
+    path("auth/reset-password", ForgotPasswordOTPConfirmView.as_view(), name="auth-reset-password"),
     # Parent panel (the portal composes from /students + /students/<id>/payments
     # + /parent/results; the UI-unused trio went with H17 F4)
     path("parent/results", ParentResultsView.as_view({"get": "list"}), name="parent-results"),
