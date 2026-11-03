@@ -53,6 +53,10 @@ class WebsiteConfig(SingletonModel):
     meta_description = models.TextField(blank=True)
     og_image = models.CharField(max_length=255, blank=True)
     hidden_nav_keys = models.JSONField(default=list, blank=True)  # ['digital-class', ...]
+    # Menu nesting: child key → parent key, e.g.
+    # {"committee": "about", "messages": "about"}. One level only. Keys are
+    # the same ones the nav uses (fixed keys + custom-page slugs).
+    nav_nesting = models.JSONField(default=dict, blank=True)
 
     class Meta:
         verbose_name = "Website Config"

@@ -88,6 +88,60 @@ FIXED_NAV = [
     {"key": "contact", "label": "Contact Us", "path": "/contact"},
 ]
 
+# The nav is one level deep: a child sits inside a parent's dropdown, a
+# parent may not itself be nested. Children keep their own label/path.
+FIXED_NAV_KEYS = frozenset(item["key"] for item in FIXED_NAV)
+
+
+def nav_parent(nesting, key, key_set):
+    """Return the valid parent key for ``key``, or ``None``.
+
+    Guards against hand-edited/stale JSON: the parent must be a known key,
+    must not be the item itself, and must not be a child elsewhere (one
+    level only). Cycles are impossible because a child can never be a parent.
+    """
+    parent = (nesting or {}).get(key)
+    if not parent or parent == key:
+        return None
+    if parent not in key_set:
+        return None
+    if (nesting or {}).get(parent):
+        return None
+    return parent
+
+
+def nest_nav(items, hidden, nesting):
+    """Attach ``children`` to parents and drop nested items from the top level.
+
+    ``items`` is the flat, already-ordered, already-hidden-filtered list. A
+    child whose parent is hidden or missing falls back to the top level, so
+    nesting can never make a page unreachable.
+    """
+    key_set = {item["key"] for item in items}
+    by_key = {item["key"]: item for item in items}
+    parents = {}
+    for item in items:
+        parent = nav_parent(nesting, item["key"], key_set)
+        if parent is None:
+            continue
+        if parent in hidden:
+            continue
+        parents[item["key"]] = parent
+    roots = []
+    for item in items:
+        key = item["key"]
+        parent = parents.get(key)
+        if parent is None:
+            roots.append(item)
+            continue
+        children = by_key[parent].setdefault("children", [])
+        children.append(item)
+    for item in roots:
+        # Empty lists confuse the client; prune when nothing is nested.
+        if item.get("children") == []:
+            item.pop("children", None)
+    return roots
+
 
 def _unavailable():
     from rest_framework.response import Response
@@ -364,12 +418,12 @@ class SitePublicView(APIView):
         # before the rename.
         if "digi-class" in hidden:
             hidden.add("digital-class")
-        items = [item for item in FIXED_NAV if item["key"] not in hidden]
+        items = [dict(item) for item in FIXED_NAV if item["key"] not in hidden]
         for page in CustomPage.objects.filter(
             is_published=True, show_in_nav=True
         ).order_by("sort_order", "id"):
             items.append({"key": page.slug, "label": page.title, "path": f"/{page.slug}"})
-        return items
+        return nest_nav(items, hidden, config.nav_nesting or {})
 
     @staticmethod
     def _etag(config, board_notices, apply_enabled=False):
@@ -386,6 +440,7 @@ class SitePublicView(APIView):
             {
                 "v": config.content_version,
                 "hidden": config.hidden_nav_keys or [],
+                "nesting": config.nav_nesting or {},
                 "board": board_notices,
                 "apply": bool(apply_enabled),
             },

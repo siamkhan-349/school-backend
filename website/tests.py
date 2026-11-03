@@ -122,6 +122,114 @@ class PublicSiteGateTests(WebsiteTestBase):
         self.assertNotIn("digital-class", nav)
 
 
+class NavNestingTests(WebsiteTestBase):
+    """Parent/child menu nesting configured from the admin panel."""
+
+    def setUp(self):
+        self.config = self.enable_website(published=True)
+        from accounts.models import User
+
+        self.super_admin = User.objects.create_user(
+            username="sa_nav", password="pass12345x", role="superadmin"
+        )
+        self.super_admin.is_staff = True
+        self.super_admin.is_superuser = True
+        self.super_admin.save()
+        self.token = self.login_token(self.super_admin)
+
+    def put(self, payload):
+        return Client().put(
+            "/website/config",
+            payload,
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {self.token}",
+        )
+
+    def public_nav(self):
+        response = Client().get("/public/site")
+        self.assertEqual(response.status_code, 200, response.content)
+        return response.json()["data"]["nav"]
+
+    def test_nesting_moves_items_under_parent(self):
+        response = self.put({"navNesting": {"committee": "about", "messages": "about"}})
+        self.assertEqual(response.status_code, 200, response.content)
+        self.config.refresh_from_db()
+        self.assertEqual(
+            self.config.nav_nesting, {"committee": "about", "messages": "about"}
+        )
+        nav = self.public_nav()
+        keys = [item["key"] for item in nav]
+        self.assertNotIn("committee", keys)
+        self.assertNotIn("messages", keys)
+        about = next(item for item in nav if item["key"] == "about")
+        self.assertEqual(
+            [child["key"] for child in about["children"]], ["committee", "messages"]
+        )
+        self.assertEqual(about["children"][0]["path"], "/managing-committee")
+
+    def test_payload_config_exposes_nesting(self):
+        self.put({"navNesting": {"committee": "about"}})
+        response = Client().get("/public/site")
+        config = response.json()["data"]["config"]
+        self.assertEqual(config["navNesting"], {"committee": "about"})
+
+    def test_unknown_or_self_parent_rejected(self):
+        for bad in (
+            {"committee": "does-not-exist"},
+            {"committee": "committee"},
+            {"nope": "about"},
+        ):
+            response = self.put({"navNesting": bad})
+            self.assertEqual(response.status_code, 400, bad)
+            self.config.refresh_from_db()
+            self.assertEqual(self.config.nav_nesting, {})
+
+    def test_two_levels_rejected(self):
+        response = self.put(
+            {"navNesting": {"committee": "about", "messages": "committee"}}
+        )
+        self.assertEqual(response.status_code, 400, response.content)
+
+    def test_hidden_items_cannot_be_nested(self):
+        response = self.put(
+            {"hiddenNavKeys": ["messages"], "navNesting": {"messages": "about"}}
+        )
+        self.assertEqual(response.status_code, 400, response.content)
+
+    def test_hidden_parent_promotes_child_to_top_level(self):
+        self.put({"navNesting": {"committee": "about"}})
+        # Data written directly (e.g. an older row) must still render a
+        # reachable nav: the child falls back to the top level.
+        self.config.refresh_from_db()
+        self.config.hidden_nav_keys = ["about"]
+        self.config.save()
+        nav = self.public_nav()
+        keys = [item["key"] for item in nav]
+        self.assertIn("committee", keys)
+        self.assertNotIn("about", keys)
+
+    def test_custom_page_can_be_nested_and_hidden(self):
+        from .models import CustomPage
+
+        CustomPage.objects.create(slug="facilities", title="Facilities", show_in_nav=True)
+        response = self.put({"navNesting": {"facilities": "about"}})
+        self.assertEqual(response.status_code, 200, response.content)
+        about = next(item for item in self.public_nav() if item["key"] == "about")
+        self.assertEqual([child["key"] for child in about["children"]], ["facilities"])
+
+        response = self.put({"hiddenNavKeys": ["facilities"]})
+        self.assertEqual(response.status_code, 200, response.content)
+        self.config.refresh_from_db()
+        self.assertEqual(self.config.hidden_nav_keys, ["facilities"])
+
+    def test_etag_rotates_on_nesting_change(self):
+        first = Client().get("/public/site")
+        etag = first["ETag"]
+        self.put({"navNesting": {"committee": "about"}})
+        second = Client().get("/public/site", HTTP_IF_NONE_MATCH=etag)
+        self.assertEqual(second.status_code, 200)
+
+
 class ContactTests(WebsiteTestBase):
     def setUp(self):
         from django.core.cache import cache

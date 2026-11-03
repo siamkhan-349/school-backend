@@ -52,6 +52,7 @@ from .models import (
 from .crypto import encrypt, decrypt
 from .mailer import send_contact_email, send_test_email
 from .maps import resolve_map_embed
+from .public_views import FIXED_NAV
 from .serializers import (
     _clean_list,
     _clean_steps,
@@ -180,6 +181,51 @@ def _next_sort_order(model):
     return 0 if last is None else last + 1
 
 
+def _nav_keys():
+    """Every key the nav can show: the fixed routes plus custom page slugs.
+
+    Custom pages are now accepted by both path (``hidden_nav_keys``) and
+    nesting, so hide/nest works on the pages the admin can actually see in
+    nav.
+    """
+    keys = {item["key"] for item in FIXED_NAV}
+    keys.update(CustomPage.objects.values_list("slug", flat=True))
+    return keys
+
+
+def _clean_nav_nesting(value, hidden):
+    """Validate the ``{child: parent}`` map from the admin panel.
+
+    Returns ``(mapping, error)``. Bad shapes are rejected outright rather than
+    dropped silently: a half-saved menu is harder to spot than an error toast.
+    """
+    if value in (None, ""):
+        return {}, None
+    if not isinstance(value, dict):
+        return {}, "Menu nesting must be an object."
+    known = _nav_keys()
+    cleaned = {}
+    for raw_child, raw_parent in value.items():
+        child = str(raw_child or "").strip()
+        parent = str(raw_parent or "").strip()
+        if not child or not parent:
+            continue
+        if child not in known or parent not in known:
+            return {}, "Unknown menu item."
+        if child == parent:
+            return {}, "A menu item cannot sit under itself."
+        if child in hidden or parent in hidden:
+            return {}, "Hidden menu items cannot be nested."
+        if child in cleaned.values():
+            return {}, "A menu item cannot be both a parent and a child."
+        cleaned[child] = parent
+    # One level only: a parent may not itself be nested.
+    for child, parent in cleaned.items():
+        if parent in cleaned:
+            return {}, "Menu items can only be nested one level deep."
+    return cleaned, None
+
+
 def _next_item_sort_order(group):
     """The next card position *inside one section*, so every tab starts at 0."""
     last = (
@@ -276,12 +322,19 @@ class WebsiteConfigView(EnvelopeMixin, APIView):
             changed = True
         if "hiddenNavKeys" in payload:
             keys = _clean_list(payload["hiddenNavKeys"], item_limit=64)
-            known = {i["key"] for i in (
-                {"key": "digital-class"}, {"key": "home"}, {"key": "about"},
-                {"key": "committee"}, {"key": "messages"}, {"key": "admission"},
-                {"key": "notices"}, {"key": "gallery"}, {"key": "contact"},
-            )}
+            known = _nav_keys()
             cfg.hidden_nav_keys = [k for k in keys if k in known]
+            changed = True
+        if "navNesting" in payload:
+            cleaned, error = _clean_nav_nesting(
+                payload["navNesting"], set(cfg.hidden_nav_keys or [])
+            )
+            if error:
+                return Response(
+                    {"success": False, "message": error, "errors": {}},
+                    status=HTTP_400_BAD_REQUEST,
+                )
+            cfg.nav_nesting = cleaned
             changed = True
         if changed:
             cfg.save()

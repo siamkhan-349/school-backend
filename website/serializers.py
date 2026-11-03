@@ -117,6 +117,7 @@ def config_data(config):
             "ogImageUrl": photo_url(config.og_image),
         },
         "hiddenNavKeys": list(config.hidden_nav_keys or []),
+        "navNesting": dict(config.nav_nesting or {}),
         "contentVersion": config.content_version,
     }
 
