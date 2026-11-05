@@ -6,6 +6,9 @@ break like Eid) can never be recorded as present/absent by any path.
 """
 
 import datetime
+import zoneinfo
+
+from django.conf import settings
 
 WEEKDAY_CODES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
@@ -156,6 +159,33 @@ def staff_school_end(teacher=None):
     return end
 
 
+def school_end_for_staff(person=None):
+    """The end time a staff member is judged by, per-person timing or not.
+
+    Unlike ``staff_school_end`` (which is about the exit *window* and only
+    looks at the own time while the super-admin's per-person switch is on),
+    the day-close rule always respects a person's own end time when they
+    have one: closing someone absent while their own shift is still running
+    would be wrong regardless of the timing switch.
+
+    Teachers and employees differ in field name, so both are read.
+    """
+    own = None
+    if person is not None:
+        own = getattr(person, "end_time", None) or getattr(
+            person, "duty_end_time", None
+        )
+    if own is not None:
+        try:
+            return own.strftime("%H:%M")
+        except AttributeError:
+            raw = str(own)[:5]
+            if raw:
+                return raw
+    _, end = school_times()
+    return end
+
+
 def class_times(unit):
     """(start "HH:MM", end "HH:MM") for ``unit`` — the class's own hours when
     set, else the school-wide timings. Each side falls back independently."""
@@ -183,3 +213,66 @@ def class_late_threshold(unit):
     if not start:
         return ((getattr(cfg, "late_time", "") or "")[:5]) if cfg else ""
     return _plus_minutes(start, minutes)
+
+
+def _minutes_of(hhmm):
+    """\"HH:MM\" -> minutes since midnight, or None when it is not a time."""
+    raw = str(hhmm or "")[:5]
+    try:
+        hour, minute = raw.split(":")
+        total = int(hour) * 60 + int(minute)
+    except (TypeError, ValueError):
+        return None
+    return total if 0 <= total < 24 * 60 else None
+
+
+def is_after_close(unit=None, now=None, grace=0):
+    """True once ``unit``'s day is over: its end time (else the school end)
+    plus ``grace`` minutes has passed.
+
+    Reads the clock in the school's local time, NOT Django's UTC — a school
+    that ends at 14:00 must close at 14:00+grace local, not six hours off.
+    A class with no end time (and a blank school end) never closes: with no
+    window there is nothing to measure from.
+    """
+    _, end = class_times(unit)
+    end_minutes = _minutes_of(end)
+    if end_minutes is None:
+        return False
+    clock = now or local_now()
+    # now: naive school-local datetime; "HH:MM" string also accepted.
+    if isinstance(clock, str):
+        current = _minutes_of(clock)
+        if current is None:
+            return False
+    else:
+        current = clock.hour * 60 + clock.minute
+    return current >= end_minutes + max(0, int(grace or 0))
+
+
+def local_zone():
+    """The timezone the school actually lives in (Asia/Dhaka by default).
+
+    Django's TIME_ZONE is UTC because the database stores UTC, but every
+    clock the school reads — class times, end-of-day, "today" — is local.
+    """
+    from django.utils import timezone
+
+    zone = getattr(settings, "SCHOOL_TIME_ZONE", "") or "Asia/Dhaka"
+    try:
+        return zoneinfo.ZoneInfo(zone)
+    except Exception:
+        return timezone.get_current_timezone()
+
+
+def local_now():
+    """Naive datetime in the school's local time (tz removed on purpose)."""
+    from django.utils import timezone
+
+    return timezone.now().astimezone(local_zone()).replace(tzinfo=None)
+
+
+def local_today():
+    """Today's date in the school's local time."""
+    return local_now().date()
+

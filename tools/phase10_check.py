@@ -102,6 +102,7 @@ def cfg_subset(cfg):
         "schoolName", "address", "phone", "schoolStartTime", "schoolEndTime", "lateTime",
         "weeklyHolidays", "holidays", "resultSmsMode", "examEntryMode", "examCombinedSitting",
         "cardCooldownMinutes", "entrySmsEnabled", "exitSmsEnabled",
+        "autoCloseEnabled", "autoCloseMinutes",
     ]
     return {k: cfg.get(k) for k in keys}
 
@@ -727,6 +728,8 @@ def restore_all():
         "cardCooldownMinutes": cfg0.get("cardCooldownMinutes") if cfg0.get("cardCooldownMinutes") is not None else 1,
         "entrySmsEnabled": bool(cfg0.get("entrySmsEnabled")),
         "exitSmsEnabled": bool(cfg0.get("exitSmsEnabled")),
+        "autoCloseEnabled": bool(cfg0.get("autoCloseEnabled")),
+        "autoCloseMinutes": cfg0.get("autoCloseMinutes") if cfg0.get("autoCloseMinutes") is not None else 60,
     }
     st, res = api("PATCH", "/system/config", superadmin, body=body)
     back = cfg_subset(data_of(res) or {})
@@ -745,6 +748,8 @@ def restore_all():
         and back.get("cardCooldownMinutes") == cfg0.get("cardCooldownMinutes")
         and bool(back.get("entrySmsEnabled")) == bool(cfg0.get("entrySmsEnabled"))
         and bool(back.get("exitSmsEnabled")) == bool(cfg0.get("exitSmsEnabled"))
+        and bool(back.get("autoCloseEnabled")) == bool(cfg0.get("autoCloseEnabled"))
+        and back.get("autoCloseMinutes") == cfg0.get("autoCloseMinutes")
     )
     check("restore: config back to baseline", st == 200 and same, json.dumps(back))
 

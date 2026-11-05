@@ -32,6 +32,7 @@ from .models import (
     SiteNotice,
     SiteStat,
     SiteTestimonial,
+    Trustee,
     WebsiteConfig,
 )
 
@@ -60,7 +61,9 @@ HOME_SECTION_KEYS = (
 RESERVED_SLUGS = {
     "admin", "login", "logout", "super-admin", "parent", "teacher", "live",
     "api", "media", "static", "access-denied", "module-unavailable",
-    "suspended", "about", "messages", "managing-committee", "admission", "digital-class",
+    "suspended", "about", "messages", "managing-committee", "board-of-trustees",
+    "trustees", "trustee",  # legacy/alternate Board of Trustees URLs
+    "admission", "digital-class",
     "digi-class",  # legacy URL of the Digital Class page (redirects)
     "gallery", "contact", "home", "notices",
 }
@@ -420,6 +423,36 @@ def committee_member_data(member):
     }
 
 
+def trustee_summary_data(trustee):
+    """List fields for the Board of Trustees page.
+
+    The long ``career``/``message`` texts are deliberately left out of the
+    aggregate payload — the profile endpoint serves them.
+    """
+    return {
+        "id": trustee.pk,
+        "slug": trustee.slug,
+        "position": trustee.position,
+        "name": trustee.name,
+        "designation": trustee.designation,
+        "phone": trustee.phone,
+        "email": trustee.email,
+        "note": trustee.note,
+        "photoPath": trustee.photo,
+        "photoUrl": photo_url(trustee.photo),
+        "isActive": trustee.is_active,
+        "sortOrder": trustee.sort_order,
+        "treeLevel": trustee.tree_level,
+    }
+
+
+def trustee_detail_data(trustee):
+    """Full trustee record for the profile page + the CMS editor."""
+    data = trustee_summary_data(trustee)
+    data.update({"career": trustee.career, "message": trustee.message})
+    return data
+
+
 def about_data(about):
     if about is None:
         about = AboutContent(pk=1)
@@ -448,6 +481,8 @@ def page_copy_data(copy):
         "messagesHeading": copy.messages_heading,
         "committeeHeading": copy.committee_heading,
         "committeeLead": copy.committee_lead,
+        "trusteesHeading": copy.trustees_heading,
+        "trusteesLead": copy.trustees_lead,
         "contactHeading": copy.contact_heading,
     }
 
@@ -567,6 +602,9 @@ def contact_info_data(info):
         "email": info.email,
         "officeHours": info.office_hours,
         "mapEmbed": _sanitise_map_embed(info.map_embed),
+        # Normalised https-only iframe src — the public site renders a plain
+        # <iframe> from this and never v-html's the raw embed string.
+        "mapEmbedSrc": _map_embed_src(info.map_embed),
         "mapUrl": info.map_url,
     }
 

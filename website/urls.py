@@ -47,17 +47,20 @@ from .admin_views import (
     StatView,
     TestimonialDetailView,
     TestimonialView,
+    TrusteeDetailView,
+    TrusteeView,
     WebsiteConfigView,
     WebsiteUploadFileView,
     WebsiteUploadView,
 )
-from .public_views import SiteContactView, SitePublicEventView, SitePublicView
+from .public_views import SiteContactView, SitePublicEventView, SitePublicTrusteeView, SitePublicView
 from .seo_views import robots_txt, sitemap_xml
 
 urlpatterns = [
     # Public (no auth)
     path("public/site", SitePublicView.as_view(), name="public-site"),
     path("public/events", SitePublicEventView.as_view(), name="public-events"),
+    path("public/trustees/<slug:slug>", SitePublicTrusteeView.as_view(), name="public-trustee"),
     path("public/contact", SiteContactView.as_view(), name="public-contact"),
     # SEO surface — crawler-facing, no auth, plain text/XML (spec §12)
     path("sitemap.xml", sitemap_xml, name="public-sitemap"),
@@ -95,6 +98,13 @@ urlpatterns = [
         "website/committee/<int:pk>",
         CommitteeDetailView.as_view(),
         name="website-committee-detail",
+    ),
+    # Board of Trustees — separate from the managing committee, own CRUD.
+    path("website/trustees", TrusteeView.as_view(), name="website-trustees"),
+    path(
+        "website/trustees/<int:pk>",
+        TrusteeDetailView.as_view(),
+        name="website-trustee-detail",
     ),
     # About / messages / admission
     path("website/about", AboutContentView.as_view(), name="website-about"),

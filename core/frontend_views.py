@@ -157,6 +157,14 @@ class SystemConfigView(EnvelopeMixin, APIView):
             ),
             "staffLateCutMode": getattr(config, "staff_late_cut_mode", "month"),
             "cardCooldownMinutes": getattr(config, "card_cooldown_minutes", 1),
+            "autoCloseEnabled": bool(getattr(config, "auto_close_enabled", False)),
+            "autoCloseMinutes": int(getattr(config, "auto_close_minutes", 60) or 0),
+            "staffAutoCloseEnabled": bool(
+                getattr(config, "staff_auto_close_enabled", False)
+            ),
+            "staffAutoCloseMinutes": int(
+                getattr(config, "staff_auto_close_minutes", 60) or 0
+            ),
             "weeklyHolidays": list(getattr(config, "weekly_holidays", None) or []),
             "holidays": list(getattr(config, "holiday_dates", None) or []),
             "supportEmail": config.support_email,
@@ -437,6 +445,45 @@ class SystemConfigView(EnvelopeMixin, APIView):
                     status=http_status.HTTP_400_BAD_REQUEST,
                 )
             config.card_cooldown_minutes = minutes
+        # Auto day close (super-admin only): when on, each working day is
+        # closed automatically — school end + these minutes — and students
+        # with no row are stamped absent. Off keeps the manual button only.
+        if "autoCloseEnabled" in payload:
+            config.auto_close_enabled = bool(payload["autoCloseEnabled"])
+        if "autoCloseMinutes" in payload:
+            try:
+                minutes = int(payload["autoCloseMinutes"])
+            except (TypeError, ValueError):
+                minutes = -1
+            if minutes < 0 or minutes > 720:
+                return Response(
+                    {
+                        "success": False,
+                        "message": "autoCloseMinutes must be a whole number between 0 and 720.",
+                        "errors": {},
+                    },
+                    status=http_status.HTTP_400_BAD_REQUEST,
+                )
+            config.auto_close_minutes = minutes
+        # Staff day close (super-admin only, Payroll card): its own switch,
+        # never tied to the student one above.
+        if "staffAutoCloseEnabled" in payload:
+            config.staff_auto_close_enabled = bool(payload["staffAutoCloseEnabled"])
+        if "staffAutoCloseMinutes" in payload:
+            try:
+                minutes = int(payload["staffAutoCloseMinutes"])
+            except (TypeError, ValueError):
+                minutes = -1
+            if minutes < 0 or minutes > 720:
+                return Response(
+                    {
+                        "success": False,
+                        "message": "staffAutoCloseMinutes must be a whole number between 0 and 720.",
+                        "errors": {},
+                    },
+                    status=http_status.HTTP_400_BAD_REQUEST,
+                )
+            config.staff_auto_close_minutes = minutes
         config.save()
         # NOTE: enabledModules is deliberately NOT handled here. Module
         # entitlements are changed only via SubscriptionModulesView

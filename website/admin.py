@@ -18,6 +18,7 @@ from .models import (
     SiteMessage,
     SiteNotice,
     SiteStat,
+    Trustee,
     WebsiteConfig,
     WebsiteEmailSettings,
 )
@@ -36,6 +37,7 @@ admin.site.register(
         SiteNotice,
         Campus,
         CommitteeMember,
+        Trustee,
         SiteMessage,
         DigiClassItem,
         DigiClassSection,

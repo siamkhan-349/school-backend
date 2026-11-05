@@ -219,6 +219,12 @@ LANGUAGE_CODE = 'en-us'
 
 TIME_ZONE = 'UTC'
 
+# The clock the SCHOOL reads. Django's TIME_ZONE stays UTC because the
+# database stores UTC timestamps, but "today", class end times and the
+# end-of-day close are all decided in the school's own timezone. Override
+# per install (e.g. SCHOOL_TIME_ZONE=Asia/Karachi).
+SCHOOL_TIME_ZONE = os.environ.get('SCHOOL_TIME_ZONE', 'Asia/Dhaka')
+
 USE_I18N = True
 
 USE_TZ = True

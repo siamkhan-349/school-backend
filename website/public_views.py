@@ -43,6 +43,7 @@ from .models import (
     SiteNotice,
     SiteStat,
     SiteTestimonial,
+    Trustee,
     WebsiteConfig,
     WebPageCopy,
 )
@@ -73,6 +74,8 @@ from .serializers import (
     slide_data,
     stat_data,
     testimonial_data,
+    trustee_detail_data,
+    trustee_summary_data,
 )
 from .mailer import send_contact_email
 
@@ -80,6 +83,7 @@ FIXED_NAV = [
     {"key": "home", "label": "Home", "path": "/"},
     {"key": "about", "label": "About Us", "path": "/about"},
     {"key": "committee", "label": "Managing Committee", "path": "/managing-committee"},
+    {"key": "trustees", "label": "Board of Trustees", "path": "/board-of-trustees"},
     {"key": "messages", "label": "Messages", "path": "/messages"},
     {"key": "admission", "label": "Admission", "path": "/admission"},
     {"key": "notices", "label": "Notices", "path": "/notices"},
@@ -378,6 +382,12 @@ class SitePublicView(APIView):
                 committee_member_data(m)
                 for m in CommitteeMember.objects.filter(is_active=True)
             ],
+            # List fields only — biography/message load from
+            # /public/trustees/<slug> when a profile is opened.
+            "trustees": [
+                trustee_summary_data(t)
+                for t in Trustee.objects.filter(is_active=True)
+            ],
             "messages": [
                 message_data(m) for m in SiteMessage.objects.filter(is_active=True)
             ],
@@ -494,6 +504,38 @@ class SitePublicEventView(APIView):
             [site_news_event_data(row) for row in rows[:limit]],
             message="Public events",
         )
+
+
+class SitePublicTrusteeView(APIView):
+    """``GET /public/trustees/<slug>`` — one trustee with biography + message.
+
+    The aggregate ``/public/site`` payload carries the list fields for the
+    Board of Trustees page; the long texts are only needed when a profile is
+    opened, so they live here. Same gating as the rest of the public surface:
+    module off or site unpublished → 404, inactive → 404 (link rot shows the
+    site's own not-found page instead of a half-profile).
+    """
+
+    permission_classes = [AllowAny]
+    authentication_classes = [ForgivingJWTAuthentication]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "public_site"
+
+    def get(self, request, slug):
+        if not module_enabled("website"):
+            return _unavailable()
+        config = WebsiteConfig.objects.filter(pk=1).first()
+        if config is None or not config.is_published:
+            return _unavailable()
+        trustee = Trustee.objects.filter(slug=slug, is_active=True).first()
+        if trustee is None:
+            from rest_framework.response import Response
+
+            return Response(
+                {"success": False, "message": "Trustee not found.", "errors": {}},
+                status=404,
+            )
+        return ok(trustee_detail_data(trustee), message="Trustee profile")
 
 
 class SiteContactView(APIView):

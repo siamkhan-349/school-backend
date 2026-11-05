@@ -238,6 +238,14 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
         return qs
 
     def list(self, request, *args, **kwargs):
+        # Lazy auto-close: any screen reading attendance runs the switch first,
+        # so a school with no scheduler still gets its days closed. Returns
+        # {"closed": {date: {absent, holiday}}} — empty when the switch is off.
+        from .autoclose import close_pending_days
+
+        # Lazy auto-close: any screen reading attendance runs the switch
+        # first, so a school with no scheduler still gets its days closed.
+        close_pending_days()
         params = alias_params(request.query_params)
         # Live feed contract (dashboard): latest punched records first, capped.
         # `updated_at` moves an existing row to the top when its exit punch
@@ -262,9 +270,16 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
             if params.get("departmentId"):
                 roster = roster.filter(department__public_id=params["departmentId"])
             roster = roster.order_by("roll", "name")
+            # `saved` must be THIS day's rows only. get_queryset() drops a
+            # `date` on direct GETs (the DRF filter-backend path expects it,
+            # this viewset has none), so an unfiltered build mixed every day
+            # in the school: a Monday punch could decide Tuesday's sheet, and
+            # yesterday's absence flipped today's default to absent.
             saved = {
                 str(a.student_id): a
-                for a in self.get_queryset()
+                for a in self.queryset.filter(
+                    date=params["date"], unit__public_id=params["unitId"]
+                )
             }
             marks = []
             for s in roster:
@@ -277,6 +292,8 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
                         "exitTime": rec.exit_time.strftime("%H:%M") if rec and rec.exit_time else "",
                     }
                 )
+            # The day's rows are now authoritative: a lazily-closed day shows
+            # its absent rows here instead of a misleading "present" default.
             return ok(marks, message="Attendance retrieved")
         return ok(serialize_list(self.get_queryset()), message="Attendance retrieved")
 
@@ -351,7 +368,7 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
         """
         import datetime as _dt
 
-        from .holidays import class_late_threshold, class_times, holiday_on
+        from .holidays import class_late_threshold, class_times, holiday_on, local_today
 
         payload = request.data if isinstance(request.data, dict) else {}
         card = str(payload.get("cardId") or "").strip()
@@ -361,26 +378,35 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
         if not student:
             return error("No student has this card.", status=404)
         # Fresh cards stay in "processing" for the super-admin's cooldown:
-        # taps inside the window are refused, never recorded.
-        try:
-            from core.models import SystemConfig as _SysCfg
+        # taps inside the window are refused, never recorded. A stored 0 is a
+        # real setting ("cooldown off") — `or 0` used to turn it into the
+        # fallback 1, so switching the wait off never took effect.
+        from core.models import SystemConfig as _SysCfg
 
-            _cfg = _SysCfg.objects.filter(pk=1).first()
-            cooldown = int(getattr(_cfg, "card_cooldown_minutes", 1) or 0)
-        except (TypeError, ValueError):
+        _cfg = _SysCfg.objects.filter(pk=1).first()
+        if _cfg is None:
             cooldown = 1
+        else:
+            try:
+                cooldown = max(0, int(_cfg.card_cooldown_minutes))
+            except (TypeError, ValueError):
+                cooldown = 1
         if cooldown > 0 and student.card_assigned_at:
             from django.utils import timezone as _tz
 
             ready_at = student.card_assigned_at + _dt.timedelta(minutes=cooldown)
             now_aware = _tz.now()
             if now_aware < ready_at:
+                # The reader's phone clock runs on school-local time, not UTC.
+                from .holidays import local_zone
+
+                ready_local = ready_at.astimezone(local_zone())
                 return error(
                     f"Card for {student.name} was just assigned — still processing. "
-                    f"Attendance can be taken after {ready_at.strftime('%H:%M')}.",
+                    f"Attendance can be taken after {ready_local.strftime('%H:%M')}.",
                     status=400,
                 )
-        raw_date = str(payload.get("date") or _dt.date.today().isoformat())[:10]
+        raw_date = str(payload.get("date") or local_today().isoformat())[:10]
         try:
             day = _dt.date.fromisoformat(raw_date)
         except ValueError:
@@ -389,7 +415,12 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
         if label:
             return error(f"{label} — no attendance today.", status=400)
         raw_at = str(payload.get("at") or "").strip()
-        now_time = _parse_time(raw_at) or _dt.datetime.now().time().replace(second=0, microsecond=0)
+        # "Now" is the school's local clock, not the server's UTC clock — a
+        # tap at 08:55 local used to be judged as 02:55, so the late rule and
+        # the exit window ran six hours off.
+        from .holidays import local_now
+
+        now_time = _parse_time(raw_at) or local_now().time().replace(second=0, microsecond=0)
         start, end = class_times(student.unit)
         late_mark = class_late_threshold(student.unit)
         late = bool(late_mark) and now_time.strftime("%H:%M") >= late_mark
@@ -468,52 +499,49 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
 
         Body {date? (default today), unitId? (class), batchId?/sectionId? (section),
         departmentId?}. Existing rows (incl. manual leave) are never touched.
-        Run after school end time, or schedule the close_attendance_day
-        command nightly.
+
+        The manual button passes ``force`` — an office person pressing "Close
+        day" means it, even before the school end time. Everything else (the
+        scheduler and the lazy trigger) goes through the shared
+        attendance/autoclose.py rules, which wait for the end of the day.
         """
         import datetime as _dt
 
-        from .holidays import holiday_on
+        from .autoclose import close_day
+        from .holidays import holiday_on, local_today
 
         payload = request.data if isinstance(request.data, dict) else {}
         payload = alias_params(payload)
-        raw_date = str(payload.get("date") or _dt.date.today().isoformat())[:10]
+        # School-local "today" — Django's date.today() is UTC and can be a
+        # whole day off near midnight.
+        raw_date = str(payload.get("date") or local_today().isoformat())[:10]
         try:
             day = _dt.date.fromisoformat(raw_date)
         except ValueError:
             return error("date must be YYYY-MM-DD.")
-        label = holiday_on(day)
-        targets = Student.objects.filter(status="active")
         unit_id = str(payload.get("unitId") or "").strip()
-        if unit_id:
-            targets = targets.filter(unit__public_id=unit_id)
         section_id = str(payload.get("batchId") or "").strip()
-        if section_id:
-            targets = targets.filter(section__public_id=section_id)
         dept_id = str(payload.get("departmentId") or "").strip()
+        scope = Student.objects.filter(status="active").select_related("unit")
+        if unit_id:
+            scope = scope.filter(unit__public_id=unit_id)
+        if section_id:
+            scope = scope.filter(section__public_id=section_id)
         if dept_id:
-            targets = targets.filter(department__public_id=dept_id)
-        absent = holiday = 0
-        for student in targets.select_related("unit", "section"):
-            if StudentAttendance.objects.filter(student=student, date=day.isoformat()).exists():
-                continue
-            if label:
-                StudentAttendance.objects.create(
-                    student=student, unit=student.unit, section=student.section,
-                    date=day.isoformat(), status=StudentAttendance.Status.HOLIDAY,
-                )
-                holiday += 1
-            else:
-                StudentAttendance.objects.create(
-                    student=student, unit=student.unit, section=student.section,
-                    date=day.isoformat(), status=StudentAttendance.Status.ABSENT,
-                )
-                absent += 1
+            scope = scope.filter(department__public_id=dept_id)
+        # Close ONLY the classes in scope: the old loop walked every active
+        # student in the school and ignored the section filter entirely, so
+        # a section close stamped the whole class absent.
+        units = Unit.objects.filter(pk__in=scope.values("unit_id").distinct())
+        result = close_day(
+            day, units=list(units), force=bool(payload.get("force"))
+        )
+        label = holiday_on(day)
         if label:
-            message = f"{label}: {holiday} marked holiday."
+            message = f"{label}: {result['holiday']} marked holiday."
         else:
-            message = f"Day closed: {absent} absent."
-        return ok({"absent": absent, "holiday": holiday}, message=message)
+            message = f"Day closed: {result['absent']} absent."
+        return ok(result, message=message)
 
     def update(self, request, *args, **kwargs):
         instance = self.get_object()
@@ -555,7 +583,7 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
             key = row.date.isoformat() if hasattr(row.date, "isoformat") else str(row.date)
             agg = by_date.get(key)
             if agg is None:
-                agg = {"date": key, "present": 0, "absent": 0, "late": 0, "leave": 0}
+                agg = {"date": key, "present": 0, "absent": 0, "late": 0, "leave": 0, "holiday": 0}
                 by_date[key] = agg
             if row.status == StudentAttendance.Status.PRESENT:
                 agg["present"] += 1
@@ -563,6 +591,12 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
                 agg["absent"] += 1
             elif row.status == StudentAttendance.Status.LATE:
                 agg["late"] += 1
+            elif row.status == StudentAttendance.Status.HOLIDAY:
+                # A holiday day is not "leave": the old else-branch folded it
+                # into the leave count, so the dashboard's Leave chip showed
+                # Fridays. Leave is a person-level decision; holiday is the
+                # calendar's.
+                agg["holiday"] += 1
             else:
                 agg["leave"] += 1
         return ok(list(by_date.values())[:30], message="Attendance summary retrieved")
@@ -722,7 +756,7 @@ class StaffAttendanceViewSet(EnvelopeMixin, GenericViewSet):
     def get_permissions(self):
         if self.action == "tap":
             return [IsStaffWriteOrReadOnly(), ModuleGatePermission()]
-        if self.action in ("bulk", "destroy"):
+        if self.action in ("bulk", "destroy", "close_day"):
             return [IsAdminWriteOrReadOnly(), ModuleGatePermission()]
         # Phase-12 audit: staff attendance is payroll-adjacent data — reads
         # are management only (superadmin/admin/accountant), not the whole
@@ -732,6 +766,11 @@ class StaffAttendanceViewSet(EnvelopeMixin, GenericViewSet):
     def list(self, request, *args, **kwargs):
         from staff.models import Teacher
 
+        # Lazy staff auto-close: its own switch, independent of the student
+        # trigger — reading the payroll roster never closes a class roster.
+        from .staffclose import close_pending_staff_days
+
+        close_pending_staff_days()
         qs = self.queryset.all()
         if request.query_params.get("date"):
             qs = qs.filter(date=request.query_params["date"])
@@ -762,6 +801,34 @@ class StaffAttendanceViewSet(EnvelopeMixin, GenericViewSet):
                 )
             return ok(marks, message="Staff attendance retrieved")
         return ok(_serialize_staff(qs), message="Staff attendance retrieved")
+
+    @action(detail=False, methods=["post"], url_path="close-day")
+    def close_day(self, request):
+        """Staff day close: missing staff become absent (holiday on holidays).
+
+        Body {date? (default school-local today), force?}. The Payroll tab's
+        button and the scheduler both use this; it is the STAFF switch, never
+        the student one. Existing rows are never touched.
+        """
+        import datetime as _dt
+
+        from .holidays import holiday_on, local_today
+        from .staffclose import close_staff_day
+
+        payload = request.data if isinstance(request.data, dict) else {}
+        raw_date = str(payload.get("date") or local_today().isoformat())[:10]
+        try:
+            day = _dt.date.fromisoformat(raw_date)
+        except ValueError:
+            return error("date must be YYYY-MM-DD.")
+        result = close_staff_day(day, force=bool(payload.get("force")))
+        label = holiday_on(day)
+        message = (
+            f"{label}: {result['holiday']} staff marked holiday."
+            if label
+            else f"Staff day closed: {result['absent']} absent."
+        )
+        return ok(result, message=message)
 
     @action(detail=False, methods=["get"])
     def monthly(self, request):
@@ -868,7 +935,7 @@ class StaffAttendanceViewSet(EnvelopeMixin, GenericViewSet):
         """
         import datetime as _dt
 
-        from .holidays import holiday_on, staff_late_threshold, staff_school_end
+        from .holidays import holiday_on, local_today, staff_late_threshold, staff_school_end
 
         payload = request.data if isinstance(request.data, dict) else {}
         card = str(payload.get("cardId") or "").strip()
@@ -879,7 +946,7 @@ class StaffAttendanceViewSet(EnvelopeMixin, GenericViewSet):
         teacher = Teacher.objects.filter(card_id=card).first()
         if not teacher:
             return error("No teacher or staff member has this card.", status=404)
-        raw_date = str(payload.get("date") or _dt.date.today().isoformat())[:10]
+        raw_date = str(payload.get("date") or local_today().isoformat())[:10]
         try:
             day = _dt.date.fromisoformat(raw_date)
         except ValueError:
@@ -888,7 +955,12 @@ class StaffAttendanceViewSet(EnvelopeMixin, GenericViewSet):
         if label:
             return error(f"{label} — no attendance today.", status=400)
         raw_at = str(payload.get("at") or "").strip()
-        now_time = _parse_time(raw_at) or _dt.datetime.now().time().replace(second=0, microsecond=0)
+        # "Now" is the school's local clock, not the server's UTC clock — a
+        # tap at 08:55 local used to be judged as 02:55, so the late rule and
+        # the exit window ran six hours off.
+        from .holidays import local_now
+
+        now_time = _parse_time(raw_at) or local_now().time().replace(second=0, microsecond=0)
         end = staff_school_end(teacher)
         late_mark = staff_late_threshold(teacher)
         late = bool(late_mark) and now_time.strftime("%H:%M") >= late_mark

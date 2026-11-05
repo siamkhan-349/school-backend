@@ -45,6 +45,7 @@ from .models import (
     SiteNotice,
     SiteStat,
     SiteTestimonial,
+    Trustee,
     WebsiteConfig,
     WebsiteEmailSettings,
     WebPageCopy,
@@ -81,6 +82,8 @@ from .serializers import (
     slide_data,
     stat_data,
     testimonial_data,
+    trustee_detail_data,
+    trustee_summary_data,
     validate_slug,
 )
 from .serializers import (
@@ -310,7 +313,7 @@ class WebsiteConfigView(EnvelopeMixin, APIView):
             changed = True
         if "themeKey" in payload:
             theme = _clean_str(payload["themeKey"], 32)
-            if theme not in ("classic", "modern"):
+            if theme not in ("classic", "modern", "interactive"):
                 return Response(
                     {"success": False, "message": "Unknown theme.", "errors": {}},
                     status=HTTP_400_BAD_REQUEST,
@@ -1127,6 +1130,139 @@ class CommitteeDetailView(EnvelopeMixin, APIView):
         return ok(None, message="Committee member deleted")
 
 
+# Editable trustee fields shared by create and update: (payload key, model
+# attr, max length). ``career``/``message`` are long-form plain text.
+TRUSTEE_TEXT_FIELDS = (
+    ("position", "position", 128),
+    ("name", "name", 255),
+    ("designation", "designation", 255),
+    ("phone", "phone", 64),
+    ("email", "email", 254),
+    ("note", "note", 2000),
+    ("career", "career", 20000),
+    ("message", "message", 20000),
+)
+
+
+def _trustee_slug(payload, trustee=None):
+    """Normalise an optional slug from the panel (``""`` → auto from name).
+
+    Returns ``(slug, error)``; uniques are resolved by ``Trustee.save()``.
+    """
+    from .models import trustee_slug_base
+
+    raw = _clean_str(payload.get("slug"), 140).lower()
+    if not raw:
+        return "", None
+    cleaned = slugify(raw)
+    if not cleaned:
+        return "", "Slug may only contain letters, numbers and dashes."
+    if not (1 <= len(cleaned) <= 130):
+        return "", "Slug must be 1–130 characters."
+    if cleaned in ("board-of-trustees", "trustees", "trustee"):
+        return "", "That slug is reserved for the trustees pages."
+    qs = Trustee.objects.filter(slug=cleaned)
+    if trustee is not None and trustee.pk:
+        qs = qs.exclude(pk=trustee.pk)
+    # Only exact clashes are errors; ``save()`` suffixes similarity clashes.
+    if qs.exists():
+        return "", "Another trustee already uses this slug."
+    return trustee_slug_base(trustee or Trustee(name=""), cleaned), None
+
+
+def _trustee_payload_error(payload):
+    if not _clean_str(payload.get("position"), 128) or not _clean_str(payload.get("name"), 255):
+        return "Position and name are required."
+    return None
+
+
+class TrusteeView(EnvelopeMixin, APIView):
+    permission_classes = [IsWebsiteCmsUser]
+
+    def get(self, request):
+        return ok(
+            [trustee_detail_data(t) for t in Trustee.objects.all()],
+            message="Trustees retrieved",
+        )
+
+    def post(self, request):
+        payload = request.data or {}
+        error = _trustee_payload_error(payload)
+        if error:
+            return Response(
+                {"success": False, "message": error, "errors": {}},
+                status=HTTP_400_BAD_REQUEST,
+            )
+        slug, error = _trustee_slug(payload)
+        if error:
+            return Response(
+                {"success": False, "message": error, "errors": {}},
+                status=HTTP_400_BAD_REQUEST,
+            )
+        trustee = Trustee(
+            slug=slug,
+            is_active=payload.get("isActive", True) is not False,
+            sort_order=_safe_int(payload.get("sortOrder")),
+            tree_level=max(1, min(9, _safe_int(payload.get("treeLevel"), 1))),
+            photo=_clean_str(payload.get("photo"), 255),
+        )
+        for key, attr, limit in TRUSTEE_TEXT_FIELDS:
+            setattr(trustee, attr, _clean_str(payload.get(key), limit))
+        trustee.save()
+        bump()
+        return ok(trustee_detail_data(trustee), message="Trustee created", status=201)
+
+
+class TrusteeDetailView(EnvelopeMixin, APIView):
+    permission_classes = [IsWebsiteCmsUser]
+
+    def patch(self, request, pk):
+        trustee = get_object_or_404(Trustee, pk=pk)
+        payload = request.data or {}
+        if "slug" in payload:
+            slug, error = _trustee_slug(payload, trustee)
+            if error:
+                return Response(
+                    {"success": False, "message": error, "errors": {}},
+                    status=HTTP_400_BAD_REQUEST,
+                )
+            trustee.slug = slug
+        for key, attr, limit in TRUSTEE_TEXT_FIELDS:
+            if key in payload:
+                setattr(trustee, attr, _clean_str(payload[key], limit))
+        if not trustee.position or not trustee.name:
+            return Response(
+                {
+                    "success": False,
+                    "message": "Position and name are required.",
+                    "errors": {},
+                },
+                status=HTTP_400_BAD_REQUEST,
+            )
+        if "isActive" in payload:
+            trustee.is_active = payload["isActive"] is not False
+        if "sortOrder" in payload:
+            trustee.sort_order = _safe_int(payload["sortOrder"])
+        if "treeLevel" in payload:
+            trustee.tree_level = max(1, min(9, _safe_int(payload["treeLevel"], 1)))
+        old = trustee.photo
+        if "photo" in payload:
+            trustee.photo = _clean_str(payload["photo"], 255)
+        trustee.save()
+        if "photo" in payload and old and old != trustee.photo:
+            delete_photo(old)
+        bump()
+        return ok(trustee_detail_data(trustee), message="Trustee updated")
+
+    def delete(self, request, pk):
+        trustee = get_object_or_404(Trustee, pk=pk)
+        if trustee.photo:
+            delete_photo(trustee.photo)
+        trustee.delete()
+        bump()
+        return ok(None, message="Trustee deleted")
+
+
 class AboutContentView(EnvelopeMixin, APIView):
     permission_classes = [IsWebsiteCmsUser]
 
@@ -1263,9 +1399,8 @@ class MessageDetailView(EnvelopeMixin, APIView):
 
 class PageCopyView(EnvelopeMixin, APIView):
     """Hero titles/leads for the hardcoded-heading public pages (notices,
-    gallery, messages, committee, contact). Blank fields keep the in-code
-    defaults on the site."""
-
+    gallery, messages, committee, board of trustees, contact). Blank fields
+    keep the in-code defaults on the site."""
     permission_classes = [IsWebsiteCmsUser]
 
     FIELDS = (
@@ -1276,6 +1411,8 @@ class PageCopyView(EnvelopeMixin, APIView):
         ("messagesHeading", "messages_heading"),
         ("committeeHeading", "committee_heading"),
         ("committeeLead", "committee_lead"),
+        ("trusteesHeading", "trustees_heading"),
+        ("trusteesLead", "trustees_lead"),
         ("contactHeading", "contact_heading"),
     )
 

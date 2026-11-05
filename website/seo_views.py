@@ -23,6 +23,7 @@ from .models import CustomPage, WebsiteConfig
 FIXED_SITEMAP_PATHS = [
     "/about",
     "/managing-committee",
+    "/board-of-trustees",
     "/messages",
     "/admission",
     "/notices",

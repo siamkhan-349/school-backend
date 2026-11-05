@@ -1440,6 +1440,189 @@ class CommitteeTests(WebsiteTestBase):
         self.assertEqual(response.status_code, 400)
 
 
+class TrusteeTests(WebsiteTestBase):
+    """Board of Trustees: own model, own CRUD, public list + profile endpoint."""
+
+    def setUp(self):
+        self.enable_website(published=True)
+        from accounts.models import User
+
+        super_admin = User.objects.create_user(
+            username="sa-trustee", password="pass12345x", role="superadmin"
+        )
+        super_admin.is_staff = True
+        super_admin.is_superuser = True
+        super_admin.save()
+        self.client.defaults["HTTP_AUTHORIZATION"] = f"Bearer {self.login_token(super_admin)}"
+
+    def test_slug_is_derived_and_unique(self):
+        from website.models import Trustee
+
+        first = Trustee.objects.create(position="Chairman", name="Md. Harun Or-rashid")
+        self.assertEqual(first.slug, "md-harun-or-rashid")
+        second = Trustee.objects.create(position="Trustee", name="Md. Harun Or-rashid")
+        self.assertEqual(second.slug, "md-harun-or-rashid-2")
+        # Non-Latin names still get a reachable URL.
+        bangla = Trustee.objects.create(position="Trustee", name="শাহিদুল ইসলাম")
+        self.assertTrue(bangla.slug.startswith("trustee"))
+
+    def test_public_payload_lists_active_without_biography(self):
+        from website.models import Trustee
+
+        Trustee.objects.create(
+            position="Chairman", name="Shoma Zahid", career="Long biography", sort_order=0
+        )
+        Trustee.objects.create(
+            position="Trustee", name="Hidden Person", is_active=False, sort_order=1
+        )
+        rows = self.client.get("/public/site").json()["data"]["trustees"]
+        self.assertEqual([row["name"] for row in rows], ["Shoma Zahid"])
+        self.assertNotIn("career", rows[0])
+        self.assertNotIn("message", rows[0])
+
+    def test_public_profile_serves_career_and_message(self):
+        from website.models import Trustee
+
+        trustee = Trustee.objects.create(
+            position="Chairman",
+            name="Shoma Zahid",
+            career="Par-1\n\nPar-2",
+            message="Welcome to our school.",
+        )
+        response = self.client.get(f"/public/trustees/{trustee.slug}")
+        self.assertEqual(response.status_code, 200, response.content)
+        data = response.json()["data"]
+        self.assertEqual(data["career"], "Par-1\n\nPar-2")
+        self.assertEqual(data["message"], "Welcome to our school.")
+
+    def test_public_profile_404_cases(self):
+        from website.models import Trustee
+
+        inactive = Trustee.objects.create(position="Trustee", name="Quiet Person", is_active=False)
+        self.assertEqual(
+            self.client.get(f"/public/trustees/{inactive.slug}").status_code, 404
+        )
+        self.assertEqual(self.client.get("/public/trustees/nope").status_code, 404)
+
+    def test_profile_and_list_hidden_when_unpublished(self):
+        from website.models import Trustee, WebsiteConfig
+
+        trustee = Trustee.objects.create(position="Trustee", name="Someone")
+        config = WebsiteConfig.objects.get(pk=1)
+        config.is_published = False
+        config.save()
+        self.assertEqual(self.client.get("/public/site").status_code, 404)
+        self.assertEqual(
+            self.client.get(f"/public/trustees/{trustee.slug}").status_code, 404
+        )
+
+    def test_crud_keeps_biography_and_slug(self):
+        created = self.client.post(
+            "/website/trustees",
+            {
+                "position": "Chairman",
+                "name": "Md. Harun Or-rashid",
+                "designation": "Founder",
+                "career": "B.Sc in Civil Engineering.\nRetired government officer.",
+                "message": "Be kind, work hard.",
+                "treeLevel": 2,
+            },
+            content_type="application/json",
+        )
+        self.assertEqual(created.status_code, 201, created.content)
+        trustee = created.json()["data"]
+        self.assertEqual(trustee["slug"], "md-harun-or-rashid")
+        self.assertEqual(trustee["treeLevel"], 2)
+        self.assertEqual(trustee["career"], "B.Sc in Civil Engineering.\nRetired government officer.")
+
+        updated = self.client.patch(
+            f"/website/trustees/{trustee['id']}",
+            {"slug": "harun-sir", "message": ""},
+            content_type="application/json",
+        )
+        self.assertEqual(updated.status_code, 200, updated.content)
+        self.assertEqual(updated.json()["data"]["slug"], "harun-sir")
+        self.assertEqual(updated.json()["data"]["message"], "")
+
+        # A partial edit keeps the required fields intact.
+        renamed = self.client.patch(
+            f"/website/trustees/{trustee['id']}",
+            {"designation": "Chairperson Emeritus"},
+            content_type="application/json",
+        )
+        self.assertEqual(renamed.status_code, 200, renamed.content)
+
+        deleted = self.client.delete(f"/website/trustees/{trustee['id']}")
+        self.assertEqual(deleted.status_code, 200)
+        self.assertEqual(self.client.get("/website/trustees").json()["data"], [])
+
+    def test_validation_errors(self):
+        missing = self.client.post(
+            "/website/trustees",
+            {"position": "Chairman", "name": "   "},
+            content_type="application/json",
+        )
+        self.assertEqual(missing.status_code, 400)
+
+        from website.models import Trustee
+
+        Trustee.objects.create(position="Trustee", name="Taken Slug")
+        clash = self.client.post(
+            "/website/trustees",
+            {"position": "Trustee", "name": "New", "slug": "taken-slug"},
+            content_type="application/json",
+        )
+        self.assertEqual(clash.status_code, 400)
+
+        reserved = self.client.post(
+            "/website/trustees",
+            {"position": "Trustee", "name": "New", "slug": "board-of-trustees"},
+            content_type="application/json",
+        )
+        self.assertEqual(reserved.status_code, 400)
+
+    def test_page_copy_roundtrip(self):
+        saved = self.client.post(
+            "/website/page-copy",
+            {"trusteesHeading": "Our Trustees", "trusteesLead": "Meet the board."},
+            content_type="application/json",
+        )
+        self.assertEqual(saved.status_code, 200, saved.content)
+        copy = self.client.get("/public/site").json()["data"]["pageCopy"]
+        self.assertEqual(copy["trusteesHeading"], "Our Trustees")
+        self.assertEqual(copy["trusteesLead"], "Meet the board.")
+
+    def test_nav_and_sitemap_include_trustees(self):
+        nav = self.client.get("/public/site").json()["data"]["nav"]
+        trustee_item = next(item for item in nav if item["key"] == "trustees")
+        self.assertEqual(trustee_item["path"], "/board-of-trustees")
+        sitemap = self.client.get("/sitemap.xml").content.decode("utf-8")
+        self.assertIn("/board-of-trustees", sitemap)
+
+    def test_trustees_key_can_be_hidden_and_nested(self):
+        from website.models import WebsiteConfig
+
+        hidden = self.client.put(
+            "/website/config",
+            {"hiddenNavKeys": ["trustees"]},
+            content_type="application/json",
+        )
+        self.assertEqual(hidden.status_code, 200, hidden.content)
+        nav = self.client.get("/public/site").json()["data"]["nav"]
+        self.assertNotIn("trustees", [item["key"] for item in nav])
+
+        nested = self.client.put(
+            "/website/config",
+            {"hiddenNavKeys": [], "navNesting": {"trustees": "about"}},
+            content_type="application/json",
+        )
+        self.assertEqual(nested.status_code, 200, nested.content)
+        nav = self.client.get("/public/site").json()["data"]["nav"]
+        about = next(item for item in nav if item["key"] == "about")
+        self.assertEqual([child["key"] for child in about["children"]], ["trustees"])
+        self.assertTrue(WebsiteConfig.objects.get(pk=1).nav_nesting)
+
+
 class ThemeFallbackTests(WebsiteTestBase):
     def test_unknown_theme_key_still_serves_site(self):
         config = self.enable_website(published=True)

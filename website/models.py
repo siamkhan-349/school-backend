@@ -11,6 +11,7 @@ SmsBalance so there is exactly one instance without a settings table.
 """
 
 from django.db import models
+from django.utils.text import slugify
 
 from core.models import TimeStampedModel
 
@@ -356,6 +357,71 @@ class CommitteeMember(TimeStampedModel):
         return f"{self.position} — {self.name}"
 
 
+def trustee_slug_base(trustee, slug=None):
+    """URL slug for a trustee profile: explicit value, else the name.
+
+    Non-Latin names (e.g. Bangla) slugify to an empty string, so they fall
+    back to ``trustee-<pk>`` (or ``trustee`` for an unsaved row).
+    """
+    base = slugify(slug or trustee.name or "") or f"trustee-{trustee.pk or ''}".rstrip("-")
+    return base[:130] or "trustee"
+
+
+def unique_trustee_slug(trustee, slug=None):
+    """``slug_base`` plus ``-2``, ``-3`` … so the same name can repeat."""
+    base = trustee_slug_base(trustee, slug)
+    candidate = base
+    suffix = 2
+    while Trustee.objects.filter(slug=candidate).exclude(pk=trustee.pk).exists():
+        tail = f"-{suffix}"
+        candidate = f"{base[: 130 - len(tail)]}{tail}"
+        suffix += 1
+    return candidate
+
+
+class Trustee(TimeStampedModel):
+    """Board-of-Trustees member with a public profile page.
+
+    Same shape as ``CommitteeMember`` (so the list page can reuse the card
+    design) plus a ``slug`` for the profile URL and two long-text fields that
+    only the profile page renders: ``career`` (biography) and ``message``
+    (optional personal statement). Both are plain text, ``\\n`` = paragraph.
+    """
+
+    position = models.CharField(max_length=128)  # Chairman, Trustee, Member …
+    name = models.CharField(max_length=255)
+    # Profile URL: /board-of-trustees/<slug>. Blank → derived from the name.
+    slug = models.SlugField(max_length=140, unique=True, blank=True)
+    designation = models.CharField(max_length=255, blank=True)  # extra title / podobi
+    phone = models.CharField(max_length=64, blank=True)
+    email = models.EmailField(blank=True)
+    note = models.TextField(blank=True)  # short line shown on the card
+    career = models.TextField(blank=True)  # biography — profile page only
+    message = models.TextField(blank=True)  # optional message — profile page only
+    photo = models.CharField(max_length=255, blank=True)
+    is_active = models.BooleanField(default=True)
+    sort_order = models.PositiveIntegerField(default=0)
+    # Same band meaning as CommitteeMember: which row the card sits on.
+    tree_level = models.PositiveSmallIntegerField(default=1)
+
+    class Meta:
+        ordering = ("sort_order", "id")
+        verbose_name = "Trustee"
+        verbose_name_plural = "Trustees"
+
+    def __str__(self):
+        return f"{self.position} — {self.name}"
+
+    def save(self, *args, **kwargs):
+        # Always keep a unique, non-empty slug so the public profile is
+        # reachable by URL.
+        base = trustee_slug_base(self, self.slug)
+        if self.pk and not self.slug:
+            base = f"trustee-{self.pk}"
+        self.slug = unique_trustee_slug(self, base)
+        super().save(*args, **kwargs)
+
+
 class AboutContent(SingletonModel):
     eyebrow = models.CharField(max_length=64, blank=True)
     heading = models.CharField(max_length=255, blank=True)
@@ -431,6 +497,8 @@ class WebPageCopy(SingletonModel):
     messages_heading = models.CharField(max_length=255, blank=True)
     committee_heading = models.CharField(max_length=255, blank=True)
     committee_lead = models.TextField(blank=True)
+    trustees_heading = models.CharField(max_length=255, blank=True)
+    trustees_lead = models.TextField(blank=True)
     contact_heading = models.CharField(max_length=255, blank=True)
 
     class Meta:

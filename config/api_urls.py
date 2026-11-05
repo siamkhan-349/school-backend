@@ -145,6 +145,7 @@ urlpatterns = [
     path("staff-attendance/months", StaffAttendanceViewSet.as_view({"get": "months"}), name="staff-attendance-months"),
     path("staff-attendance/bulk", StaffAttendanceViewSet.as_view({"post": "bulk"}), name="staff-attendance-bulk"),
     path("staff-attendance/tap", StaffAttendanceViewSet.as_view({"post": "tap"}), name="staff-attendance-tap"),
+    path("staff-attendance/close-day", StaffAttendanceViewSet.as_view({"post": "close_day"}), name="staff-attendance-close-day"),
     path(
         "staff-attendance/<str:staff_type>/<str:staff_id>/<str:date>",
         StaffAttendanceViewSet.as_view({"delete": "destroy"}),

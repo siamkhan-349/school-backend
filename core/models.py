@@ -154,6 +154,23 @@ class SystemConfig(TimeStampedModel):
     # Minutes a fresh card stays in "processing" before taps are accepted.
     # Super-admin only (dynamic per institute). 0 disables the cooldown.
     card_cooldown_minutes = models.PositiveIntegerField(default=1)
+    # Auto day close. Off by default: a school that wants to review its own
+    # sheets can keep using the manual "Close day (absent)" button forever.
+    # When on, every working day after `close_at` (school end + the grace
+    # below) gets its missing students stamped absent — see
+    # attendance/autoclose.py. Holidays are stamped holiday, never absent.
+    auto_close_enabled = models.BooleanField(default=False)
+    # Minutes after the school end time before the day closes. 0 closes at
+    # the end time itself. Classes with their own end time are not touched
+    # until their own window has passed.
+    auto_close_minutes = models.PositiveIntegerField(default=60)
+    # Staff day close — Payroll's own switch, deliberately independent of the
+    # student one above: a school may auto-close students and still review
+    # teachers by hand (or the reverse). When on, a staff member with no row
+    # after their own end time + the grace is stamped absent on the payroll
+    # month; holidays are stamped holiday. See attendance/staffclose.py.
+    staff_auto_close_enabled = models.BooleanField(default=False)
+    staff_auto_close_minutes = models.PositiveIntegerField(default=60)
     # Whether the coaching admin gets the Filter Options page. Some centres ask
     # the platform team to configure every filter for them and want no filter
     # page in the admin panel at all — then only the super admin can reach it.

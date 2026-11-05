@@ -9,7 +9,7 @@ from academics.models import Unit
 from accounts.models import User
 from attendance.frontend_views import serialize_list
 from attendance.holidays import class_late_threshold, late_threshold, staff_late_threshold, staff_school_end
-from attendance.models import StudentAttendance
+from attendance.models import StaffAttendance, StudentAttendance
 from core.models import Module, Subscription, SystemConfig
 from staff.models import Teacher
 from students.models import Student
@@ -258,3 +258,309 @@ class RecentAttendanceFeedTests(TestCase):
         rows = self.get_feed()
 
         self.assertEqual(rows[0]["lastAction"], "")
+
+
+class AutoDayCloseTests(TestCase):
+    """Auto day close: off by default, end-of-day aware, never overwrites.
+
+    The switch is the whole point — a school that wants to keep closing by
+    hand must get exactly the old behaviour, so every test here starts by
+    proving nothing happens while it is off.
+    """
+
+    def setUp(self):
+        cache.clear()
+        Subscription.objects.all().delete()
+        Module.objects.all().delete()
+        Module.objects.create(
+            key="attendance",
+            name="Attendance",
+            category=Module.Category.ACADEMIC,
+            status=Module.Status.ACTIVE,
+        )
+        Subscription.objects.create(
+            status=Subscription.Status.ACTIVE,
+            enabled_modules=["core", "attendance"],
+        )
+        self.config = SystemConfig.objects.create(
+            pk=1,
+            platform_name="Test School",
+            school_start_time="08:00",
+            school_end_time="14:00",
+            auto_close_enabled=False,
+            auto_close_minutes=0,
+        )
+        self.unit = Unit.objects.create(label="Class Six", public_id="class_six_test")
+        self.present = Student.objects.create(name="There", unit=self.unit)
+        self.missing = Student.objects.create(name="Missing", unit=self.unit)
+        self.admin = User.objects.create_user(
+            "close-admin", "pw", name="Close Admin", role=User.Role.ADMIN
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(self.admin)
+        self.day = datetime.date(2026, 11, 2)  # a Monday, not a holiday
+
+    def enable(self, minutes=0):
+        SystemConfig.objects.filter(pk=1).update(
+            auto_close_enabled=True,
+            auto_close_minutes=minutes,
+            weekly_holidays=[],
+            holiday_dates=[],
+        )
+
+    def test_switch_off_means_the_lazy_trigger_does_nothing(self):
+        from attendance.autoclose import close_pending_days
+
+        self.assertEqual(close_pending_days(), {})
+        self.assertFalse(
+            StudentAttendance.objects.filter(student=self.missing).exists()
+        )
+
+    def test_missing_student_becomes_absent_and_a_saved_row_is_untouched(self):
+        from attendance.autoclose import close_day
+
+        StudentAttendance.objects.create(
+            student=self.present,
+            unit=self.unit,
+            date=self.day,
+            status=StudentAttendance.Status.LATE,
+        )
+        result = close_day(self.day, units=[self.unit], force=True)
+
+        self.assertEqual(result, {"absent": 1, "holiday": 0})
+        self.assertEqual(
+            StudentAttendance.objects.get(student=self.missing, date=self.day).status,
+            StudentAttendance.Status.ABSENT,
+        )
+        # A manual decision (late) is never overwritten by a close.
+        self.assertEqual(
+            StudentAttendance.objects.get(student=self.present, date=self.day).status,
+            StudentAttendance.Status.LATE,
+        )
+
+    def test_a_holiday_is_stamped_holiday_never_absent(self):
+        from attendance.autoclose import close_day
+
+        SystemConfig.objects.filter(pk=1).update(weekly_holidays=["Mon"])
+        result = close_day(self.day, units=[self.unit], force=True)
+
+        self.assertEqual(result, {"absent": 0, "holiday": 2})
+        self.assertEqual(
+            StudentAttendance.objects.get(student=self.missing, date=self.day).status,
+            StudentAttendance.Status.HOLIDAY,
+        )
+
+    def test_close_waits_for_the_end_of_the_day_plus_the_grace(self):
+        from attendance.holidays import is_after_close
+
+        # School ends 14:00; with a 0-minute grace a 13:59 clock is still
+        # open and 14:00 has closed. The clock is the SCHOOL's local clock.
+        self.assertFalse(is_after_close(self.unit, now="13:59", grace=0))
+        self.assertTrue(is_after_close(self.unit, now="14:00", grace=0))
+        self.assertFalse(is_after_close(self.unit, now="14:29", grace=30))
+        self.assertTrue(is_after_close(self.unit, now="14:30", grace=30))
+
+    def test_a_class_with_its_own_end_time_closes_on_its_own_clock(self):
+        from attendance.holidays import is_after_close
+
+        late_class = Unit.objects.create(
+            label="Evening",
+            public_id="class_evening_test",
+            start_time=datetime.time(15, 0),
+            end_time=datetime.time(19, 0),
+        )
+        self.assertFalse(is_after_close(late_class, now="14:30", grace=0))
+        self.assertTrue(is_after_close(late_class, now="19:00", grace=0))
+
+    def test_a_class_with_no_hours_at_all_never_auto_closes(self):
+        from attendance.holidays import is_after_close
+
+        SystemConfig.objects.filter(pk=1).update(school_end_time="")
+        no_hours = Unit.objects.create(label="No Hours", public_id="class_nohours_test")
+        self.assertFalse(is_after_close(no_hours, now="23:00", grace=0))
+
+    def test_force_closes_before_the_end_time(self):
+        from attendance.autoclose import close_day
+
+        result = close_day(self.day, units=[self.unit], force=True)
+        self.assertEqual(result["absent"], 2)
+
+    def test_section_close_does_not_touch_the_rest_of_the_class(self):
+        other = Student.objects.create(name="Other Section", unit=self.unit)
+        response = self.client.post(
+            "/attendance/close-day",
+            {"date": self.day.isoformat(), "classId": self.unit.public_id, "force": True},
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(
+            StudentAttendance.objects.filter(student=other, date=self.day).exists()
+        )
+
+    def test_holiday_days_are_not_counted_as_leave_in_the_summary(self):
+        StudentAttendance.objects.create(
+            student=self.present,
+            unit=self.unit,
+            date=self.day,
+            status=StudentAttendance.Status.HOLIDAY,
+        )
+        raw = self.client.get("/attendance/summary").json()["data"]
+        row = next(r for r in raw if r["date"] == self.day.isoformat())
+        self.assertEqual(row["holiday"], 1)
+        self.assertEqual(row["leave"], 0)
+
+    def test_roster_default_uses_only_this_days_row(self):
+        # Yesterday the student was absent; today is a fresh day with no row.
+        yesterday = self.day - datetime.timedelta(days=1)
+        StudentAttendance.objects.create(
+            student=self.present,
+            unit=self.unit,
+            date=yesterday,
+            status=StudentAttendance.Status.ABSENT,
+        )
+        response = self.client.get(
+            "/attendance", {"date": self.day.isoformat(), "unitId": self.unit.public_id}
+        )
+        payload = response.json()
+        rows = payload["data"] if response.status_code == 200 else payload
+        row = next(r for r in rows if r.get("studentId") == str(self.present.pk))
+        self.assertEqual(row["status"], "present")
+
+
+class StaffDayCloseTests(TestCase):
+    """Staff day close is Payroll's own switch — never the student one.
+
+    The two policies must be provably independent: turning the staff switch
+    on must not stamp student rows, and turning the student switch on must
+    not stamp staff rows.
+    """
+
+    def setUp(self):
+        cache.clear()
+        Subscription.objects.all().delete()
+        Module.objects.all().delete()
+        for key in ("attendance", "payroll", "staff"):
+            Module.objects.create(
+                key=key,
+                name=key.title(),
+                category=Module.Category.ACADEMIC,
+                status=Module.Status.ACTIVE,
+            )
+        Subscription.objects.create(
+            status=Subscription.Status.ACTIVE,
+            enabled_modules=["core", "attendance", "payroll", "staff"],
+        )
+        SystemConfig.objects.create(
+            pk=1,
+            platform_name="Test School",
+            school_start_time="08:00",
+            school_end_time="14:00",
+            auto_close_enabled=False,
+            auto_close_minutes=0,
+            staff_auto_close_enabled=False,
+            staff_auto_close_minutes=0,
+            staff_own_times=True,
+        )
+        self.unit = Unit.objects.create(label="Class Six", public_id="class_six_staff")
+        self.student = Student.objects.create(name="Student", unit=self.unit)
+        self.there = Teacher.objects.create(name="Present Sir", public_id="t_there")
+        self.missing = Teacher.objects.create(name="Missing Sir", public_id="t_missing")
+        self.early = Teacher.objects.create(
+            name="Early Shift",
+            public_id="t_early",
+            end_time=datetime.time(10, 0),
+        )
+        self.day = datetime.date(2026, 11, 2)
+
+    def test_nothing_closes_while_the_staff_switch_is_off(self):
+        from attendance.staffclose import close_pending_staff_days
+
+        self.assertEqual(close_pending_staff_days(), {})
+        self.assertFalse(StaffAttendance.objects.exists())
+
+    def test_staff_switch_does_not_stamp_students(self):
+        from attendance.staffclose import close_staff_day
+
+        SystemConfig.objects.filter(pk=1).update(staff_auto_close_enabled=True)
+        close_staff_day(self.day, force=True)
+
+        self.assertTrue(StaffAttendance.objects.exists())
+        self.assertFalse(
+            StudentAttendance.objects.filter(student=self.student).exists(),
+            "the staff close must never write student attendance",
+        )
+
+    def test_student_switch_does_not_stamp_staff(self):
+        from attendance.autoclose import close_day
+
+        SystemConfig.objects.filter(pk=1).update(auto_close_enabled=True)
+        close_day(self.day, units=[self.unit], force=True)
+
+        self.assertTrue(StudentAttendance.objects.exists())
+        self.assertFalse(
+            StaffAttendance.objects.exists(),
+            "the student close must never write staff attendance",
+        )
+
+    def test_existing_staff_rows_are_never_overwritten(self):
+        from attendance.staffclose import close_staff_day
+
+        StaffAttendance.objects.create(
+            staff_id=self.there.public_id,
+            staff_type="teacher",
+            teacher=self.there,
+            date=self.day,
+            status=StaffAttendance.Status.LATE,
+        )
+        result = close_staff_day(self.day, force=True)
+
+        self.assertEqual(result["absent"], 2)  # the other two
+        self.assertEqual(
+            StaffAttendance.objects.get(
+                staff_id=self.there.public_id, date=self.day
+            ).status,
+            StaffAttendance.Status.LATE,
+        )
+
+    def test_a_holiday_stamps_holiday_not_absent(self):
+        from attendance.staffclose import close_staff_day
+
+        SystemConfig.objects.filter(pk=1).update(weekly_holidays=["Mon"])
+        result = close_staff_day(self.day, force=True)
+
+        self.assertEqual(result, {"absent": 0, "holiday": 3})
+        self.assertFalse(
+            StaffAttendance.objects.filter(status=StaffAttendance.Status.ABSENT).exists()
+        )
+
+    def test_a_person_is_judged_by_their_own_end_time(self):
+        from attendance.holidays import school_end_for_staff
+        from attendance.staffclose import staff_day_is_over
+
+        self.assertEqual(school_end_for_staff(self.early), "10:00")
+        self.assertEqual(school_end_for_staff(self.missing), "14:00")
+        # 10:30 on the school clock: the early shift has ended, the 14:00
+        # staff have not.
+        self.assertTrue(
+            staff_day_is_over("teacher", self.early, None, "10:30", 0)
+        )
+        self.assertFalse(
+            staff_day_is_over("teacher", self.missing, None, "10:30", 0)
+        )
+
+    def test_close_day_endpoint_closes_staff_only(self):
+        client = APIClient()
+        client.force_authenticate(
+            User.objects.create_user(
+                "staff-close-admin", "pw", name="Admin", role=User.Role.ADMIN
+            )
+        )
+        response = client.post(
+            "/staff-attendance/close-day",
+            {"date": self.day.isoformat(), "force": True},
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.json()["data"]["absent"], 3)
+        self.assertFalse(StudentAttendance.objects.exists())
+
+
+
