@@ -349,6 +349,7 @@ CORS_ALLOWED_ORIGINS = [
     "https://cms.artsoftech.com",
     "https://schoolaot.vercel.app",
     "https://mahaad-aot.vercel.app",
+    "https://mahaad.shuvecchagroup.com",
 ]
 cors_extra = os.environ.get("CORS_ALLOWED_ORIGINS")
 if cors_extra:
@@ -365,6 +366,7 @@ CSRF_TRUSTED_ORIGINS = [
     'http://127.0.0.1:5173',
     'https://schoolaot.vercel.app',
     'https://mahaad-aot.vercel.app',
+    'https://mahaad.shuvecchagroup.com',
 ]
 if render_external_hostname:
     CSRF_TRUSTED_ORIGINS.append(f"https://{render_external_hostname}")
