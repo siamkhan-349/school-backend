@@ -12,6 +12,8 @@ from django.utils import timezone
 from core.api import as_date_iso, as_datetime_iso
 from core.photos import photo_url
 
+from .constants import FIXED_NAV
+
 from .models import (
     AboutContent,
     AdmissionContent,
@@ -121,6 +123,10 @@ def config_data(config):
         },
         "hiddenNavKeys": list(config.hidden_nav_keys or []),
         "navNesting": dict(config.nav_nesting or {}),
+        "navLabels": dict(config.nav_labels or {}),
+        # The built-in FIXED_NAV labels, so the admin panel edits against the
+        # same defaults the public nav actually renders (single source).
+        "defaultNavLabels": {item["key"]: item["label"] for item in FIXED_NAV},
         "contentVersion": config.content_version,
     }
 

@@ -58,6 +58,10 @@ class WebsiteConfig(SingletonModel):
     # {"committee": "about", "messages": "about"}. One level only. Keys are
     # the same ones the nav uses (fixed keys + custom-page slugs).
     nav_nesting = models.JSONField(default=dict, blank=True)
+    # Menu label overrides: fixed nav key → custom display label, e.g.
+    # {"home": "হোম"}. Keys missing here fall back to the FIXED_NAV labels.
+    # Custom pages already carry their own title, so this map is fixed-key only.
+    nav_labels = models.JSONField(default=dict, blank=True)
 
     class Meta:
         verbose_name = "Website Config"

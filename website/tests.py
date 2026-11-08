@@ -1740,7 +1740,7 @@ class SeoSurfaceTests(WebsiteTestBase):
         self.assertIn("application/xml", response["Content-Type"])
         body = response.content.decode("utf-8")
         # Fixed pages (with root)…
-        for path in ("/", "/about", "/messages", "/admission", "/digital-class",
+        for path in ("/", "/about", "/messages", "/admission-info", "/digital-class",
                      "/gallery", "/contact"):
             self.assertIn(f"http://{self.HOST}{path}</loc>", body)
         # Published custom page in; draft page out.

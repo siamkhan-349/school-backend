@@ -25,7 +25,7 @@ FIXED_SITEMAP_PATHS = [
     "/managing-committee",
     "/board-of-trustees",
     "/messages",
-    "/admission",
+    "/admission-info",
     "/notices",
     "/digital-class",
     "/gallery",

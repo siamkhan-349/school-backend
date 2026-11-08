@@ -53,7 +53,7 @@ from .models import (
 from .crypto import encrypt, decrypt
 from .mailer import send_contact_email, send_test_email
 from .maps import resolve_map_embed
-from .public_views import FIXED_NAV
+from .public_views import FIXED_NAV, FIXED_NAV_KEYS
 from .serializers import (
     _clean_list,
     _clean_steps,
@@ -194,6 +194,29 @@ def _nav_keys():
     keys = {item["key"] for item in FIXED_NAV}
     keys.update(CustomPage.objects.values_list("slug", flat=True))
     return keys
+
+
+def _clean_nav_labels(value):
+    """Validate the ``{fixed_key: label}`` rename map from the admin panel.
+
+    Only fixed nav keys accept a custom label (custom pages already carry
+    their own title). Empty labels are dropped, which restores the default.
+    Bad shapes are rejected outright, same policy as nav nesting.
+    """
+    if value in (None, ""):
+        return {}, None
+    if not isinstance(value, dict):
+        return {}, "Menu labels must be an object."
+    cleaned = {}
+    for raw_key, raw_label in value.items():
+        key = str(raw_key or "").strip()
+        label = _clean_str(raw_label, 64)
+        if not key or not label:
+            continue
+        if key not in FIXED_NAV_KEYS:
+            return {}, "Unknown menu item."
+        cleaned[key] = label
+    return cleaned, None
 
 
 def _clean_nav_nesting(value, hidden):
@@ -338,6 +361,15 @@ class WebsiteConfigView(EnvelopeMixin, APIView):
                     status=HTTP_400_BAD_REQUEST,
                 )
             cfg.nav_nesting = cleaned
+            changed = True
+        if "navLabels" in payload:
+            cleaned, error = _clean_nav_labels(payload["navLabels"])
+            if error:
+                return Response(
+                    {"success": False, "message": error, "errors": {}},
+                    status=HTTP_400_BAD_REQUEST,
+                )
+            cfg.nav_labels = cleaned
             changed = True
         if changed:
             cfg.save()

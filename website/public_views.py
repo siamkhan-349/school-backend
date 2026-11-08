@@ -79,22 +79,9 @@ from .serializers import (
 )
 from .mailer import send_contact_email
 
-FIXED_NAV = [
-    {"key": "home", "label": "Home", "path": "/"},
-    {"key": "about", "label": "About Us", "path": "/about"},
-    {"key": "committee", "label": "Managing Committee", "path": "/managing-committee"},
-    {"key": "trustees", "label": "Board of Trustees", "path": "/board-of-trustees"},
-    {"key": "messages", "label": "Messages", "path": "/messages"},
-    {"key": "admission", "label": "Admission", "path": "/admission"},
-    {"key": "notices", "label": "Notices", "path": "/notices"},
-    {"key": "digital-class", "label": "Digital Class", "path": "/digital-class"},
-    {"key": "gallery", "label": "Gallery", "path": "/gallery"},
-    {"key": "contact", "label": "Contact Us", "path": "/contact"},
-]
-
-# The nav is one level deep: a child sits inside a parent's dropdown, a
-# parent may not itself be nested. Children keep their own label/path.
-FIXED_NAV_KEYS = frozenset(item["key"] for item in FIXED_NAV)
+# The canonical nav definition lives in constants.py (imported here so the
+# module keeps exposing FIXED_NAV / FIXED_NAV_KEYS for admin_views).
+from .constants import FIXED_NAV, FIXED_NAV_KEYS  # noqa: F401
 
 
 def nav_parent(nesting, key, key_set):
@@ -428,7 +415,18 @@ class SitePublicView(APIView):
         # before the rename.
         if "digi-class" in hidden:
             hidden.add("digital-class")
-        items = [dict(item) for item in FIXED_NAV if item["key"] not in hidden]
+        # Super-admin label overrides are matched by fixed key; anything the
+        # admin left blank keeps the default label above.
+        labels = config.nav_labels or {}
+        items = []
+        for item in FIXED_NAV:
+            if item["key"] in hidden:
+                continue
+            row = dict(item)
+            custom = str(labels.get(item["key"]) or "").strip()
+            if custom:
+                row["label"] = custom
+            items.append(row)
         for page in CustomPage.objects.filter(
             is_published=True, show_in_nav=True
         ).order_by("sort_order", "id"):
@@ -451,6 +449,7 @@ class SitePublicView(APIView):
                 "v": config.content_version,
                 "hidden": config.hidden_nav_keys or [],
                 "nesting": config.nav_nesting or {},
+                "labels": config.nav_labels or {},
                 "board": board_notices,
                 "apply": bool(apply_enabled),
             },
