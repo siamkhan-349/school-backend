@@ -700,11 +700,15 @@ def _otp_generic():
 
 
 def _otp_sms_row(user, raw_code):
-    """Record the OTP on the SMS log (the school's delivery record).
+    """Record the OTP delivery on the SMS log (the school's audit trail).
 
-    There is no live SMS gateway yet — the sms module keeps SmsMessage rows —
-    so the code is written into a real message row that the later gateway
-    plum already reads. Returns ``True`` when a row was created.
+    There is no live SMS gateway yet — the sms module keeps SmsMessage rows.
+    The raw code is deliberately not written here: the log is readable by
+    every management account, and an OTP anyone can read is no OTP at all
+    (``PasswordResetOTP`` keeps the code as a one-way hash — this row must
+    not become the plaintext copy). A future gateway plum should hand the
+    raw code to the provider at send time, not read it back from the log.
+    Returns ``True`` when a row was created.
     """
     try:
         from sms.models import SmsMessage
@@ -715,15 +719,16 @@ def _otp_sms_row(user, raw_code):
             recipient_name=user.name,
             phone=user.phone,
             message=(
-                "Your login password reset code is "
-                f"{raw_code}. It expires in 10 minutes."
+                "A login password reset code was issued for this number. "
+                "The code itself is never stored in the log. "
+                "It expires in 10 minutes."
             ),
             status=SmsMessage.Status.SENT,
         )
         return True
     except Exception:
         # Record-keeping must never break the request: the code is still
-        # valid in the table, and dev mode surfaces it in the response.
+        # valid in the table, and SMS_DEV_MODE surfaces it in the response.
         return False
 
 
@@ -733,7 +738,8 @@ class ForgotPasswordOTPRequestView(APIView):
     Public, throttled, and deliberately vague: the answer does not change
     whether the number exists, so the flow cannot be used to enumerate
     logins. The OTP lands as a message in the school's SMS log (no gateway
-    is wired yet); in DEBUG the code rides in the response for testing.
+    is wired yet); while the SMS_DEV_MODE switch is on, the code rides in
+    the response so a developer can complete the flow without a gateway.
     """
 
     permission_classes = [AllowAny]
@@ -751,9 +757,10 @@ class ForgotPasswordOTPRequestView(APIView):
             return _otp_generic()
         _row, raw = PasswordResetOTP.issue(user)
         _otp_sms_row(user, raw)
-        # The SMS log row is written with the code inside; only in DEBUG does
-        # the response carry it so developers can confirm without a gateway.
-        if settings.DEBUG:
+        # The code rides the response only while the explicit SMS_DEV_MODE
+        # switch is on (developer convenience with no gateway wired) — never
+        # keyed off DEBUG, and the SMS log row never carries it on any mode.
+        if settings.SMS_DEV_MODE:
             return Response(
                 {
                     "success": True,

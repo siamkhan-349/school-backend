@@ -65,12 +65,42 @@ def env_flag(name, default=False):
 # (SIMPLE_JWT uses SIGNING_KEY below), so leaving it in place means anyone with a
 # copy of this repository can mint their own admin token. Set DJANGO_SECRET_KEY
 # before this goes anywhere real.
-SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY") or (
+_INSECURE_FALLBACK_KEY = (
     "django-insecure-!0&v0jv2+54dicq9zrqhsjh)uo&(ev!@nsbxm6k(h6x6@gfka("
 )
+SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY") or _INSECURE_FALLBACK_KEY
 
-# Off in production, on by default for the development machine.
-DEBUG = env_flag("DJANGO_DEBUG", default=True)
+# Default OFF — a deploy that forgets DJANGO_DEBUG=false must not silently
+# run with error pages that leak source and settings. Development machines
+# set DJANGO_DEBUG=true in their .env.
+DEBUG = env_flag("DJANGO_DEBUG", default=False)
+
+# A production deploy (DEBUG explicitly off) running on the well-known
+# fallback key is equivalent to no auth at all: anyone with a repo copy can
+# mint admin JWTs. Refuse to boot instead of failing quietly. An UNSET
+# DJANGO_DEBUG stays a fresh-clone dev run — it keeps the fallback, loudly.
+if SECRET_KEY == _INSECURE_FALLBACK_KEY:
+    from django.core.exceptions import ImproperlyConfigured
+
+    raw_debug = os.environ.get("DJANGO_DEBUG")
+    if raw_debug is not None and not DEBUG:
+        raise ImproperlyConfigured(
+            "DJANGO_SECRET_KEY must be set to a real key when DJANGO_DEBUG is "
+            "explicitly off. Generate one with: python -c "
+            "\"from django.core.management.utils import get_random_secret_key as k; print(k())\""
+        )
+    print(
+        "WARNING: running on the well-known development DJANGO_SECRET_KEY — "
+        "JWTs it signs are forgeable by anyone with a copy of the repository. "
+        "Set DJANGO_SECRET_KEY before any real deployment."
+    )
+
+# Forgot-password OTP delivery is not wired to a gateway yet. While this
+# flag is on, the raw code rides the request response ("devCode") so a
+# developer can complete the flow without an SMS provider. It is
+# deliberately NOT tied to DEBUG: a deploy that forgets DJANGO_DEBUG=false
+# must not start handing out password-reset codes to anyone who asks.
+SMS_DEV_MODE = env_flag("SMS_DEV_MODE", default=False)
 
 allowed_hosts_raw = os.environ.get("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1,192.168.20.22,testserver")
 ALLOWED_HOSTS = [h.strip() for h in allowed_hosts_raw.split(",") if h.strip()]

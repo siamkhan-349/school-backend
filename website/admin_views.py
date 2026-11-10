@@ -55,6 +55,7 @@ from .mailer import send_contact_email, send_test_email
 from .maps import resolve_map_embed
 from .public_views import FIXED_NAV, FIXED_NAV_KEYS
 from .serializers import (
+    FOOTER_SECTION_KEYS,
     _clean_list,
     _clean_steps,
     _clean_str,
@@ -315,6 +316,8 @@ class WebsiteConfigView(EnvelopeMixin, APIView):
         for key, attr in (
             ("logo", "logo"),
             ("logoFull", "logo_full"),
+            ("footerLogo", "footer_logo"),
+            ("footerLogoFull", "footer_logo_full"),
             ("favicon", "favicon"),
             ("ogImage", "og_image"),
         ):
@@ -325,6 +328,9 @@ class WebsiteConfigView(EnvelopeMixin, APIView):
                 changed = True
                 if old and old != path:
                     delete_photo(old)
+        if "useSeparateFooterLogo" in payload:
+            cfg.use_separate_footer_logo = _clean_bool(payload["useSeparateFooterLogo"])
+            changed = True
         if "logoMode" in payload:
             mode = _clean_str(payload["logoMode"], 10)
             if mode not in ("icon", "full"):
@@ -370,6 +376,21 @@ class WebsiteConfigView(EnvelopeMixin, APIView):
                     status=HTTP_400_BAD_REQUEST,
                 )
             cfg.nav_labels = cleaned
+            changed = True
+        if "footerSections" in payload:
+            # Footer column toggles: only known keys, bool each; partial
+            # updates merge onto the stored map so other keys are untouched.
+            incoming = payload.get("footerSections")
+            if not isinstance(incoming, dict):
+                return Response(
+                    {"success": False, "message": "footerSections must be an object.", "errors": {}},
+                    status=HTTP_400_BAD_REQUEST,
+                )
+            stored = cfg.footer_sections if isinstance(cfg.footer_sections, dict) else {}
+            cfg.footer_sections = {key: stored.get(key, True) for key in FOOTER_SECTION_KEYS}
+            for key in FOOTER_SECTION_KEYS:
+                if key in incoming:
+                    cfg.footer_sections[key] = _clean_bool(incoming[key])
             changed = True
         if changed:
             cfg.save()

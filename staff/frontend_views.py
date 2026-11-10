@@ -17,6 +17,7 @@ from core.photos import delete_photo, save_photo
 from core.school import error
 from students.permissions import (
     IsAdminWriteOrReadOnly,
+    IsManagementRole,
     IsManagementStaffOrReadOnly,
     IsStaffWriteOrReadOnly,
 )
@@ -269,9 +270,13 @@ class TeacherViewSet(EnvelopeMixin, ModelViewSet):
 
     def get_permissions(self):
         # Teacher records are admin work; teachers themselves only read their
-        # own profile (/teachers/me).
+        # own profile (/teachers/me). The list/retrieve rows carry payroll
+        # fields (basicSalary, allowances, deductions) and personal contacts,
+        # so management accounts are the only readers.
         if self.action in ("create", "update", "destroy", "photo"):
             return [IsAdminWriteOrReadOnly(), ModuleGatePermission()]
+        if self.action in ("list", "retrieve"):
+            return [IsManagementRole(), ModuleGatePermission()]
         return super().get_permissions()
 
     @action(detail=False, methods=["get"], url_path="me")
@@ -453,6 +458,10 @@ class StaffViewSet(EnvelopeMixin, ModelViewSet):
     def get_permissions(self):
         if self.action in ("create", "update", "destroy"):
             return [IsAdminWriteOrReadOnly(), ModuleGatePermission()]
+        if self.action in ("list", "retrieve"):
+            # Staff rows carry salary + contact details: management reads
+            # only, the same contract as the teacher list above.
+            return [IsManagementRole(), ModuleGatePermission()]
         return super().get_permissions()
 
     def get_queryset(self):
@@ -486,6 +495,10 @@ class EmployeeViewSet(EnvelopeMixin, ModelViewSet):
     def get_permissions(self):
         if self.action in ("create", "update", "destroy"):
             return [IsAdminWriteOrReadOnly(), ModuleGatePermission()]
+        if self.action in ("list", "retrieve"):
+            # Employee rows expose basicSalary and contact details: reads
+            # stay with the management accounts only.
+            return [IsManagementRole(), ModuleGatePermission()]
         return super().get_permissions()
 
     def list(self, request, *args, **kwargs):

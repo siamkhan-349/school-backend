@@ -230,6 +230,106 @@ class NavNestingTests(WebsiteTestBase):
         self.assertEqual(second.status_code, 200)
 
 
+class FooterSectionsTests(WebsiteTestBase):
+    """Footer column visibility toggles (Footer tab)."""
+
+    def setUp(self):
+        self.config = self.enable_website(published=True)
+        from accounts.models import User
+
+        self.super_admin = User.objects.create_user(
+            username="sa_footer", password="pass12345x", role="superadmin"
+        )
+        self.super_admin.is_staff = True
+        self.super_admin.is_superuser = True
+        self.super_admin.save()
+        self.token = self.login_token(self.super_admin)
+
+    def put(self, payload):
+        return Client().put(
+            "/website/config",
+            payload,
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {self.token}",
+        )
+
+    def test_defaults_all_visible(self):
+        response = Client().get("/public/site")
+        config = response.json()["data"]["config"]
+        self.assertEqual(
+            config["footerSections"],
+            {"quickLinks": True, "campuses": True, "contact": True, "socials": True},
+        )
+
+    def test_toggle_round_trips_to_public_payload(self):
+        response = self.put({"footerSections": {"campuses": False}})
+        self.assertEqual(response.status_code, 200, response.content)
+        self.config.refresh_from_db()
+        self.assertFalse(self.config.footer_sections["campuses"])
+        self.assertTrue(self.config.footer_sections["quickLinks"])
+        public = Client().get("/public/site").json()["data"]["config"]
+        self.assertFalse(public["footerSections"]["campuses"])
+        self.assertTrue(public["footerSections"]["contact"])
+
+    def test_rejects_non_object(self):
+        response = self.put({"footerSections": "campuses"})
+        self.assertEqual(response.status_code, 400, response.content)
+
+
+class FooterLogoTests(WebsiteTestBase):
+    """Shared navbar logo vs footer-only logo (Footer tab)."""
+
+    def setUp(self):
+        self.config = self.enable_website(published=True)
+        self.config.logo = "branding/nav.png"
+        self.config.logo_full = "branding/nav-full.png"
+        self.config.save()
+        from accounts.models import User
+
+        self.super_admin = User.objects.create_user(
+            username="sa_logo", password="pass12345x", role="superadmin"
+        )
+        self.super_admin.is_staff = True
+        self.super_admin.is_superuser = True
+        self.super_admin.save()
+        self.token = self.login_token(self.super_admin)
+
+    def put(self, payload):
+        return Client().put(
+            "/website/config",
+            payload,
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {self.token}",
+        )
+
+    def public_config(self):
+        response = Client().get("/public/site")
+        self.assertEqual(response.status_code, 200, response.content)
+        return response.json()["data"]["config"]
+
+    def test_shared_logo_by_default(self):
+        config = self.public_config()
+        self.assertFalse(config["useSeparateFooterLogo"])
+        self.assertEqual(config["logoUrl"], "/media/branding/nav.png")
+        self.assertEqual(config["footerLogoUrl"], "/media/branding/nav.png")
+
+    def test_separate_logo_served_when_enabled(self):
+        response = self.put(
+            {
+                "useSeparateFooterLogo": True,
+                "footerLogo": "branding/foot.png",
+                "footerLogoFull": "branding/foot-full.png",
+            }
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        config = self.public_config()
+        self.assertTrue(config["useSeparateFooterLogo"])
+        # Navbar keeps the shared pair; the footer gets its own.
+        self.assertEqual(config["logoUrl"], "/media/branding/nav.png")
+        self.assertEqual(config["footerLogoUrl"], "/media/branding/foot.png")
+        self.assertEqual(config["footerLogoFullUrl"], "/media/branding/foot-full.png")
+
+
 class ContactTests(WebsiteTestBase):
     def setUp(self):
         from django.core.cache import cache

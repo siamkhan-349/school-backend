@@ -62,6 +62,16 @@ class WebsiteConfig(SingletonModel):
     # {"home": "হোম"}. Keys missing here fall back to the FIXED_NAV labels.
     # Custom pages already carry their own title, so this map is fixed-key only.
     nav_labels = models.JSONField(default=dict, blank=True)
+    # Which footer columns render on the public site: quickLinks / campuses /
+    # contact / socials (bool each). Missing keys default to True so older
+    # rows and hand-edited JSON never hide a column by accident.
+    footer_sections = models.JSONField(default=dict, blank=True)
+    # Footer logo source: False (default) reuses the shared navbar logo;
+    # True renders the footer-only pair below instead. The shared
+    # ``logo_mode`` (icon vs full) applies to whichever pair is active.
+    use_separate_footer_logo = models.BooleanField(default=False)
+    footer_logo = models.CharField(max_length=255, blank=True)
+    footer_logo_full = models.CharField(max_length=255, blank=True)
 
     class Meta:
         verbose_name = "Website Config"

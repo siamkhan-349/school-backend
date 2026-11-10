@@ -6,6 +6,7 @@ from rest_framework.decorators import action
 from rest_framework.viewsets import GenericViewSet, ModelViewSet
 
 from academics.models import Unit
+from accounts.models import User
 from core.api import EnvelopeMixin, as_datetime_iso, ok
 from core.permissions import ModuleGatePermission
 from core.school import alias_params, error
@@ -203,6 +204,21 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
             return [IsAdminWriteOrReadOnly(), ModuleGatePermission()]
         return super().get_permissions()
 
+    def _parent_student_ids(self):
+        """A parent login's own children as PKs (None when not a parent).
+
+        Attendance rows carry every roster student's name, roll and punch
+        times, so parent reads are scoped to their own children — the same
+        contract the payment list applies. An empty list (no linked
+        children) therefore means no rows, never somebody else's.
+        """
+        user = getattr(self.request, "user", None)
+        if getattr(user, "role", None) != User.Role.PARENT:
+            return None
+        from core.frontend_views import my_students
+
+        return list(my_students(user).values_list("pk", flat=True))
+
     def get_queryset(self):
         qs = self.queryset.all()
         params = alias_params(self.request.query_params)
@@ -235,6 +251,9 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
                     )
                 )
                 qs = qs.filter(unit_id__in=unit_ids)
+        parent_ids = self._parent_student_ids()
+        if parent_ids is not None:
+            qs = qs.filter(student_id__in=parent_ids)
         return qs
 
     def list(self, request, *args, **kwargs):
@@ -269,6 +288,11 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
                 roster = roster.filter(section__public_id=params["batchId"])
             if params.get("departmentId"):
                 roster = roster.filter(department__public_id=params["departmentId"])
+            # A parent hitting the roster contract sees only their own
+            # children's rows — never the whole class sheet.
+            parent_ids = self._parent_student_ids()
+            if parent_ids is not None:
+                roster = roster.filter(pk__in=parent_ids)
             roster = roster.order_by("roll", "name")
             # `saved` must be THIS day's rows only. get_queryset() drops a
             # `date` on direct GETs (the DRF filter-backend path expects it,
@@ -565,6 +589,11 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
     @action(detail=False, methods=["get"])
     def summary(self, request):
         records = self.queryset.all()
+        # Scoped for parents: their own children's rows only, never the
+        # school-wide counts.
+        parent_ids = self._parent_student_ids()
+        if parent_ids is not None:
+            records = records.filter(student_id__in=parent_ids)
         params = alias_params(request.query_params)
         if params.get("unitId"):
             records = records.filter(unit__public_id=params["unitId"])
@@ -610,6 +639,9 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
         same rule as the class overview.
         """
         records = self.queryset.select_related("student", "unit", "section").all()
+        parent_ids = self._parent_student_ids()
+        if parent_ids is not None:
+            records = records.filter(student_id__in=parent_ids)
         params = alias_params(request.query_params)
         if params.get("unitId"):
             records = records.filter(unit__public_id=params["unitId"])
@@ -626,7 +658,8 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
 
         # Roster first: every active student in scope gets a row, even with
         # no records ("no record" on the frontend) — a missing sheet is
-        # itself the thing somebody needs to see.
+        # itself the thing somebody needs to see. For a parent login the
+        # scope is their own children only, both here and on the records.
         roster = Student.objects.filter(status="active").select_related("unit")
         if params.get("unitId"):
             roster = roster.filter(unit__public_id=params["unitId"])
@@ -636,6 +669,8 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
             roster = roster.filter(department__public_id=params["departmentId"])
         if params.get("studentId"):
             roster = roster.filter(pk__in=student_pks([params["studentId"]]))
+        if parent_ids is not None:
+            roster = roster.filter(pk__in=parent_ids)
 
         agg = {}
         order = []
