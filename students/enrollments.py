@@ -17,6 +17,8 @@ from academics.models import (
     latest_academic_session,
 )
 
+from core.schooltime import local_today
+
 from .models import Student, StudentEnrollment
 
 
@@ -28,7 +30,7 @@ def enrollment_session():
     ``is_current`` and the latest dated row are the fallbacks, so older
     installs without date ranges keep working instead of losing history.
     """
-    today = date.today()
+    today = local_today()
     running = (
         AcademicSession.objects.filter(start_date__lte=today)
         .filter(Q(end_date__gte=today) | Q(end_date__isnull=True))
@@ -63,7 +65,7 @@ def _close_other_active(student, keep_pk=None, end_date=None):
         qs = qs.exclude(pk=keep_pk)
     qs.update(
         status=StudentEnrollment.Status.COMPLETED,
-        end_date=end_date or date.today(),
+        end_date=end_date or local_today(),
     )
 
 
@@ -113,7 +115,7 @@ def sync_current_enrollment(student, session=None):
         if not enrollment.start_date:
             enrollment.start_date = student.admission_date or session.start_date
         enrollment.end_date = None if status == StudentEnrollment.Status.ACTIVE else (
-            enrollment.end_date or date.today()
+            enrollment.end_date or local_today()
         )
         enrollment.save(
             update_fields=[
@@ -152,7 +154,7 @@ def sync_enrollment_status(student):
         if status == StudentEnrollment.Status.ACTIVE:
             enrollment.end_date = None
         else:
-            enrollment.end_date = enrollment.end_date or date.today()
+            enrollment.end_date = enrollment.end_date or local_today()
         enrollment.save(update_fields=["status", "end_date", "updated_at"])
 
 
@@ -169,7 +171,7 @@ def record_promotion_enrollment(student, target_session, promotion_date):
         try:
             promotion_date = date.fromisoformat(str(promotion_date)[:10])
         except (TypeError, ValueError):
-            promotion_date = date.today()
+            promotion_date = local_today()
 
     active = (
         StudentEnrollment.objects.filter(

@@ -69,9 +69,10 @@ class PaymentSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         if not validated_data.get("receipt_number"):
             import uuid
-            from datetime import date
 
-            payment_date = validated_data.get("payment_date") or date.today()
+            from core.schooltime import local_today
+
+            payment_date = validated_data.get("payment_date") or local_today()
             validated_data["receipt_number"] = (
                 f"RCPT-{payment_date:%Y%m%d}-{uuid.uuid4().hex[:6].upper()}"
             )

@@ -6,9 +6,8 @@ break like Eid) can never be recorded as present/absent by any path.
 """
 
 import datetime
-import zoneinfo
 
-from django.conf import settings
+from core.schooltime import local_now, local_today, local_zone  # noqa: F401
 
 WEEKDAY_CODES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
@@ -248,31 +247,4 @@ def is_after_close(unit=None, now=None, grace=0):
     else:
         current = clock.hour * 60 + clock.minute
     return current >= end_minutes + max(0, int(grace or 0))
-
-
-def local_zone():
-    """The timezone the school actually lives in (Asia/Dhaka by default).
-
-    Django's TIME_ZONE is UTC because the database stores UTC, but every
-    clock the school reads — class times, end-of-day, "today" — is local.
-    """
-    from django.utils import timezone
-
-    zone = getattr(settings, "SCHOOL_TIME_ZONE", "") or "Asia/Dhaka"
-    try:
-        return zoneinfo.ZoneInfo(zone)
-    except Exception:
-        return timezone.get_current_timezone()
-
-
-def local_now():
-    """Naive datetime in the school's local time (tz removed on purpose)."""
-    from django.utils import timezone
-
-    return timezone.now().astimezone(local_zone()).replace(tzinfo=None)
-
-
-def local_today():
-    """Today's date in the school's local time."""
-    return local_now().date()
 

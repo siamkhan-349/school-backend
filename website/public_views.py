@@ -13,7 +13,6 @@ when the website module is off — a disabled site simply does not exist.
 import hashlib
 import json
 
-from django.utils import timezone
 from rest_framework.permissions import AllowAny
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
@@ -21,6 +20,7 @@ from rest_framework.views import APIView
 from core.api import ok
 from core.frontend_views import module_enabled
 from core.photos import photo_url
+from core.schooltime import local_today
 
 from .models import (
     AboutContent,
@@ -220,7 +220,7 @@ class SitePublicView(APIView):
             board_news = board_news.filter(is_published=True)
         board_notices = [site_news_event_data(row) for row in board_news]
         board_limit = max(1, min((home.notice_board_limit if home else 5) or 5, 12))
-        today = timezone.localdate()
+        today = local_today()
         latest_notices = sorted(
             (
                 row
@@ -290,7 +290,7 @@ class SitePublicView(APIView):
         config_payload = config_data(config)
         # Raw storage paths are management-only; the public payload only needs
         # the ready-to-use URLs above.
-        for path_key in ("logoPath", "logoFullPath", "faviconPath", "ogImagePath"):
+        for path_key in ("logoPath", "logoFullPath", "footerLogoPath", "footerLogoFullPath", "faviconPath", "ogImagePath"):
             config_payload.pop(path_key, None)
 
         payload = {
@@ -492,7 +492,7 @@ class SitePublicEventView(APIView):
                 )
             rows = rows.filter(type=kind)
         if request.query_params.get("upcoming") in ("1", "true"):
-            rows = rows.filter(event_date__gte=timezone.localdate())
+            rows = rows.filter(event_date__gte=local_today())
 
         try:
             limit = int(request.query_params.get("limit") or 100)

@@ -89,7 +89,9 @@ def generate_cycle_dues(as_of=None, unit=None, dry_run=False):
     from finance.models import FeeItem
     from students.models import Student, StudentFee
 
-    as_of = as_of or datetime.date.today()
+    from core.schooltime import local_today
+
+    as_of = as_of or local_today()
     if isinstance(as_of, datetime.datetime):
         as_of = as_of.date()
 

@@ -11,6 +11,7 @@ from rest_framework.viewsets import ModelViewSet
 
 from core.api import EnvelopeMixin, as_datetime_iso, ok
 from core.permissions import ModuleGatePermission
+from core.schooltime import local_today
 from students.permissions import MANAGEMENT_ROLES, IsManagementStaffOrReadOnly
 from website.uploads import save_image
 
@@ -92,7 +93,7 @@ class EventViewSet(EnvelopeMixin, ModelViewSet):
         event = Event.objects.create(
             title=payload.get("title", ""),
             description=payload.get("description", ""),
-            event_date=payload.get("eventDate") or date.today(),
+            event_date=payload.get("eventDate") or local_today(),
             publish_date=payload.get("publishDate"),
             type=payload.get("type", Event.Type.NOTICE),
             location=payload.get("location", ""),
@@ -129,7 +130,7 @@ class EventViewSet(EnvelopeMixin, ModelViewSet):
         # same button leaves different data behind depending on which endpoint
         # the client happened to call.
         if payload.get("status") == Event.Status.PUBLISHED and "publishDate" not in payload:
-            event.publish_date = date.today()
+            event.publish_date = local_today()
         event.save()
         return ok(EventFrontSerializer(event).data, message="Event updated")
 

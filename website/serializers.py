@@ -7,10 +7,9 @@ File paths are relative on the record; URLs are exposed as ``/media/<path>``.
 import re
 from urllib.parse import quote_plus
 
-from django.utils import timezone
-
 from core.api import as_date_iso, as_datetime_iso
 from core.photos import photo_url
+from core.schooltime import local_today
 
 from .constants import FIXED_NAV
 
@@ -70,6 +69,16 @@ RESERVED_SLUGS = {
     "gallery", "contact", "home", "notices",
 }
 
+# Footer columns the super admin can switch on/off from the Footer tab.
+# Missing keys mean True everywhere, so a blank/absent map shows all columns.
+FOOTER_SECTION_KEYS = ("quickLinks", "campuses", "contact", "socials")
+
+
+def footer_sections_data(config):
+    """Footer column visibility with True defaults for any missing key."""
+    stored = config.footer_sections if isinstance(config.footer_sections, dict) else {}
+    return {key: stored.get(key, True) is not False for key in FOOTER_SECTION_KEYS}
+
 
 def validate_slug(slug):
     """Normalise + validate a custom-page slug. Returns slug or raises ValueError."""
@@ -88,16 +97,28 @@ def config_data(config):
 
     school = SystemConfig.objects.filter(pk=1).first()
     school_name = getattr(school, "platform_name", "") if school else ""
+    # The footer renders the shared navbar logo unless the super admin opted
+    # into footer-only images; resolve the effective pair once here.
+    use_separate_footer_logo = bool(config.use_separate_footer_logo)
+    footer_logo_effective = config.footer_logo if use_separate_footer_logo else config.logo
+    footer_logo_full_effective = (
+        config.footer_logo_full if use_separate_footer_logo else config.logo_full
+    )
     return {
         "siteTitle": config.site_title or school_name,
         "tagline": config.tagline,
         "themeKey": config.theme_key,
         "logoUrl": photo_url(config.logo),
         "logoFullUrl": photo_url(config.logo_full),
+        "footerLogoUrl": photo_url(footer_logo_effective),
+        "footerLogoFullUrl": photo_url(footer_logo_full_effective),
+        "useSeparateFooterLogo": use_separate_footer_logo,
         "faviconUrl": photo_url(config.favicon),
         # Management-only raw paths (the public payload ignores these).
         "logoPath": config.logo,
         "logoFullPath": config.logo_full,
+        "footerLogoPath": config.footer_logo,
+        "footerLogoFullPath": config.footer_logo_full,
         "logoMode": config.logo_mode or "icon",
         "faviconPath": config.favicon,
         "ogImagePath": config.og_image,
@@ -110,6 +131,7 @@ def config_data(config):
         "primaryColor": config.primary_color,
         "secondaryColor": config.secondary_color,
         "footerText": config.footer_text,
+        "footerSections": footer_sections_data(config),
         "socials": {
             "facebook": config.facebook_url,
             "youtube": config.youtube_url,
@@ -223,7 +245,7 @@ def site_news_event_data(row):
         "audience": "public",
         # Anchor to the full card so the compact home preview can link to it.
         "url": f"/notices#notice-{row.pk}",
-        "isUpcoming": row.event_date >= timezone.localdate(),
+        "isUpcoming": row.event_date >= local_today(),
     }
 
 

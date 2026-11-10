@@ -6,10 +6,10 @@ kept only until the management module needs its own public export.
 """
 
 from django.db.models import Q
-from django.utils import timezone
 
 from core.api import as_date_iso
 from core.photos import photo_url
+from core.schooltime import local_today, local_zone
 
 from .models import Event
 
@@ -19,7 +19,7 @@ PUBLIC_AUDIENCES = (Event.Audience.ALL, Event.Audience.PARENTS)
 
 def public_event_queryset():
     """Published, non-internal rows in a stable display order."""
-    today = timezone.localdate()
+    today = local_today()
     return (
         Event.objects.filter(
             status=Event.Status.PUBLISHED,
@@ -32,7 +32,7 @@ def public_event_queryset():
 
 def public_event_data(event):
     """camelCase shape shared by ``/public/events`` and ``/public/site``."""
-    published_on = event.publish_date or event.created_at.date()
+    published_on = event.publish_date or event.created_at.astimezone(local_zone()).date()
     return {
         "id": event.pk,
         "kind": event.type,
@@ -47,5 +47,5 @@ def public_event_data(event):
         # The management row has no external URL. The public page anchors to
         # the full card so the compact home preview can link to it.
         "url": f"/notices#notice-{event.pk}",
-        "isUpcoming": event.event_date >= timezone.localdate(),
+        "isUpcoming": event.event_date >= local_today(),
     }

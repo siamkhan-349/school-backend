@@ -23,6 +23,7 @@ from core.api import (
 from core.permissions import ModuleGatePermission
 from core.photos import delete_photo, photo_url, save_photo
 from core.school import alias_params, error, paginated_list
+from core.schooltime import local_today
 
 from .enrollments import (
     enrollment_session,
@@ -773,7 +774,7 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
             except (TypeError, ValueError):
                 pass
         if changed:
-            obj.due_amount = (obj.total_amount or 0) - (obj.paid_amount or 0)
+            obj.due_amount = round((obj.total_amount or 0) - (obj.paid_amount or 0), 2)
             obj.save(update_fields=["total_amount", "paid_amount", "due_amount"])
         return obj
 
@@ -1265,7 +1266,7 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
 
         promotion_date = str(request.data.get("promotionDate") or "").strip()
         if not promotion_date:
-            promotion_date = date.today().isoformat()
+            promotion_date = local_today().isoformat()
         # Validate date format
         try:
             from datetime import date as _date

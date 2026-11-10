@@ -27,6 +27,7 @@ from academics.models import Unit
 from core.api import ok
 from core.frontend_views import module_enabled
 from core.photos import save_photo
+from core.schooltime import local_today
 from website.public_views import ForgivingJWTAuthentication
 
 from .models import AdmissionApplication
@@ -75,7 +76,7 @@ def _parse_date(value):
 def _next_application_no():
     """APP-<year>-<4-digit series>. The unique constraint plus the exists()
     retry loop keeps a two-browsers-at-once tie from colliding."""
-    year = timezone.now().year
+    year = local_today().year
     prefix = f"APP-{year}-"
     last = (
         AdmissionApplication.objects.filter(application_no__startswith=prefix)
@@ -183,7 +184,7 @@ class AdmissionApplicationPublicView(APIView):
         )
         if birth is None:
             errors["dateOfBirth"] = "A valid date of birth is required."
-        elif birth > date.today():
+        elif birth > local_today():
             errors["dateOfBirth"] = "Date of birth cannot be in the future."
         class_id = _clean(payload.get("classId") or payload.get("class_id"), 64)
         unit = Unit.objects.filter(public_id=class_id).first()

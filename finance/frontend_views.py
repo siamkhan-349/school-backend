@@ -3,7 +3,7 @@
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Count, Q, Sum
 from rest_framework import serializers
 from rest_framework.decorators import action
@@ -19,6 +19,7 @@ from core.api import EnvelopeMixin, as_date_iso, as_datetime_iso, ok
 from core.models import PaymentMethod
 from core.permissions import ModuleGatePermission
 from core.school import alias_params, error, paginated_list
+from core.schooltime import local_today
 from staff.models import Employee, Leave, Teacher
 from students.models import Student, student_pks
 from students.permissions import (
@@ -32,14 +33,18 @@ from .models import FeeHead, FeeStructure, LedgerHead, LedgerTransaction, Paymen
 
 def compute_payment(amount, discount, paid, payment_date):
     # School ledger knows four states only (same as the Vue frontend).
-    due = max(0.0, float(amount) - float(discount) - float(paid))
+    # The status reads the ROUNDED due: 100.00 - 33.33 - 66.67 leaves a
+    # ~1e-14 float residue that is > 0 raw but prints as 0.00 — receipts
+    # used to say "Due: 0.00" with status "partial", corrupting dues
+    # reports. Rounding decides before the status does.
+    due = round(max(0.0, float(amount) - float(discount) - float(paid)), 2)
     if due <= 0:
         status_value = "paid"
     elif float(paid) > 0:
         status_value = "partial"
     else:
         status_value = "pending"
-    return {"due": round(due, 2), "status": status_value}
+    return {"due": due, "status": status_value}
 
 
 def resolve_payment_method(value):
@@ -195,6 +200,14 @@ class PaymentViewSet(EnvelopeMixin, ModelViewSet):
     ordering = ["-payment_date"]
     permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
 
+    def get_permissions(self):
+        # The dues list is a management report — every student's balance with
+        # guardian contacts attached. A parent's fee view reads its own
+        # children's receipts (/students/<id>/payments), never this list.
+        if self.action == "dues":
+            return [IsManagementRole(), ModuleGatePermission()]
+        return super().get_permissions()
+
     def get_queryset(self):
         qs = self.queryset.all()
         user = getattr(self.request, "user", None)
@@ -232,7 +245,7 @@ class PaymentViewSet(EnvelopeMixin, ModelViewSet):
             fee_type = str(
                 payload.get("feeName") or payload.get("feeType") or "Monthly"
             ).strip() or "Monthly"
-        payment_date = str(payload.get("paymentDate") or date.today().isoformat())
+        payment_date = str(payload.get("paymentDate") or local_today().isoformat())
         computed = compute_payment(amount, discount, paid, payment_date)
         receipt = "" if skip_receipt else next_receipt_number(payment_date)
         return {
@@ -286,16 +299,37 @@ class PaymentViewSet(EnvelopeMixin, ModelViewSet):
             rows.append(clean)
         return rows
 
+    def _create_with_receipt_retry(self, payload):
+        """Create the receipt + its ledger row atomically, retrying the race.
+
+        Two staff collecting at the same moment can both read the same max
+        receipt number; the second save used to die with an IntegrityError
+        500 and the collection data was lost mid-admission-day. A collision
+        now rebuilds with the next free number and tries again. The ledger
+        posting shares the create's transaction, so a payment can never
+        exist without its income row (or the reverse).
+        """
+        last_exc = None
+        for _attempt in range(5):
+            try:
+                with transaction.atomic():
+                    payment = Payment.objects.create(**self._build(payload))
+                    post_fee_collection(payment)
+                    return payment
+            except IntegrityError as exc:
+                # Unique receipt_number collision — _build() mints a fresh
+                # number on the rebuild.
+                last_exc = exc
+        raise last_exc
+
     def create(self, request, *args, **kwargs):
         try:
-            fields = self._build(request.data)
+            payment = self._create_with_receipt_retry(request.data)
         except ValueError as exc:
             return Response(
                 {"success": False, "message": str(exc), "errors": {}},
                 status=HTTP_400_BAD_REQUEST,
             )
-        payment = Payment.objects.create(**fields)
-        post_fee_collection(payment)
         return ok(PaymentFrontSerializer(payment).data, message="Payment recorded", status=201)
 
     def update(self, request, *args, **kwargs):
@@ -329,11 +363,15 @@ class PaymentViewSet(EnvelopeMixin, ModelViewSet):
     def destroy(self, request, *args, **kwargs):
         payment = self.get_object()
         student = payment.student
-        reverse_fee_collection(payment)
-        payment.delete()
-        # Deleting via save() never runs, so recalc here — otherwise the
-        # student's paid/due would keep counting a deleted receipt.
-        student.recalculate_fees()
+        # Reverse + delete share one transaction: a reverse that outlives a
+        # failed delete (or the reverse) left the ledger and the receipts
+        # telling different stories.
+        with transaction.atomic():
+            reverse_fee_collection(payment)
+            payment.delete()
+            # Deleting via save() never runs, so recalc here — otherwise the
+            # student's paid/due would keep counting a deleted receipt.
+            student.recalculate_fees()
         return ok(None, message="Payment deleted")
 
     @action(detail=False, methods=["get"], url_path="dues")
@@ -361,8 +399,8 @@ class PaymentViewSet(EnvelopeMixin, ModelViewSet):
                 student = Student.find(student_id)
                 if not student:
                     raise ValueError("Student not found")
-                payment_date = str(row.get("paymentDate") or "") or date.today().isoformat()
-                fields = self._build(
+                payment_date = str(row.get("paymentDate") or "") or local_today().isoformat()
+                payment = self._create_with_receipt_retry(
                     {
                         "studentId": student_id,
                         "feeType": row.get("feeName") or row.get("feeType") or "Monthly",
@@ -375,10 +413,6 @@ class PaymentViewSet(EnvelopeMixin, ModelViewSet):
                         "notes": row.get("notes") or "",
                     }
                 )
-                if not fields["receipt_number"]:
-                    fields["receipt_number"] = next_receipt_number(payment_date)
-                payment = Payment.objects.create(**fields)
-                post_fee_collection(payment)
                 created.append(PaymentFrontSerializer(payment).data)
             except ValueError as exc:
                 errors.append({"row": row_number, "message": str(exc)})
@@ -1392,10 +1426,10 @@ class SalaryViewSet(EnvelopeMixin, ModelViewSet):
         except (TypeError, ValueError):
             pass
         if month_value is None:
-            today = date.today()
+            today = local_today()
             month_value, year_value = today.month, today.year
         if not year_value:
-            year_value = date.today().year
+            year_value = local_today().year
 
         def provided(key):
             return key in payload and payload.get(key) not in (None, "")
@@ -1418,7 +1452,7 @@ class SalaryViewSet(EnvelopeMixin, ModelViewSet):
             "employee": employee,
             "teacher": employee.teacher,
             "month": month_value,
-            "year": year_value or date.today().year,
+            "year": year_value or local_today().year,
             "basic": basic,
             "allowance": allowance,
             "deduction": deduction,
@@ -1533,7 +1567,7 @@ class SalaryViewSet(EnvelopeMixin, ModelViewSet):
     def pay(self, request, public_id=None):
         salary = self.get_object()
         salary.status = SalaryRecord.Status.PAID
-        salary.payment_date = date.today()
+        salary.payment_date = local_today()
         salary.save()
         post_salary_payment(salary)
         return ok(SalaryFrontSerializer(salary).data, message="Salary marked as paid")
@@ -1719,7 +1753,7 @@ class SalaryViewSet(EnvelopeMixin, ModelViewSet):
         cuts, month attendance and any existing sheet per teacher/staff."""
         month_param = str(request.query_params.get("month") or "")
         month_value, year_value = parse_month(
-            month_param, date.today().year, date.today().month
+            month_param, local_today().year, local_today().month
         )
         if not month_value:
             try:
@@ -1913,7 +1947,7 @@ def post_salary_payment(salary):
         ref_type="salary",
         ref_id=salary.public_id or f"sal_{salary.pk}",
         defaults={
-            "date": salary.payment_date or date.today(),
+            "date": salary.payment_date or local_today(),
             "kind": LedgerTransaction.Kind.EXPENSE,
             "head": "Salary",
             "amount": amount,
@@ -2107,7 +2141,7 @@ class LedgerViewSet(EnvelopeMixin, ModelViewSet):
             amount = float(payload.get("amount") or 0)
         except (TypeError, ValueError):
             amount = 0
-        raw_date = str(payload.get("date") or date.today().isoformat())[:10]
+        raw_date = str(payload.get("date") or local_today().isoformat())[:10]
         try:
             day = date.fromisoformat(raw_date)
         except ValueError:

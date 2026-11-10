@@ -16,6 +16,7 @@ from accounts.permissions import (
 )
 from core.api import EnvelopeMixin, as_datetime_iso, ok
 from core.permissions import ModuleGatePermission
+from core.schooltime import local_today
 from students.permissions import IsManagementRole
 
 from .models import FilterOption, Module, PaymentMethod, Subscription, SystemConfig
@@ -1051,7 +1052,7 @@ class ReportsOverviewView(EnvelopeMixin, APIView):
         from students.models import Student
         from django.db.models import Count, Q
 
-        now = date.today()
+        now = local_today()
         month_labels = []
         for i in range(5, -1, -1):
             year = now.year
