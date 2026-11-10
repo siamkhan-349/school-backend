@@ -107,6 +107,9 @@ def config_data(config):
     return {
         "siteTitle": config.site_title or school_name,
         "tagline": config.tagline,
+        # EIIN lives on the school profile row (core.SystemConfig); the
+        # website only reads it — the footer shows it, nothing here edits it.
+        "eiinNumber": getattr(school, "eiin_number", "") or "",
         "themeKey": config.theme_key,
         "logoUrl": photo_url(config.logo),
         "logoFullUrl": photo_url(config.logo_full),

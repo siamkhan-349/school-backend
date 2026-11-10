@@ -88,6 +88,11 @@ class SystemConfig(TimeStampedModel):
     platform_name = models.CharField(max_length=255)
     school_address = models.CharField(max_length=512, blank=True, default="")
     school_phone = models.CharField(max_length=64, blank=True, default="")
+    # EIIN (Educational Institution Identification Number) — the board's
+    # official id for the institute. Typed once on the school's own Settings
+    # page; report cards and the public website footer reuse it from here so
+    # nobody has to maintain copies on the website side.
+    eiin_number = models.CharField("EIIN", max_length=32, blank=True, default="")
     # Daily routine the admin maintains from their own Settings page:
     # when the school day starts and ends ("HH:MM", blank = not set).
     school_start_time = models.CharField(max_length=8, blank=True, default="")

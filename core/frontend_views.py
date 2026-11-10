@@ -106,6 +106,7 @@ ADMIN_WRITABLE_CONFIG_FIELDS = {
     "schoolName",
     "address",
     "phone",
+    "eiinNumber",
     "schoolStartTime",
     "schoolEndTime",
     "lateTime",
@@ -147,6 +148,7 @@ class SystemConfigView(EnvelopeMixin, APIView):
             "schoolName": config.platform_name,
             "address": config.school_address,
             "phone": config.school_phone,
+            "eiinNumber": getattr(config, "eiin_number", ""),
             "schoolStartTime": config.school_start_time,
             "schoolEndTime": config.school_end_time,
             "lateTime": getattr(config, "late_time", ""),
@@ -220,6 +222,10 @@ class SystemConfigView(EnvelopeMixin, APIView):
             config.school_address = str(payload["address"] or "")
         if "phone" in payload:
             config.school_phone = str(payload["phone"] or "")
+        # EIIN letters/digits from the school's own Settings page; trimmed so
+        # a stray space never splits the board's id across the payload.
+        if "eiinNumber" in payload:
+            config.eiin_number = str(payload["eiinNumber"] or "").strip()
         # Daily timings ("HH:MM", blank clears). Anything else is refused so
         # a bad value can never leave every routine/notice reading garbage.
         for key, attr in (("schoolStartTime", "school_start_time"), ("schoolEndTime", "school_end_time"), ("lateTime", "late_time")):
