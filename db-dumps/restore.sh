@@ -1,22 +1,27 @@
 #!/usr/bin/env bash
-# Restore the production data snapshot (neondb_data_only.sql) into the
-# PostgreSQL database configured in this backend's .env.
+# Load the production data snapshot (neondb_data_only.sql) into the PostgreSQL
+# database configured in this backend's .env.
 #
 #   bash db-dumps/restore.sh            # ask for confirmation
 #   bash db-dumps/restore.sh --yes      # no prompt (scripted)
 #   bash db-dumps/restore.sh --yes /tmp/other.sql
 #
+# You do NOT need to run `migrate` first if the tables already exist — this
+# script checks for them and stops with a clear message if any is missing.
+# Nothing is changed unless the whole load can succeed: the truncate, the
+# import and the sequence reset run inside one transaction.
+#
 # The snapshot is a pg_dump --data-only --column-inserts file whose table
 # blocks are already ordered parent-before-child, so foreign keys are happy
 # without disabling triggers. The script:
 #
-#   1. TRUNCATEs every public table EXCEPT django_migrations (the target's
+#   1. checks that every table in the snapshot exists in the target;
+#   2. TRUNCATEs every public table EXCEPT django_migrations (the target's
 #      own migration bookkeeping is left alone);
-#   2. imports the snapshot;
-#   3. resets every sequence to max(id) so the next INSERT cannot collide;
-#   4. prints row counts to verify.
+#   3. imports the snapshot;
+#   4. resets every sequence to max(id) so the next INSERT cannot collide;
+#   5. prints row counts to verify.
 #
-# Run `python manage.py migrate` BEFORE this script: the tables must exist.
 # Requirements: psql on PATH, PostgreSQL target (this file is not for SQLite).
 set -euo pipefail
 
@@ -60,14 +65,49 @@ command -v psql >/dev/null 2>&1 || {
 echo "Target database: ${DATABASE_URL%%\?*}"
 echo "Snapshot       : $SQL"
 
+# --- 1. preflight: every table the snapshot writes must exist ---------------
+TABLES="$(sed -n 's/^-- Data for Name: \([^;]*\);.*/\1/p' "$SQL" | sort -u)"
+if [ -z "$TABLES" ]; then
+  echo "Could not read table names from the snapshot — is it the right file?" >&2
+  exit 1
+fi
+
+VALUES="$(printf "('%s')," $TABLES)"
+VALUES="${VALUES%,}"
+
+MISSING="$(
+  psql "$DATABASE_URL" -t -A -v ON_ERROR_STOP=1 -c "
+    WITH expected(t) AS (VALUES $VALUES)
+    SELECT string_agg(t, ', ' ORDER BY t)
+    FROM expected
+    WHERE to_regclass('public.' || quote_ident(t)) IS NULL;"
+)"
+
+if [ -n "$MISSING" ]; then
+  echo "Missing tables: $MISSING" >&2
+  echo "The target schema is older than the snapshot." >&2
+  echo "Run 'python manage.py migrate' once, then run this script again." >&2
+  exit 1
+fi
+
+echo "Preflight OK: all $(printf '%s\n' $TABLES | wc -l | tr -d ' ') tables exist"
+
 if [ "$ASSUME_YES" -ne 1 ]; then
   printf 'This DELETES every row except django_migrations. Type YES to continue: '
   read -r answer
   [ "$answer" = "YES" ] || { echo "Aborted."; exit 1; }
 fi
 
-echo "==> Truncating every public table (django_migrations kept)"
-psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -q >/dev/null <<'SQL'
+# --- 2-4. one transaction: truncate + import + sequence reset ---------------
+WORK="$(mktemp "${TMPDIR:-/tmp}/restore.XXXXXX.sql")"
+trap 'rm -f "$WORK"' EXIT
+
+cat >"$WORK" <<'SQL'
+\set ON_ERROR_STOP on
+-- TRUNCATE ... CASCADE emits one NOTICE per table; hide the noise.
+SET client_min_messages = warning;
+
+-- Keep django_migrations: the target's own migration bookkeeping stays valid.
 DO $$
 DECLARE r record;
 BEGIN
@@ -80,11 +120,12 @@ BEGIN
 END $$;
 SQL
 
-echo "==> Importing snapshot"
-psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -q -f "$SQL" >/dev/null
+cat "$SQL" >>"$WORK"
 
-echo "==> Resetting sequences to max(id)"
-psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -q >/dev/null <<'SQL'
+cat >>"$WORK" <<'SQL'
+
+-- One sequence in the source was not dumped (token_blacklist_outstandingtoken),
+-- so reset every sequence from its table's max(id) instead of trusting setval.
 DO $$
 DECLARE
   r record;
@@ -107,6 +148,13 @@ BEGIN
   END LOOP;
 END $$;
 SQL
+
+echo "==> Loading (single transaction — rolls back completely on any error)"
+if ! psql "$DATABASE_URL" -q --single-transaction -f "$WORK" >/dev/null; then
+  echo "Import failed and was rolled back — the database is unchanged." >&2
+  echo "If the error mentions a missing column, run 'python manage.py migrate'." >&2
+  exit 1
+fi
 
 echo "==> Verifying row counts"
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "

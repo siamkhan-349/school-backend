@@ -23,14 +23,18 @@ and the public-website content.
 ```bash
 cd /path/to/school_backend
 git pull                      # brings this folder
-python manage.py migrate      # create the tables first — the snapshot has no DDL
-bash db-dumps/restore.sh      # asks for confirmation, then truncate + import
+bash db-dumps/restore.sh      # checks the tables, then truncate + import
 ```
+
+`python manage.py migrate` is **not** required when the tables already exist:
+the script checks every table the snapshot writes and stops with a list of
+what is missing. Run `migrate` only if that check fails.
 
 `restore.sh` reads `DATABASE_URL` from `school_backend/.env`, truncates every
 `public` table **except `django_migrations`**, imports the snapshot, resets
 every sequence to `max(id)`, and prints a row-count check. Add `--yes` to skip
-the prompt.
+the prompt. Truncate, import and sequence reset run in **one transaction**, so
+a failed load rolls back and leaves the database exactly as it was.
 
 Requirements:
 
@@ -54,8 +58,9 @@ program name) and log in with `admin` / `admin123`.
 
 | Step | Why it is needed |
 |---|---|
-| `migrate` first | The snapshot has no `CREATE TABLE`. Without the schema the import fails on the first table. |
+| table check | The snapshot has no `CREATE TABLE`. If the target is missing a table the script stops before touching anything. `migrate` only matters in that case. |
 | truncate all but `django_migrations` | Rows carry their primary keys, so they collide with anything already there. Keeping `django_migrations` stops the next `migrate` from replaying every migration. |
+| one transaction | A missing column or any other error rolls the whole load back — the old rows are not lost half-way. |
 | reset sequences | The source database has one sequence that pg_dump did not dump (`token_blacklist_outstandingtoken_id_seq`), which makes the first login fail with a duplicate-key error. Resetting every sequence removes that class of bug. |
 | parent-before-child order | Django's FKs are immediate, not deferrable. Alphabetical order (plain `pg_dump`) inserts `academics_routine` before `academics_subject` and aborts. |
 
@@ -63,8 +68,9 @@ program name) and log in with `admin` / `admin123`.
 
 | Error | Fix |
 |---|---|
-| `relation "..." does not exist` | Run `python manage.py migrate` first — the tables are missing. |
-| `duplicate key value violates unique constraint` | The truncate step was skipped, or a sequence is behind. Re-run `restore.sh` (it does both). |
+| `Missing tables: ...` | The target schema is older than the snapshot. Run `python manage.py migrate`, then retry. |
+| `column "..." does not exist` | Same cause — the schema is behind. The load rolled back; run `python manage.py migrate` and retry. |
+| `duplicate key value violates unique constraint` | Should not happen: the script truncates and resets sequences. If it does, send the table name. |
 | `unrecognized configuration parameter` | Very old client; use the `psql` bundled with PostgreSQL 13+. |
 | `permission denied for table ...` | The DB user is not the owner; use the same role the app uses. |
 
