@@ -17,9 +17,9 @@ services:
       - key: DATABASE_URL
         value: "postgresql://neondb_owner:npg_axlUtny2qS8Q@ep-raspy-union-a155vbe7-pooler.ap-southeast-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require"
       - key: CORS_ALLOWED_ORIGINS
-        value: "https://schoolaot.vercel.app,https://mahaad-aot.vercel.app,https://mahaad.shuvecchagroup.com"
+        value: "https://schoolaot.vercel.app,https://mahaad-aot.vercel.app,https://mahaad.shuvecchagroup.com,http://mahad.apparelbd.com,https://mahad.apparelbd.com"
       - key: CSRF_TRUSTED_ORIGINS
-        value: "https://schoolaot.vercel.app,https://mahaad-aot.vercel.app,https://mahaad.shuvecchagroup.com"
+        value: "https://schoolaot.vercel.app,https://mahaad-aot.vercel.app,https://mahaad.shuvecchagroup.com,http://mahad.apparelbd.com,https://mahad.apparelbd.com"
       - key: JWT_ACCESS_MINUTES
         value: "60"
       - key: JWT_REFRESH_DAYS
