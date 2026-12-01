@@ -7,4 +7,11 @@ db.sqlite3
 .venv/
 venv/
 staticfiles/
-media/
+
+# local build/export artefacts
+school_backend.zip
+*.zip
+
+# throwaway tool output (contains real rows + the local→prod id map)
+tools/_probe_out.json
+tools/_prod_map.json

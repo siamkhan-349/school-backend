@@ -2,18 +2,21 @@
 # Install with: pip install -r requirements.txt
 # Tested with Python 3.13 + PostgreSQL 14+
 
-Django==5.0.14
-djangorestframework==3.17.1
+Django==5.2.18
+djangorestframework==3.18.3
 djangorestframework-simplejwt==5.5.1
 django-cors-headers==4.9.0
-psycopg2-binary==2.9.10
+psycopg2-binary==2.9.13
 argon2-cffi==25.1.0
 cryptography==50.0.2
 
 # Production server (VPS or Render deploy runs gunicorn)
-gunicorn==23.0.0
+gunicorn==26.2.0
 dj-database-url==3.1.2
 whitenoise==6.12.0
 
 # S3-compatible media storage (Neon Object Storage; see core/object_storage.py)
+# botocore is imported directly by core/object_storage.py, so it is pinned to
+# the version boto3 requires instead of being resolved implicitly.
 boto3==1.43.123
+botocore==1.43.123
