@@ -14,7 +14,7 @@ psql -U postgres -c "CREATE DATABASE school_management;"
 pip install -r requirements.txt
 copy .env.example .env   # then fill DB_PASSWORD etc.
 
-# 3. Migrate + seed (16 school modules, active subscription, demo logins)
+# 3. Migrate + seed (18 school modules, active subscription, demo logins)
 python manage.py migrate
 python manage.py seed_school
 
@@ -22,7 +22,21 @@ python manage.py seed_school
 python manage.py runserver
 ```
 
-Demo logins (from seed): `superadmin/super123`, `admin/admin123`, `parent/parent123`.
+Demo logins (from seed): `superadmin/super123` (platform super admin),
+`admin/admin123` (this school's admin), `parent/parent123`. The two admins are
+separate accounts — `admin` never carries `is_superuser`/`is_staff`.
+
+Repairing an install seeded by an older version (missing module keys, no active
+subscription so module locks answer "No active subscription found", or `admin`
+still acting as the platform super admin):
+
+```bash
+python manage.py migrate
+python manage.py ensure_platform_setup            # add --reset-passwords to set the defaults
+```
+
+This only touches the module catalogue, the subscription and the two admin
+accounts — never classes, students or fee data.
 
 Frontend live switch (`school_frontend/.env`):
 

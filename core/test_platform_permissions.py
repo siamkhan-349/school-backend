@@ -91,6 +91,40 @@ class ModuleEntitlementGateTests(PlatformPermissionTestBase):
         self.subscription.refresh_from_db()
         self.assertIn("payment", self.subscription.enabled_modules)
 
+    def test_the_first_lock_creates_a_missing_subscription(self):
+        # Older installs were seeded without a Subscription row. The read path
+        # fails open, but the write used to answer "No active subscription
+        # found" forever — a module could never be locked or unlocked.
+        Subscription.objects.all().delete()
+        response = self.as_user(self.superadmin).put(
+            "/coaching/modules", {"enabledModules": ["core", "payment"]}, format="json"
+        )
+        self.assertEqual(response.status_code, 200)
+        sub = Subscription.objects.filter(status=Subscription.Status.ACTIVE).first()
+        self.assertIsNotNone(sub)
+        self.assertEqual(sorted(sub.enabled_modules), ["core", "payment"])
+
+    def test_a_key_missing_from_the_catalogue_is_named_not_dropped(self):
+        # A key the frontend knows but this database never seeded used to be
+        # filtered out silently, so the toggle looked like it did nothing.
+        Module.objects.filter(key="website").delete()
+        response = self.as_user(self.superadmin).put(
+            "/coaching/modules",
+            {"enabledModules": ["core", "payment", "website"]},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("website", response.json()["message"])
+        self.subscription.refresh_from_db()
+        self.assertNotIn("website", self.subscription.enabled_modules)
+
+    def test_a_read_back_without_a_list_still_answers(self):
+        response = self.as_user(self.superadmin).put(
+            "/coaching/modules", {}, format="json"
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("enabledModules", response.json()["data"])
+
 
 class ChangePasswordScopeTests(PlatformPermissionTestBase):
     """The account being changed comes from the session, not from the body."""

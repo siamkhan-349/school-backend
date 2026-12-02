@@ -541,21 +541,65 @@ class SubscriptionModulesView(EnvelopeMixin, APIView):
         return ok(self._data(enabled), message="Module entitlement retrieved")
 
     def put(self, request):
-        sub = active_subscription()
-        if not sub:
+        requested = request.data.get("enabledModules")
+        if not isinstance(requested, list):
+            # Nothing to write: answer the same resolved view the GET does
+            # instead of failing a read-back with a 400.
+            return ok(
+                self._data(resolve_enabled_modules(enabled_module_keys())),
+                message="Module entitlement retrieved",
+            )
+
+        valid_keys = set(all_module_keys())
+        if not valid_keys:
+            # No catalog means migrations/seed never ran. Accepting the write
+            # would filter every key out and silently "suspend" the institute;
+            # refuse it with something the operator can act on instead.
             return Response(
-                {"success": False, "message": "No active subscription found", "errors": {}},
+                {
+                    "success": False,
+                    "message": (
+                        "The module catalogue is empty. Run migrations (or "
+                        "seed_school) on the server first."
+                    ),
+                    "errors": {},
+                },
                 status=http_status.HTTP_400_BAD_REQUEST,
             )
-        requested = request.data.get("enabledModules")
-        valid_keys = set(all_module_keys())
-        if isinstance(requested, list):
-            filtered = [str(k) for k in requested if str(k) in valid_keys]
-            enabled = resolve_enabled_modules(list(dict.fromkeys(filtered)))
+
+        keys = [str(k) for k in requested]
+        unknown = sorted({k for k in keys if k not in valid_keys})
+        if unknown:
+            # A key the frontend knows but this database does not is almost
+            # always a missed migration. Dropping it silently was why a toggle
+            # could look like it "did nothing"; name it instead.
+            return Response(
+                {
+                    "success": False,
+                    "message": (
+                        "Unknown module key(s): "
+                        + ", ".join(unknown)
+                        + ". Run migrations on the server first."
+                    ),
+                    "errors": {"enabledModules": unknown},
+                },
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        enabled = resolve_enabled_modules(list(dict.fromkeys(keys)))
+        sub = active_subscription()
+        if sub is None:
+            # Older installs were seeded without a Subscription row: the read
+            # fails open (every catalog key counts as enabled), but there was
+            # nothing to write a lock into, so every toggle answered "No active
+            # subscription found". Create the row on the first edit, seeded
+            # with the state the caller sent.
+            Subscription.objects.create(
+                status=Subscription.Status.ACTIVE, enabled_modules=enabled
+            )
+        else:
             sub.enabled_modules = enabled
             sub.save()
-        else:
-            enabled = resolve_enabled_modules(sub.enabled_modules)
         return ok(self._data(enabled), message="Module entitlements updated")
 
 

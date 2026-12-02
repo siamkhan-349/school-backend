@@ -3,15 +3,17 @@
     python manage.py seed_demo_accounts            # create what is missing
     python manage.py seed_demo_accounts --reset    # also reset their passwords
 
-Every account is idempotent by username: an existing row is left alone (its
-password, role and links stay as they are) unless ``--reset`` is passed. The
-monitor ("Live Display") login is the reason this lives in a command: the
-public API deliberately refuses to create monitor accounts, so the only way to
-add one is on the server.
+Every account is idempotent by username. Role, status and the super-admin
+flags are always repaired to the values below, because an install seeded by an
+older version shipped ``admin`` as the platform super admin. Passwords are left
+alone unless ``--reset`` is given. The monitor ("Live Display") login is the
+reason this lives in a command: the public API deliberately refuses to create
+monitor accounts, so the only way to add one is on the server.
 
-Run it on the box that owns the database (Render Shell / the VPS):
+The institute admin and the platform super admin are separate accounts:
 
-    admin       / admin123      superadmin (skipped when the username is taken)
+    superadmin  / super123      superadmin (platform: every school, modules)
+    admin       / admin123      admin      (this school only)
     accountant  / account123    accountant
     teacher     / teacher123    teacher, linked to the "Demo Teacher" record
     parent      / parent123     parent, linked to the first student
@@ -23,7 +25,8 @@ from django.core.management.base import BaseCommand
 from accounts.models import User
 
 DEMO = [
-    ("admin", "admin123", "Admin", User.Role.SUPERADMIN),
+    ("superadmin", "super123", "Super Admin", User.Role.SUPERADMIN),
+    ("admin", "admin123", "Admin", User.Role.ADMIN),
     ("accountant", "account123", "Accountant", User.Role.ACCOUNTANT),
     ("teacher", "teacher123", "Teacher / Staff", User.Role.TEACHER),
     ("parent", "parent123", "Parent", User.Role.PARENT),
@@ -43,28 +46,42 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         for username, password, name, role in DEMO:
+            is_super = role == User.Role.SUPERADMIN
             user = User.objects.filter(username__iexact=username).first()
-            if user is None:
-                user = User.objects.create(
-                    username=username,
-                    name=name,
-                    role=role,
-                    status=User.Status.ACTIVE,
-                )
+            created = user is None
+            if created:
+                user = User(username=username)
+
+            # Always repair role and flags: an `admin` promoted to superadmin by
+            # an older seed must be demoted, and the separate superadmin must
+            # carry the platform flags. is_staff also gates Django-admin access,
+            # so it stays false for every non-super account.
+            role_changed = user.role != role
+            user.username = user.username or username
+            user.name = name
+            user.role = role
+            user.status = User.Status.ACTIVE
+            user.is_active = True
+            user.is_staff = is_super
+            user.is_superuser = is_super
+
+            if created or options["reset"]:
                 user.set_password(password)
-                user.save()
+
+            user.save()
+
+            if created:
                 self.stdout.write(f"created  {username:11} {role:10} {password}")
-                continue
-
-            if not options["reset"]:
+            elif options["reset"]:
+                self.stdout.write(f"reset    {username:11} {role:10} {password}")
+            elif role_changed:
                 self.stdout.write(
-                    f"kept     {username:11} {user.role:10} (use --reset to change the password)"
+                    f"repaired {username:11} {role:10} (role was changed; password kept)"
                 )
-                continue
-
-            user.set_password(password)
-            user.save(update_fields=["password"])
-            self.stdout.write(f"reset    {username:11} {user.role:10} {password}")
+            else:
+                self.stdout.write(
+                    f"kept     {username:11} {role:10} (use --reset to change the password)"
+                )
 
         self._link_demo_profiles()
 

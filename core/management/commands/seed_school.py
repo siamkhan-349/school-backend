@@ -8,27 +8,8 @@ Idempotent — safe to re-run. Never touches academic/finance data.
 
 from django.core.management.base import BaseCommand
 
-
-MODULES = [
-    ("core", "Core", "Platform shell, students, academic setup & SMS", "admin", True),
-    ("attendance", "Attendance", "Student attendance", "academic", False),
-    ("routine", "Routine", "Weekly class timetable", "academic", False),
-    ("exam_result", "Exam & Result", "Exams, marks, merit, report cards", "academic", False),
-    ("staff", "Teachers & Staff", "Teacher, staff & employee records", "academic", False),
-    ("payment", "Fees & Payments", "Fee collection, dues, receipts", "finance", False),
-    ("payroll", "Payroll", "Staff attendance, salary sheets, leave approval", "finance", False),
-    ("accounts", "Accounts & Ledger", "School fund income & expense ledger", "finance", False),
-    ("notice", "Notice & Events", "News, events, notices", "communication", False),
-    ("teacher", "Teacher Panel", "Teacher logins — schedule, salary & marks", "admin", False),
-    ("accountant", "Accountant Panel", "Finance-staff logins — scoped admin panel", "admin", False),
-    ("monitor", "Monitor Panel", "Live display logins — card-tap screen", "admin", False),
-    ("parent", "Parent Portal", "Guardian + student panels", "admin", False),
-    ("reports", "Reports", "Analytics — dues, pass rate, income vs expense", "admin", False),
-    ("users", "Users", "Login management — create & manage accounts", "admin", False),
-    ("settings", "Settings", "School profile, holidays & preferences", "admin", False),
-    ("website", "Website", "Public school website — pages, themes & contact", "communication", False),
-    ("online_apply", "Online Apply", "Apply Online — public admission applications & office review", "admin", False),
-]
+from core.module_catalog import MODULE_CATALOG as MODULES
+from core.module_catalog import MODULE_KEYS
 
 
 class Command(BaseCommand):
@@ -52,14 +33,19 @@ class Command(BaseCommand):
                     "status": "active",
                 },
             )
-        keys = [key for key, *_ in MODULES]
+        keys = list(MODULE_KEYS)
 
-        sub = Subscription.objects.filter(status="active").first()
-        if sub is None:
-            sub = Subscription.objects.create(status="active", enabled_modules=keys)
-        else:
-            sub.enabled_modules = sorted(set(sub.enabled_modules or []) | set(keys))
-            sub.save()
+        if Subscription.objects.filter(status="active").first() is None:
+            # No subscription yet: the read path already fails open (every
+            # catalog key counts as enabled), so store that same state as the
+            # starting entitlement list. From here the super admin's locks can
+            # actually be written.
+            Subscription.objects.create(status="active", enabled_modules=keys)
+        # An existing subscription is deliberately left alone. Re-unioning the
+        # whole catalog here used to switch locked modules back on every time
+        # this command ran on a live box — the super admin's locks would not
+        # survive a re-seed/deploy. New catalog keys are add-ons the super
+        # admin enables from the Modules page.
 
         SystemConfig.objects.update_or_create(
             pk=1,
@@ -129,9 +115,12 @@ class Command(BaseCommand):
             user.role = role
             user.status = "active"
             user.is_active = True
-            if is_super:
-                user.is_staff = True
-                user.is_superuser = True
+            # Set both directions: an install where `admin` used to be the
+            # platform super admin must lose the flags, not just fail to gain
+            # them. is_staff also decides Django-admin access, so only the one
+            # super admin keeps it.
+            user.is_staff = bool(is_super)
+            user.is_superuser = bool(is_super)
             user.save()
 
         self.stdout.write(self.style.SUCCESS(
