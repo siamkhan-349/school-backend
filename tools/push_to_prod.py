@@ -518,6 +518,8 @@ def stage_teachers(api, state, ctx):
         if row.name in by_name:
             mapping[row.public_id] = by_name[row.name]
             continue
+        extra = row.extra if isinstance(row.extra, dict) else {}
+        payroll = extra.get("payroll") if isinstance(extra.get("payroll"), dict) else {}
         payload = {
             "name": row.name,
             "phone": row.phone,
@@ -525,17 +527,19 @@ def stage_teachers(api, state, ctx):
             "kind": row.kind,
             "cardId": row.card_id,
             "joiningDate": iso(row.joining_date) or None,
-            "salaryType": row.salary_type,
+            "salaryType": payroll.get("salaryType") or "fixed",
             "basicSalary": flt(row.basic_salary),
             "extraAllowance": flt(row.extra_allowance),
-            "overtimeRate": flt(row.overtime_rate),
-            "pfPercent": flt(row.pf_percent),
-            "loanDeduction": flt(row.loan_deduction),
+            "overtimeRate": flt(payroll.get("overtimeRate")),
+            "pfPercent": flt(payroll.get("pfPercent")),
+            "loanDeduction": flt(payroll.get("loanDeduction")),
             "workingDays": row.working_days,
             "perDaySalary": flt(row.per_day_salary),
             "status": row.status,
             "baseTime": hhmm(row.base_time),
             "endTime": hhmm(row.end_time),
+            "profile": row.profile if isinstance(row.profile, dict) else {},
+            "extra": extra,
         }
         if row.pay_type and salary_types.get(row.pay_type.public_id):
             payload["payTypeId"] = salary_types[row.pay_type.public_id]

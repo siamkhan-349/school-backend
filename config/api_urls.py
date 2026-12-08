@@ -116,11 +116,17 @@ urlpatterns = [
     # Teachers / staff / employees / leaves
     path("teachers", TeacherViewSet.as_view({"get": "list", "post": "create"}), name="teachers-list"),
     path("teachers/me", TeacherViewSet.as_view({"get": "me"}), name="teachers-me"),
+    path("teachers/files", TeacherViewSet.as_view({"post": "files"}), name="teachers-files"),
     path("teachers/<str:public_id>", TeacherViewSet.as_view(teacher_detail), name="teachers-detail"),
     path(
         "teachers/<str:public_id>/photo",
         TeacherViewSet.as_view({"post": "photo", "delete": "photo"}),
         name="teachers-photo",
+    ),
+    path(
+        "teachers/<str:public_id>/document",
+        TeacherViewSet.as_view({"post": "document", "delete": "document"}),
+        name="teachers-document",
     ),
     path("teacher-subjects", TeacherSubjectViewSet.as_view({"get": "list", "post": "create"}), name="teacher-subjects-list"),
     path("teacher-subjects/<str:public_id>", TeacherSubjectViewSet.as_view({"delete": "destroy"}), name="teacher-subjects-detail"),

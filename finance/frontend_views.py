@@ -81,6 +81,8 @@ class PaymentFrontSerializer(serializers.Serializer):
     id = serializers.SerializerMethodField()
     studentId = serializers.SerializerMethodField()
     studentName = serializers.SerializerMethodField()
+    classId = serializers.SerializerMethodField()
+    classLabel = serializers.SerializerMethodField()
     feeType = serializers.CharField(source="fee_type")
     amount = serializers.SerializerMethodField()
     discount = serializers.SerializerMethodField()
@@ -106,6 +108,14 @@ class PaymentFrontSerializer(serializers.Serializer):
 
     def get_studentName(self, obj):
         return obj.student.name
+
+    def get_classId(self, obj):
+        unit = getattr(obj.student, "unit", None)
+        return unit.public_id if unit else ""
+
+    def get_classLabel(self, obj):
+        unit = getattr(obj.student, "unit", None)
+        return unit.label if unit else ""
 
     def get_amount(self, obj):
         return float(obj.amount)
@@ -191,8 +201,97 @@ def apply_payment_filters(qs, params):
     return qs.order_by("-payment_date")
 
 
+def month_bounds(month_key):
+    """``YYYY-MM`` → (first day, first day of next month)."""
+    try:
+        year, month = (int(part) for part in month_key.split("-"))
+        if not 1 <= month <= 12:
+            return None
+    except (AttributeError, TypeError, ValueError):
+        return None
+    start = date(year, month, 1)
+    end = date(year + (month == 12), (month % 12) + 1, 1)
+    return start, end
+
+
+def months_outstanding(student, month_keys):
+    """One student's unpaid total across the selected ``YYYY-MM`` cycles.
+
+    Mirrors the collect screen: each receipt line is matched to a fee row by
+    (name, dueFor); an old receipt without dueFor falls onto the oldest unpaid
+    row with the same name (FIFO). Without this a month filter would list a
+    student who already paid that month but still owes an older admission fee.
+    """
+    month_keys = set(month_keys)
+    rows = []
+    for fee in student.fee_breakdown.all():
+        name = (fee.fee_name or fee.fee_type or "").strip()
+        if not name:
+            continue
+        rows.append(
+            {
+                "name": name,
+                "due_for": fee.due_for,
+                "charge": float(fee.amount or 0),
+                "paid": 0.0,
+                "id": fee.id or 0,
+            }
+        )
+    rows.sort(key=lambda r: (r["due_for"] or date.min, r["id"]))
+    by_key = {
+        f'{r["name"]}||{r["due_for"].isoformat() if r["due_for"] else ""}': r
+        for r in rows
+    }
+
+    def fifo(name):
+        candidates = [
+            r for r in rows if r["name"] == name and r["charge"] - r["paid"] > 0
+        ]
+        candidates.sort(key=lambda r: (r["due_for"] or date.min, r["id"]))
+        return candidates[0] if candidates else None
+
+    for payment in student.payments.all():
+        if payment.status not in (Payment.Status.PAID, Payment.Status.PARTIAL):
+            continue
+        lines = payment.breakdown or []
+        attributions = []
+        for line in lines:
+            name = (line.get("feeName") or line.get("feeType") or "").strip()
+            if not name:
+                continue
+            attributions.append(
+                (
+                    name,
+                    str(line.get("dueFor") or "")[:10],
+                    float(line.get("paid") or 0),
+                )
+            )
+        if not attributions:
+            attributions = [
+                ((payment.fee_type or "").strip(), "", float(payment.paid or 0))
+            ]
+        for name, due_for, paid in attributions:
+            if not name or paid <= 0:
+                continue
+            exact = by_key.get(f"{name}||{due_for}")
+            if exact is not None:
+                exact["paid"] += paid
+                continue
+            target = fifo(name)
+            if target is not None:
+                target["paid"] += paid
+
+    total = 0.0
+    for row in rows:
+        due_for = row["due_for"]
+        if not due_for or due_for.strftime("%Y-%m") not in month_keys:
+            continue
+        total += max(0.0, row["charge"] - row["paid"])
+    return round(total, 2)
+
+
 class PaymentViewSet(EnvelopeMixin, ModelViewSet):
-    queryset = Payment.objects.select_related("student", "payment_method")
+    queryset = Payment.objects.select_related("student", "student__unit", "payment_method")
     serializer_class = PaymentFrontSerializer
     lookup_field = "public_id"
     filter_backends = [OrderingFilter]
@@ -378,13 +477,45 @@ class PaymentViewSet(EnvelopeMixin, ModelViewSet):
     def dues(self, request):
         from students.frontend_views import StudentFrontSerializer
 
+        months_param = str(request.query_params.get("months") or "").strip()
+        single_month = str(request.query_params.get("month") or "").strip()
+        keys = (
+            [part.strip() for part in months_param.split(",") if part.strip()]
+            if months_param
+            else ([single_month] if single_month else [])
+        )
+        # `months=2026-10,2026-11`; `month=2026-10` stays accepted.
+        keys = list(dict.fromkeys(keys))
+        bounds = [month_bounds(key) for key in keys]
+        if keys and any(bound is None for bound in bounds):
+            return error("Invalid month. Use YYYY-MM.")
+
+        prefetch = ["studentsubjects__subject", "fee_breakdown__fee_item"]
+        if bounds:
+            prefetch.append("payments")
+
         rows = (
             Student.objects.select_related("unit", "section", "department", "guardian")
-            .prefetch_related("studentsubjects__subject", "fee_breakdown__fee_item")
+            .prefetch_related(*prefetch)
             .filter(due_amount__gt=0)
             .order_by("-due_amount")
         )
-        return ok(StudentFrontSerializer(rows, many=True).data, message="Dues fetched")
+        if bounds:
+            cycle_filter = Q()
+            for start, end in bounds:
+                cycle_filter |= Q(
+                    fee_breakdown__due_for__gte=start,
+                    fee_breakdown__due_for__lt=end,
+                )
+            rows = rows.filter(cycle_filter).distinct()
+
+        students = list(rows)
+        data = StudentFrontSerializer(students, many=True).data
+        if bounds:
+            for student, payload in zip(students, data):
+                payload["monthDue"] = months_outstanding(student, keys)
+            data = [row for row in data if (row.get("monthDue") or 0) > 0]
+        return ok(data, message="Dues fetched")
 
     def bulk(self, request, *args, **kwargs):
         rows = request.data.get("records") or []

@@ -91,6 +91,13 @@ def api_exception_handler(exc, context):
     elif isinstance(data, dict):
         if "detail" in data:
             detail = data["detail"]
+            # `serializer.ValidationError({"detail": "..."})` comes back as
+            # {"detail": ["..."]} (a list), so a plain isinstance(str) check
+            # would drop the real text and report "Request failed" — exactly
+            # what happened for login's "Invalid credentials." message.
+            if isinstance(detail, (list, tuple)):
+                first = detail[0] if detail else ""
+                detail = first
             message = detail if isinstance(detail, str) else "Request failed"
             errors = {k: v for k, v in data.items() if k != "detail"}
         else:

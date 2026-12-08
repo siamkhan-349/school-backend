@@ -36,9 +36,6 @@ class Teacher(TimeStampedModel, StatusModel, PublicIdModel):
     # Empty = no photo. Set only through the photo upload endpoint.
     photo = models.CharField(max_length=512, blank=True, default="")
     joining_date = models.DateField(null=True, blank=True)
-    salary_type = models.CharField(
-        max_length=20, choices=SalaryType.choices, default=SalaryType.FIXED
-    )
     basic_salary = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     # Payroll master: which salary-type row (Monthly/Daily/...) applies.
     # Managed from Settings like departments; null = fall back to Monthly.
@@ -52,12 +49,6 @@ class Teacher(TimeStampedModel, StatusModel, PublicIdModel):
     )
     # Monthly extra allowance (House rent + Medical + Transport combined).
     extra_allowance = models.DecimalField(max_digits=12, decimal_places=2, default=0)
-    # Extra-class / duty pay per hour.
-    overtime_rate = models.DecimalField(max_digits=12, decimal_places=2, default=0)
-    # Monthly deduction: provident fund % of basic, plus a
-    # fixed loan/advance cut (managed from payroll/accounting).
-    pf_percent = models.DecimalField(max_digits=5, decimal_places=2, default=0)
-    loan_deduction = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     # Absent-day rule: per-day cut = basic / working_days (default 30,
     # the old hardcoded divisor, now configurable per teacher).
     working_days = models.PositiveIntegerField(default=30)
@@ -65,6 +56,15 @@ class Teacher(TimeStampedModel, StatusModel, PublicIdModel):
     # Editable from the teacher add/edit page; payroll deduction
     # uses this value.
     per_day_salary = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    # Free-form personal profile (father/mother names, DOB, NID, addresses,
+    # emergency contact). Kept in JSONB so a school can carry the fields it
+    # needs without a schema change; writes are whitelisted and validated in
+    # TeacherDetailFrontSerializer.
+    profile = models.JSONField(default=dict, blank=True)
+    # Everything that is rarely queried: qualification/training/experience
+    # lists, document paths and per-school custom fields. Same whitelist rule
+    # as `profile`; see TeacherDetailFrontSerializer.validate_extra.
+    extra = models.JSONField(default=dict, blank=True)
     user = models.OneToOneField(
         settings.AUTH_USER_MODEL,
         on_delete=models.SET_NULL,

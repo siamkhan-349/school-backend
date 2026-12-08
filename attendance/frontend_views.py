@@ -9,6 +9,7 @@ from academics.models import Unit
 from accounts.models import User
 from core.api import EnvelopeMixin, as_datetime_iso, ok
 from core.permissions import ModuleGatePermission
+from core.photos import photo_url
 from core.school import alias_params, error
 from students.models import Student, student_pks
 from students.permissions import (
@@ -65,6 +66,10 @@ class StudentAttendanceFrontSerializer(serializers.Serializer):
     exitTime = serializers.TimeField(source="exit_time", format="%H:%M", required=False, allow_null=True)
     note = serializers.SerializerMethodField()
     lastAction = serializers.SerializerMethodField()
+    # Photo + gender so roster/report tables can show the same avatar as the
+    # students list instead of a bare name.
+    photoUrl = serializers.SerializerMethodField()
+    gender = serializers.SerializerMethodField()
     createdAt = serializers.SerializerMethodField()
     updatedAt = serializers.SerializerMethodField()
 
@@ -99,6 +104,12 @@ class StudentAttendanceFrontSerializer(serializers.Serializer):
 
     def get_note(self, obj):
         return ""
+
+    def get_photoUrl(self, obj):
+        return photo_url(getattr(obj.student, "photo", "") or "")
+
+    def get_gender(self, obj):
+        return getattr(obj.student, "gender", "") or ""
 
     def get_lastAction(self, obj):
         """The latest card state for this daily row: in -> out.
@@ -456,6 +467,8 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
             "name": student.name,
             "roll": student.roll,
             "classLabel": student.unit.label if student.unit else "",
+            "photoUrl": photo_url(getattr(student, "photo", "") or ""),
+            "gender": getattr(student, "gender", "") or "",
         }
         if not record.entry_time:
             record.entry_time = now_time
@@ -681,6 +694,8 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
                 "studentName": s.name,
                 "roll": s.roll,
                 "classLabel": s.unit.label if s.unit else "",
+                "photoUrl": photo_url(getattr(s, "photo", "") or ""),
+                "gender": getattr(s, "gender", "") or "",
                 "present": 0,
                 "late": 0,
                 "absent": 0,
@@ -698,6 +713,8 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
                     "studentName": row.student.name,
                     "roll": row.student.roll,
                     "classLabel": row.unit.label if row.unit else "",
+                    "photoUrl": photo_url(getattr(row.student, "photo", "") or ""),
+                    "gender": getattr(row.student, "gender", "") or "",
                     "present": 0,
                     "late": 0,
                     "absent": 0,
@@ -1018,6 +1035,8 @@ class StaffAttendanceViewSet(EnvelopeMixin, GenericViewSet):
             "name": teacher.name,
             "designation": teacher.designation,
             "kind": teacher.kind,
+            # So the live-attendance card can show the same photo as the list.
+            "photoUrl": photo_url(getattr(teacher, "photo", "") or ""),
         }
         if not record.entry_time:
             record.entry_time = now_time

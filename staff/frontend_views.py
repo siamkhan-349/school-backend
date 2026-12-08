@@ -13,7 +13,7 @@ from rest_framework.viewsets import ModelViewSet
 from accounts.models import User
 from core.api import EnvelopeMixin, EnvelopePagination, as_date_iso, as_datetime_iso, ok
 from core.permissions import ModuleGatePermission
-from core.photos import delete_photo, save_photo
+from core.photos import delete_photo, photo_url, save_document, save_photo
 from core.school import error
 from students.permissions import (
     IsAdminWriteOrReadOnly,
@@ -51,7 +51,6 @@ class TeacherFrontSerializer(serializers.Serializer):
     joiningDate = serializers.DateField(
         source="joining_date", required=False, allow_null=True
     )
-    salaryType = serializers.CharField(source="salary_type", required=False, default="fixed")
     basicSalary = serializers.DecimalField(
         source="basic_salary", max_digits=12, decimal_places=2,
         required=False, default=0,
@@ -61,18 +60,6 @@ class TeacherFrontSerializer(serializers.Serializer):
     payType = serializers.SerializerMethodField()
     extraAllowance = serializers.DecimalField(
         source="extra_allowance", max_digits=12, decimal_places=2,
-        required=False, default=0,
-    )
-    overtimeRate = serializers.DecimalField(
-        source="overtime_rate", max_digits=12, decimal_places=2,
-        required=False, default=0,
-    )
-    pfPercent = serializers.DecimalField(
-        source="pf_percent", max_digits=5, decimal_places=2,
-        required=False, default=0,
-    )
-    loanDeduction = serializers.DecimalField(
-        source="loan_deduction", max_digits=12, decimal_places=2,
         required=False, default=0,
     )
     workingDays = serializers.IntegerField(
@@ -197,6 +184,154 @@ class TeacherFrontSerializer(serializers.Serializer):
         return obj
 
 
+# --------------------------------------------------------------- teacher JSON
+# `Teacher.profile` and `Teacher.extra` are JSONB, so the database enforces no
+# shape. These whitelists are the single place that does: unknown keys are
+# dropped, text is trimmed, and dates/choices are validated.
+_PROFILE_BLOOD_GROUPS = {"A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"}
+_MARITAL_STATUSES = {"single", "married", "divorced", "widowed", "other"}
+_DOCUMENT_CATEGORIES = {
+    "academic_certificate",
+    "transcript",
+    "training_certificate",
+    "experience_certificate",
+    "cv",
+    "application",
+    "appointment_letter",
+    "policy_acknowledgement",
+    "job_description",
+    "confirmation_letter",
+    "promotion_letter",
+    "transfer_letter",
+    "department_change",
+    "designation_change",
+    "other",
+}
+
+
+def _clean_text(value, limit=255):
+    if value is None:
+        return ""
+    return str(value).strip()[:limit]
+
+
+def _clean_number(value):
+    try:
+        return round(float(value or 0), 2)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _clean_iso_date(value):
+    text = _clean_text(value, 10)
+    if not text:
+        return ""
+    try:
+        datetime.strptime(text, "%Y-%m-%d")
+    except ValueError:
+        raise serializers.ValidationError("Expected a YYYY-MM-DD date.")
+    return text
+
+
+def _clean_object_list(value, keys, limit=100):
+    """Whitelist the keys of a list of objects (qualification rows, etc.)."""
+    if value in (None, ""):
+        return []
+    if not isinstance(value, list):
+        raise serializers.ValidationError("Expected a list.")
+    cleaned = []
+    for item in value[:limit]:
+        if not isinstance(item, dict):
+            continue
+        row = {key: _clean_text(item.get(key), 500) for key in keys}
+        if any(row.values()):
+            cleaned.append(row)
+    return cleaned
+
+
+class TeacherDetailFrontSerializer(TeacherFrontSerializer):
+    """List/write shape plus the `profile` and `extra` JSON bags.
+
+    The list endpoint keeps the lighter parent serializer: personal details,
+    NID and document paths are only sent on retrieve / create / update / me.
+    """
+
+    profile = serializers.JSONField(required=False)
+    extra = serializers.JSONField(required=False)
+
+    def validate_profile(self, value):
+        if value in (None, ""):
+            return {}
+        if not isinstance(value, dict):
+            raise serializers.ValidationError("profile must be an object.")
+        emergency = value.get("emergency") or {}
+        if not isinstance(emergency, dict):
+            emergency = {}
+        blood_group = _clean_text(value.get("bloodGroup"), 5).upper()
+        if blood_group and blood_group not in _PROFILE_BLOOD_GROUPS:
+            raise serializers.ValidationError("Invalid blood group.")
+        marital_status = _clean_text(value.get("maritalStatus"), 20).lower()
+        if marital_status and marital_status not in _MARITAL_STATUSES:
+            raise serializers.ValidationError("Invalid marital status.")
+        return {
+            "fatherName": _clean_text(value.get("fatherName")),
+            "motherName": _clean_text(value.get("motherName")),
+            "dateOfBirth": _clean_iso_date(value.get("dateOfBirth")),
+            "nationalId": _clean_text(value.get("nationalId"), 32),
+            "bloodGroup": blood_group,
+            "maritalStatus": marital_status,
+            "presentAddress": _clean_text(value.get("presentAddress"), 1000),
+            "permanentAddress": _clean_text(value.get("permanentAddress"), 1000),
+            "emergency": {
+                "name": _clean_text(emergency.get("name")),
+                "relation": _clean_text(emergency.get("relation")),
+                "phone": _clean_text(emergency.get("phone"), 32),
+            },
+        }
+
+    def validate_extra(self, value):
+        if value in (None, ""):
+            return {}
+        if not isinstance(value, dict):
+            raise serializers.ValidationError("extra must be an object.")
+        payroll = value.get("payroll") or {}
+        if not isinstance(payroll, dict):
+            payroll = {}
+        salary_type = _clean_text(payroll.get("salaryType"), 20).lower()
+        if salary_type not in {choice[0] for choice in Teacher.SalaryType.choices}:
+            salary_type = "fixed"
+        custom = value.get("custom")
+        documents = _clean_object_list(
+            value.get("documents"), ("category", "title", "path", "date")
+        )
+        for doc in documents:
+            if doc["category"] not in _DOCUMENT_CATEGORIES:
+                doc["category"] = "other"
+            doc["date"] = _clean_iso_date(doc["date"]) if doc["date"] else ""
+        return {
+            "schemaVersion": 1,
+            "qualifications": _clean_object_list(
+                value.get("qualifications"),
+                ("level", "degree", "institution", "board", "year", "result", "document"),
+            ),
+            "trainings": _clean_object_list(
+                value.get("trainings"), ("title", "provider", "year", "document")
+            ),
+            "experiences": _clean_object_list(
+                value.get("experiences"),
+                ("organization", "designation", "from", "to", "document"),
+            ),
+            "documents": documents,
+            "payroll": {
+                "salaryType": salary_type,
+                "overtimeRate": _clean_number(payroll.get("overtimeRate")),
+                "pfPercent": _clean_number(payroll.get("pfPercent")),
+                "loanDeduction": _clean_number(payroll.get("loanDeduction")),
+            },
+            "custom": custom if isinstance(custom, dict) else {},
+        }
+
+
 class EmployeeFrontSerializer(serializers.Serializer):
     id = serializers.SerializerMethodField()
     name = serializers.CharField(max_length=255)
@@ -268,12 +403,19 @@ class TeacherViewSet(EnvelopeMixin, ModelViewSet):
     pagination_class = EnvelopePagination
     lookup_field = "public_id"
 
+    def get_serializer_class(self):
+        # The list stays light — no profile/NID/document paths in a paginated
+        # list. Every other action uses the detail shape.
+        if self.action == "list":
+            return TeacherFrontSerializer
+        return TeacherDetailFrontSerializer
+
     def get_permissions(self):
         # Teacher records are admin work; teachers themselves only read their
         # own profile (/teachers/me). The list/retrieve rows carry payroll
         # fields (basicSalary, allowances, deductions) and personal contacts,
         # so management accounts are the only readers.
-        if self.action in ("create", "update", "destroy", "photo"):
+        if self.action in ("create", "update", "destroy", "photo", "document", "files"):
             return [IsAdminWriteOrReadOnly(), ModuleGatePermission()]
         if self.action in ("list", "retrieve"):
             return [IsManagementRole(), ModuleGatePermission()]
@@ -301,7 +443,7 @@ class TeacherViewSet(EnvelopeMixin, ModelViewSet):
                 "No teacher/staff profile is linked to this login. Ask the admin to link one from Users.",
                 status=404,
             )
-        return ok(TeacherFrontSerializer(teacher).data, message="My profile")
+        return ok(TeacherDetailFrontSerializer(teacher).data, message="My profile")
 
     def get_queryset(self):
         return apply_teacher_filters(self.queryset.all(), self.request.query_params)
@@ -360,7 +502,7 @@ class TeacherViewSet(EnvelopeMixin, ModelViewSet):
             delete_photo(getattr(teacher, "photo", "") or "")
             teacher.photo = ""
             teacher.save(update_fields=["photo"])
-            return ok(TeacherFrontSerializer(teacher).data, message="Photo removed")
+            return ok(TeacherDetailFrontSerializer(teacher).data, message="Photo removed")
         upload = request.FILES.get("photo")
         if not upload:
             return error("No photo file received. Send it as 'photo'.")
@@ -371,7 +513,92 @@ class TeacherViewSet(EnvelopeMixin, ModelViewSet):
         delete_photo(getattr(teacher, "photo", "") or "")
         teacher.photo = rel_path
         teacher.save(update_fields=["photo"])
-        return ok(TeacherFrontSerializer(teacher).data, message="Photo uploaded")
+        return ok(TeacherDetailFrontSerializer(teacher).data, message="Photo uploaded")
+
+    @action(
+        detail=False,
+        methods=["post"],
+        url_path="files",
+        parser_classes=[MultiPartParser, FormParser],
+    )
+    def files(self, request):
+        """Store one certificate / supporting file and return its path.
+
+        Used by the qualification / training / experience rows: the file is
+        uploaded first (even before the teacher exists on the add page), and
+        only the returned relative path is kept in ``extra``. Orphan files
+        from an abandoned form are harmless — media cleanup is a separate job.
+        """
+        upload = request.FILES.get("file")
+        if not upload:
+            return error("No file received. Send it as 'file'.")
+        try:
+            rel_path = save_document(upload, "teachers", "certificate")
+        except ValueError as exc:
+            return error(str(exc))
+        return ok(
+            {"path": rel_path, "url": photo_url(rel_path)},
+            message="File uploaded",
+            status=201,
+        )
+
+    @action(
+        detail=True,
+        methods=["post", "delete"],
+        url_path="document",
+        parser_classes=[MultiPartParser, FormParser],
+    )
+    def document(self, request, public_id=None):
+        """Upload / remove one teacher document, kept in ``extra.documents``.
+
+        POST multipart keys: ``document`` (file), ``category``, ``title``,
+        ``date``. DELETE takes ``?index=N``. The file itself lands in media
+        storage; the JSON only carries the relative path.
+        """
+        teacher = self.get_object()
+        extra = dict(teacher.extra or {})
+        documents = list(extra.get("documents") or [])
+
+        if request.method == "DELETE":
+            try:
+                index = int(request.query_params.get("index", "-1"))
+            except (TypeError, ValueError):
+                index = -1
+            if index < 0 or index >= len(documents):
+                return error("Document not found.")
+            delete_photo(documents[index].get("path", ""))
+            documents.pop(index)
+            extra["documents"] = documents
+            teacher.extra = extra
+            teacher.save(update_fields=["extra"])
+            return ok(TeacherDetailFrontSerializer(teacher).data, message="Document removed")
+
+        upload = request.FILES.get("document")
+        if not upload:
+            return error("No document file received. Send it as 'document'.")
+        category = _clean_text(request.data.get("category"), 40) or "other"
+        if category not in _DOCUMENT_CATEGORIES:
+            category = "other"
+        title = _clean_text(request.data.get("title"), 255) or upload.name
+        try:
+            date_text = _clean_iso_date(request.data.get("date"))
+        except serializers.ValidationError as exc:
+            return error(exc.detail[0])
+        try:
+            rel_path = save_document(upload, "teachers", teacher.name)
+        except ValueError as exc:
+            return error(str(exc))
+        documents.append(
+            {"category": category, "title": title, "path": rel_path, "date": date_text}
+        )
+        extra["documents"] = documents
+        teacher.extra = extra
+        teacher.save(update_fields=["extra"])
+        return ok(
+            TeacherDetailFrontSerializer(teacher).data,
+            message="Document uploaded",
+            status=201,
+        )
 
 
 class SalaryTypeFrontSerializer(serializers.Serializer):
@@ -618,6 +845,14 @@ class LeaveViewSet(EnvelopeMixin, ModelViewSet):
             qs = qs.filter(teacher__public_id=self.request.query_params["teacherId"])
         if self.request.query_params.get("status"):
             qs = qs.filter(status=self.request.query_params["status"])
+        search = str(self.request.query_params.get("search") or "").strip()
+        if search:
+            qs = qs.filter(
+                Q(teacher__name__icontains=search)
+                | Q(type__icontains=search)
+                | Q(reason__icontains=search)
+                | Q(note__icontains=search)
+            )
         return qs
 
     def create(self, request, *args, **kwargs):

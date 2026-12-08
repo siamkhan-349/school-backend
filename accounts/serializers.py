@@ -13,6 +13,11 @@ from .models import User
 class UserSerializer(serializers.ModelSerializer):
     """Safe, read-only profile serializer. Never exposes credentials."""
 
+    # The signed-in teacher/staff member's photo, so the top-right account
+    # menu and the profile page can show the same image as the admin list.
+    # Empty for roles with no linked staff record.
+    photoUrl = serializers.SerializerMethodField()
+
     class Meta:
         model = User
         fields = (
@@ -23,12 +28,24 @@ class UserSerializer(serializers.ModelSerializer):
             "role",
             "phone",
             "status",
+            "photoUrl",
             "table_page_size",
             "last_login",
             "created_at",
             "updated_at",
         )
         read_only_fields = fields
+
+    def get_photoUrl(self, obj):
+        from core.photos import photo_url
+        from staff.models import Teacher
+
+        photo = (
+            Teacher.objects.filter(user=obj)
+            .values_list("photo", flat=True)
+            .first()
+        )
+        return photo_url(photo or "")
 
 
 class TablePreferenceSerializer(serializers.ModelSerializer):

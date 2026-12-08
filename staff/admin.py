@@ -5,8 +5,8 @@ from .models import Employee, Leave, Teacher, TeacherSubject
 
 @admin.register(Teacher)
 class TeacherAdmin(admin.ModelAdmin):
-    list_display = ("name", "kind", "designation", "phone", "salary_type", "basic_salary", "status")
-    list_filter = ("kind", "status", "salary_type")
+    list_display = ("name", "kind", "designation", "phone", "basic_salary", "status")
+    list_filter = ("kind", "status")
     search_fields = ("name", "phone", "designation")
 
 

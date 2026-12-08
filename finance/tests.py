@@ -98,3 +98,112 @@ class PaymentListTests(TestCase):
 
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(response.data["data"]["items"], [])
+
+
+class DuesMonthFilterTests(TestCase):
+    """``/payments/dues?month=`` must ask "who still owes THIS cycle?".
+
+    A charge row alone is not enough: a student may have paid October and
+    still owe an old admission fee, and must not show up under October.
+    """
+
+    pay = PaymentListTests.pay
+
+    def setUp(self):
+        PaymentListTests.setUp(self)
+        from students.models import StudentFee
+        self.paid_october = Student.objects.create(
+            name="Mina", unit=self.asha.unit, section=self.asha.section, roll=11
+        )
+        self.owes_october = Student.objects.create(
+            name="Rita", unit=self.asha.unit, section=self.asha.section, roll=12
+        )
+        for student, months in (
+            (self.paid_october, (date(2026, 10, 1), date(2026, 11, 1))),
+            (self.owes_october, (date(2026, 10, 1),)),
+        ):
+            for due_for in months:
+                StudentFee.objects.create(
+                    student=student,
+                    fee_type="Monthly Fee",
+                    fee_name="Monthly Fee",
+                    amount=1000,
+                    due_for=due_for,
+                    source=StudentFee.Source.CYCLE,
+                )
+            student.total_amount = 2000
+            student.due_amount = 1000
+            student.save(update_fields=["total_amount", "due_amount"])
+
+        Payment.objects.create(
+            student=self.paid_october,
+            fee_type="Monthly Fee",
+            amount=1000,
+            paid=1000,
+            status=Payment.Status.PAID,
+            payment_date=date(2026, 10, 5),
+            receipt_number="RCP-M1",
+            breakdown=[
+                {
+                    "feeName": "Monthly Fee",
+                    "dueFor": "2026-10-01",
+                    "amount": 1000,
+                    "paid": 1000,
+                }
+            ],
+        )
+
+    def test_october_lists_only_the_student_who_has_not_paid_it(self):
+        response = self.client.get("/payments/dues", {"month": "2026-10"})
+
+        self.assertEqual(response.status_code, 200, response.data)
+        rows = response.data["data"]
+        self.assertEqual([row["name"] for row in rows], ["Rita"])
+        self.assertEqual(rows[0]["monthDue"], 1000)
+
+    def test_november_lists_the_student_who_paid_october_but_owes_november(self):
+        response = self.client.get("/payments/dues", {"month": "2026-11"})
+
+        self.assertEqual(response.status_code, 200, response.data)
+        rows = response.data["data"]
+        self.assertEqual([row["name"] for row in rows], ["Mina"])
+        self.assertEqual(rows[0]["monthDue"], 1000)
+
+    def test_without_a_month_both_balances_are_returned(self):
+        response = self.client.get("/payments/dues")
+
+        self.assertEqual(response.status_code, 200, response.data)
+        names = sorted(row["name"] for row in response.data["data"])
+        self.assertEqual(names, ["Mina", "Rita"])
+
+    def test_multiple_months_return_the_combined_unpaid_total(self):
+        response = self.client.get(
+            "/payments/dues", {"months": "2026-10,2026-11"}
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        rows = {row["name"]: row for row in response.data["data"]}
+        self.assertEqual(sorted(rows), ["Mina", "Rita"])
+        # Rita owes October only; Mina paid October and owes November.
+        self.assertEqual(rows["Rita"]["monthDue"], 1000)
+        self.assertEqual(rows["Mina"]["monthDue"], 1000)
+
+    def test_a_paid_cycle_inside_a_multi_month_selection_stays_paid(self):
+        response = self.client.get(
+            "/payments/dues", {"months": "2026-10,2026-11,2026-12"}
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        rows = {row["name"]: row for row in response.data["data"]}
+        self.assertEqual(rows["Mina"]["monthDue"], 1000)
+        self.assertEqual(rows["Rita"]["monthDue"], 1000)
+
+    def test_an_invalid_month_inside_the_list_is_a_clear_error(self):
+        response = self.client.get("/payments/dues", {"months": "2026-10,Nope"})
+
+        self.assertEqual(response.status_code, 400, response.data)
+
+    def test_an_invalid_month_is_a_clear_error(self):
+        response = self.client.get("/payments/dues", {"month": "October"})
+
+        self.assertEqual(response.status_code, 400, response.data)

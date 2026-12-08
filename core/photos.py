@@ -30,12 +30,17 @@ from core import object_storage
 ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 MAX_BYTES = 5 * 1024 * 1024
 PHOTO_KINDS = ("students", "teachers", "website", "gallery", "branding", "applications")
+ALLOWED_DOCUMENT_EXTENSIONS = {".pdf", ".jpg", ".jpeg", ".png", ".doc", ".docx"}
+MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
+DOCUMENT_KINDS = ("teachers",)
 _CONTENT_TYPES = {
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
     ".png": "image/png",
     ".webp": "image/webp",
     ".pdf": "application/pdf",
+    ".doc": "application/msword",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 }
 
 
@@ -75,6 +80,33 @@ def save_photo(uploaded_file, kind, display_name):
         object_storage.save(rel_path, uploaded_file.read(), content_type_for(ext))
         return rel_path
     folder = Path(settings.MEDIA_ROOT) / "photos" / kind
+    folder.mkdir(parents=True, exist_ok=True)
+    dest = folder / new_name
+    with dest.open("wb+") as out:
+        for chunk in uploaded_file.chunks():
+            out.write(chunk)
+    return rel_path
+
+
+def save_document(uploaded_file, kind, display_name):
+    """Validate, rename and store an uploaded document. Returns the path."""
+    if kind not in DOCUMENT_KINDS:
+        raise ValueError("Invalid document folder.")
+    filename = getattr(uploaded_file, "name", "") or ""
+    ext = Path(filename).suffix.lower()
+    if ext not in ALLOWED_DOCUMENT_EXTENSIONS:
+        raise ValueError("Document must be PDF, DOC, DOCX, JPG or PNG.")
+    if getattr(uploaded_file, "size", 0) and uploaded_file.size > MAX_DOCUMENT_BYTES:
+        raise ValueError("Document must be under 10MB.")
+    stamp = timezone.now().strftime("%Y%m%d-%H%M%S")
+    token = uuid.uuid4().hex[:8]
+    new_name = f"{slugify_name(display_name)}_{stamp}_{token}{ext}"
+    rel_path = f"documents/{kind}/{new_name}"
+    if object_storage.is_enabled():
+        uploaded_file.seek(0)
+        object_storage.save(rel_path, uploaded_file.read(), content_type_for(ext))
+        return rel_path
+    folder = Path(settings.MEDIA_ROOT) / "documents" / kind
     folder.mkdir(parents=True, exist_ok=True)
     dest = folder / new_name
     with dest.open("wb+") as out:

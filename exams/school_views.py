@@ -12,6 +12,7 @@ from rest_framework.viewsets import ModelViewSet
 from core.api import EnvelopeMixin, EnvelopePagination, as_date_iso, ok
 from core.models import SystemConfig
 from core.permissions import ModuleGatePermission
+from core.photos import photo_url
 from core.school import alias_params, error, grade_from_marks
 from staff.models import TeacherSubject
 from students.models import Student
@@ -507,6 +508,8 @@ class SchoolResultViewSet(EnvelopeMixin, ModelViewSet):
                     "studentId": str(s.pk),
                     "studentName": s.name,
                     "roll": s.roll,
+                    "photoUrl": photo_url(getattr(s, "photo", "") or ""),
+                    "gender": getattr(s, "gender", "") or "",
                     "subjects": [
                         {
                             "subjectId": str(sub.pk),
@@ -591,6 +594,8 @@ class SchoolResultViewSet(EnvelopeMixin, ModelViewSet):
             roster = roster.filter(department=exam.department)
         names = {s.pk: s.name for s in roster}
         rolls = {s.pk: s.roll for s in roster}
+        photos = {s.pk: photo_url(getattr(s, "photo", "") or "") for s in roster}
+        genders = {s.pk: getattr(s, "gender", "") or "" for s in roster}
         rows = []
         for sid, pack in by_student.items():
             sub_rows = []
@@ -618,6 +623,8 @@ class SchoolResultViewSet(EnvelopeMixin, ModelViewSet):
                 "studentId": str(sid),
                 "studentName": pack["name"] or names.get(sid, ""),
                 "roll": rolls.get(sid),
+                "photoUrl": photos.get(sid, ""),
+                "gender": genders.get(sid, ""),
                 "subjects": sub_rows,
                 "total": total,
                 "percentage": round((total / full_total) * 100, 2) if full_total else 0,

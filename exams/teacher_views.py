@@ -15,6 +15,7 @@ from rest_framework.viewsets import ModelViewSet
 
 from core.api import EnvelopeMixin, as_date_iso, ok
 from core.models import SystemConfig
+from core.photos import photo_url
 from core.school import alias_params, error
 from students.models import Student
 
@@ -271,6 +272,8 @@ class TeacherExamViewSet(EnvelopeMixin, ModelViewSet):
                 "studentId": str(s.pk),
                 "studentName": s.name,
                 "roll": s.roll,
+                "photoUrl": photo_url(getattr(s, "photo", "") or ""),
+                "gender": getattr(s, "gender", "") or "",
                 "marks": {
                     str(sub.pk): _mark_pack(marks_by_sub.get(sub.pk, {}).get(s.pk))
                     for sub in subs
