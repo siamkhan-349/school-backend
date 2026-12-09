@@ -29,7 +29,8 @@ class TeacherFrontSerializer(serializers.Serializer):
     id = serializers.SerializerMethodField()
     name = serializers.CharField(max_length=255)
     phone = serializers.CharField(required=False, allow_blank=True)
-    email = serializers.SerializerMethodField()
+    # Stored contact email; blank falls back to the linked login account.
+    email = serializers.EmailField(required=False, allow_blank=True, default="")
     address = serializers.SerializerMethodField()
     designation = serializers.CharField(required=False, allow_blank=True)
     kind = serializers.ChoiceField(
@@ -81,10 +82,6 @@ class TeacherFrontSerializer(serializers.Serializer):
 
     def get_id(self, obj):
         return obj.public_id
-
-    def get_email(self, obj):
-        employee = getattr(obj, "employee", None)
-        return employee.user.email if employee and employee.user else ""
 
     def get_address(self, obj):
         employee = getattr(obj, "employee", None)
@@ -148,6 +145,12 @@ class TeacherFrontSerializer(serializers.Serializer):
 
     def to_representation(self, instance):
         rep = super().to_representation(instance)
+        # A teacher without a typed contact email still shows the linked
+        # login account's email (the pre-existing behaviour).
+        if not rep.get("email"):
+            employee = getattr(instance, "employee", None)
+            if employee is not None and employee.user is not None:
+                rep["email"] = employee.user.email
         # Backward compat for old cached UIs.
         rep["houseRent"] = rep.get("extraAllowance", 0)
         rep["medicalAllowance"] = 0
@@ -205,6 +208,7 @@ _DOCUMENT_CATEGORIES = {
     "transfer_letter",
     "department_change",
     "designation_change",
+    "national_id",
     "other",
 }
 
@@ -424,7 +428,7 @@ def apply_teacher_filters(qs, params):
 
 
 class TeacherViewSet(EnvelopeMixin, ModelViewSet):
-    queryset = Teacher.objects.select_related("employee").order_by("name")
+    queryset = Teacher.objects.select_related("employee__user").order_by("name")
     serializer_class = TeacherFrontSerializer
     pagination_class = EnvelopePagination
     lookup_field = "public_id"

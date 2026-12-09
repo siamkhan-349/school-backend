@@ -16,6 +16,9 @@ class Teacher(TimeStampedModel, StatusModel, PublicIdModel):
 
     name = models.CharField(max_length=255, db_index=True)
     phone = models.CharField(max_length=20, blank=True)
+    # Contact email typed on the teacher form. Independent of the optional
+    # login account (Teacher.user); blank = fall back to the linked user email.
+    email = models.EmailField(blank=True, default="")
     designation = models.CharField(max_length=128, blank=True)
     # Physical ID-card / finger-reader ID (blank until issued).
     # The reader sends an ID either way, so fingers need no extra field.

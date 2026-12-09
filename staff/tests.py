@@ -146,6 +146,42 @@ class TeacherUploadTests(TestCase):
         self.assertFalse(response.data["success"])
         self.assertIn("could not save", response.data["message"])
 
+    def test_teacher_email_is_saved_and_returned(self):
+        response = self.client.patch(
+            f"/teachers/{self.teacher.public_id}",
+            {"email": "doc.holder@example.com"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.teacher.refresh_from_db()
+        self.assertEqual(self.teacher.email, "doc.holder@example.com")
+        self.assertEqual(response.data["data"]["email"], "doc.holder@example.com")
+
+    def test_national_id_document_category_is_kept(self):
+        with patch.dict(os.environ, {"MEDIA_STORAGE": "0"}):
+            response = self.client.patch(
+                f"/teachers/{self.teacher.public_id}",
+                {
+                    "extra": {
+                        "documents": [
+                            {
+                                "category": "national_id",
+                                "title": "National ID card",
+                                "path": "documents/teachers/nid.pdf",
+                                "date": "",
+                            }
+                        ]
+                    }
+                },
+                format="json",
+            )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        row = response.data["data"]["extra"]["documents"][0]
+        self.assertEqual(row["category"], "national_id")
+        self.assertEqual(row["url"], "/media/documents/teachers/nid.pdf")
+
     def test_photo_upload_storage_failure_is_503(self):
         upload = SimpleUploadedFile(
             "me.png",
