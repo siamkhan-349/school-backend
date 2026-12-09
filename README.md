@@ -109,4 +109,14 @@ Go-live checklist:
    - cPanel/Apache: `Alias /media/ /home/<user>/school_backend/media/` (or a
      symlink from `public_html/media`). Without this uploaded images 404.
 6. `MEDIA_ROOT` must be writable by the app user; uploads are magic-byte
-   checked (images ≤ 3 MB, PDF brochure ≤ 10 MB).
+   checked (images ≤ 3 MB, PDF brochure ≤ 10 MB). Uploads answering
+   **500** (documents, photos, website images) mean this folder is not
+   writable — check it as the app user, not your SSH user:
+
+   ```bash
+   sudo -u www-data python manage.py media_doctor
+   chown -R www-data:www-data school_backend/media   # then retry the upload
+   ```
+
+   Keep that `chown` in the deploy script: a `git pull` / rsync deploy brings
+   folders back owned by root. Run `media_doctor` after every deploy.

@@ -23,6 +23,17 @@ fall back to the classic ``MEDIA_ROOT`` disk pipeline: files in the backend
 import os
 from typing import Any
 
+
+class StorageUnavailable(RuntimeError):
+    """An upload could not be written to its media store (disk or bucket).
+
+    Validation problems stay ``ValueError`` (a 400 with the user's mistake in
+    the message); this one means the *server* cannot store a valid file. The
+    DRF exception handler turns it into a 503 envelope so the admin sees
+    "media storage is unavailable" instead of a blank "Server Error (500)".
+    """
+
+
 # Explicit opt-in gate: without this flag storage stays off no matter which
 # credentials are floating around in the environment.
 _ENABLED_ENV = "MEDIA_STORAGE"

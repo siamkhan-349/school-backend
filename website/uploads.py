@@ -17,8 +17,7 @@ from pathlib import Path
 from django.conf import settings
 from django.utils import timezone
 
-from core import object_storage
-from core.photos import content_type_for, slugify_name
+from core.photos import slugify_name, store_upload
 
 MARKS = {
     ".jpg": b"\xFF\xD8\xFF",
@@ -65,16 +64,8 @@ def save_image(uploaded_file, kind, display_name):
     token = uuid.uuid4().hex[:8]
     new_name = f"{slugify_name(display_name)}_{stamp}_{token}{ext}"
     rel_path = f"photos/{kind}/{new_name}"
-    if object_storage.is_enabled():
-        uploaded_file.seek(0)
-        object_storage.save(rel_path, uploaded_file.read(), content_type_for(ext))
-        return rel_path
     folder = Path(settings.MEDIA_ROOT) / "photos" / kind
-    folder.mkdir(parents=True, exist_ok=True)
-    dest = folder / new_name
-    with dest.open("wb+") as out:
-        for chunk in uploaded_file.chunks():
-            out.write(chunk)
+    store_upload(uploaded_file, rel_path, folder, new_name, ext)
     return rel_path
 
 
@@ -95,14 +86,6 @@ def save_brochure(uploaded_file, display_name):
     token = uuid.uuid4().hex[:8]
     new_name = f"{slugify_name(display_name)}_{stamp}_{token}.pdf"
     rel_path = f"files/website/{new_name}"
-    if object_storage.is_enabled():
-        uploaded_file.seek(0)
-        object_storage.save(rel_path, uploaded_file.read(), content_type_for(".pdf"))
-        return rel_path
     folder = Path(settings.MEDIA_ROOT) / "files" / "website"
-    folder.mkdir(parents=True, exist_ok=True)
-    dest = folder / new_name
-    with dest.open("wb+") as out:
-        for chunk in uploaded_file.chunks():
-            out.write(chunk)
+    store_upload(uploaded_file, rel_path, folder, new_name, ".pdf")
     return rel_path

@@ -259,6 +259,32 @@ class TeacherDetailFrontSerializer(TeacherFrontSerializer):
     profile = serializers.JSONField(required=False)
     extra = serializers.JSONField(required=False)
 
+    # (extra list, path key) pairs whose media link is resolved for the client.
+    # The URL is computed per response, never stored: switching disk ↔ bucket
+    # changes where /media points without rewriting every teacher row.
+    _MEDIA_ROWS = (
+        ("documents", "path"),
+        ("qualifications", "document"),
+        ("trainings", "document"),
+        ("experiences", "document"),
+    )
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        extra = data.get("extra")
+        if isinstance(extra, dict):
+            for list_key, path_key in self._MEDIA_ROWS:
+                rows = extra.get(list_key)
+                if not isinstance(rows, list):
+                    continue
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    path = row.get(path_key)
+                    if path:
+                        row["url"] = photo_url(path)
+        return data
+
     def validate_profile(self, value):
         if value in (None, ""):
             return {}

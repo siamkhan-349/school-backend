@@ -61,6 +61,34 @@ def slugify_name(name):
     return stem
 
 
+def store_upload(uploaded_file, rel_path, dest_folder, filename, ext):
+    """Put validated bytes in the active store (bucket or MEDIA_ROOT).
+
+    Raises ``StorageUnavailable`` when the *server* cannot write, so the API
+    answers 503 with an actionable message instead of an HTML 500.
+    """
+    if object_storage.is_enabled():
+        try:
+            uploaded_file.seek(0)
+            object_storage.save(rel_path, uploaded_file.read(), content_type_for(ext))
+        except Exception as exc:  # boto3 missing, bad creds, network, permission
+            raise object_storage.StorageUnavailable(
+                "The server could not save this file — object storage is "
+                "unavailable. Ask the administrator to check the AWS_* settings."
+            ) from exc
+        return
+    try:
+        dest_folder.mkdir(parents=True, exist_ok=True)
+        with (dest_folder / filename).open("wb+") as out:
+            for chunk in uploaded_file.chunks():
+                out.write(chunk)
+    except OSError as exc:
+        raise object_storage.StorageUnavailable(
+            "The server could not save this file — its media folder is not "
+            "writable. Ask the administrator to run `python manage.py media_doctor`."
+        ) from exc
+
+
 def save_photo(uploaded_file, kind, display_name):
     """Validate, rename and store an uploaded image. Returns the relative path."""
     if kind not in PHOTO_KINDS:
@@ -75,16 +103,8 @@ def save_photo(uploaded_file, kind, display_name):
     token = uuid.uuid4().hex[:8]
     new_name = f"{slugify_name(display_name)}_{stamp}_{token}{ext}"
     rel_path = f"photos/{kind}/{new_name}"
-    if object_storage.is_enabled():
-        uploaded_file.seek(0)
-        object_storage.save(rel_path, uploaded_file.read(), content_type_for(ext))
-        return rel_path
     folder = Path(settings.MEDIA_ROOT) / "photos" / kind
-    folder.mkdir(parents=True, exist_ok=True)
-    dest = folder / new_name
-    with dest.open("wb+") as out:
-        for chunk in uploaded_file.chunks():
-            out.write(chunk)
+    store_upload(uploaded_file, rel_path, folder, new_name, ext)
     return rel_path
 
 
@@ -102,16 +122,8 @@ def save_document(uploaded_file, kind, display_name):
     token = uuid.uuid4().hex[:8]
     new_name = f"{slugify_name(display_name)}_{stamp}_{token}{ext}"
     rel_path = f"documents/{kind}/{new_name}"
-    if object_storage.is_enabled():
-        uploaded_file.seek(0)
-        object_storage.save(rel_path, uploaded_file.read(), content_type_for(ext))
-        return rel_path
     folder = Path(settings.MEDIA_ROOT) / "documents" / kind
-    folder.mkdir(parents=True, exist_ok=True)
-    dest = folder / new_name
-    with dest.open("wb+") as out:
-        for chunk in uploaded_file.chunks():
-            out.write(chunk)
+    store_upload(uploaded_file, rel_path, folder, new_name, ext)
     return rel_path
 
 

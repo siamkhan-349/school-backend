@@ -12,9 +12,15 @@ Paginated collections use::
     }}
 """
 
+import logging
+
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
 from rest_framework.views import exception_handler
+
+from core.object_storage import StorageUnavailable
+
+logger = logging.getLogger(__name__)
 
 ENVELOPE_KEYS = ("success", "message", "data")
 
@@ -78,6 +84,18 @@ class RawResponseMixin:
 
 
 def api_exception_handler(exc, context):
+    if isinstance(exc, StorageUnavailable):
+        # A valid upload could not be written: disk permission, full disk,
+        # missing boto3 or bad bucket credentials. Log the real cause for the
+        # server operator and give the admin an actionable 503 envelope —
+        # a bare HTML 500 was impossible to diagnose from the browser.
+        cause = exc.__cause__ or exc
+        logger.error("Media storage write failed: %s", cause, exc_info=cause)
+        return Response(
+            {"success": False, "message": str(exc), "errors": {}},
+            status=503,
+        )
+
     response = exception_handler(exc, context)
     if response is None:
         return None
