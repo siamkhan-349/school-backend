@@ -99,6 +99,44 @@ class PaymentListTests(TestCase):
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(response.data["data"]["items"], [])
 
+    def test_receipt_breakdown_keeps_cycle_and_catalog_link(self):
+        """The collect page matches receipts to dues by (name, dueFor); the
+        API must not strip the cycle off each breakdown line."""
+        Payment.objects.create(
+            student=self.asha,
+            fee_type="Monthly Fee",
+            amount=1000,
+            paid=1000,
+            status=Payment.Status.PAID,
+            payment_date=date(2026, 10, 5),
+            receipt_number="RCP-3",
+            breakdown=[
+                {
+                    "feeType": "Monthly Fee",
+                    "dueFor": "2026-10-01",
+                    "feeItemId": "fee_abc",
+                    "amount": 1000,
+                    "paid": 1000,
+                }
+            ],
+        )
+        response = self.client.get("/payments", {"studentId": str(self.asha.pk)})
+
+        self.assertEqual(response.status_code, 200, response.data)
+        row = next(r for r in response.data["data"]["items"] if r["receiptNumber"] == "RCP-3")
+        self.assertEqual(
+            row["breakdown"],
+            [
+                {
+                    "feeType": "Monthly Fee",
+                    "dueFor": "2026-10-01",
+                    "feeItemId": "fee_abc",
+                    "amount": 1000.0,
+                    "paid": 1000.0,
+                }
+            ],
+        )
+
 
 class DuesMonthFilterTests(TestCase):
     """``/payments/dues?month=`` must ask "who still owes THIS cycle?".

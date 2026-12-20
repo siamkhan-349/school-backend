@@ -709,7 +709,7 @@ class StudentFrontSerializer(serializers.Serializer):
         if getattr(self, "instance", None) is not None:
             qs = qs.exclude(pk=self.instance.pk)
         if qs.exists():
-            raise serializers.ValidationError("This card ID is already assigned.")
+            raise serializers.ValidationError("This attendance ID is already assigned.")
         return text
 
     def validate_dateOfBirth(self, value):

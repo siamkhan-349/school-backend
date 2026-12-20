@@ -144,17 +144,29 @@ class PaymentFrontSerializer(serializers.Serializer):
         for row in rows:
             if not isinstance(row, dict):
                 continue
+            # New rows store the display label in feeType; old rows may carry
+            # only feeName — both name the same head.
+            fee_type = str(row.get("feeName") or row.get("feeType") or "").strip()
+            if not fee_type:
+                continue
             try:
-                clean.append(
-                    {
-                        "feeType": str(row.get("feeType") or ""),
-                        "amount": float(row.get("amount") or 0),
-                        "paid": float(row.get("paid") or 0),
-                    }
-                )
+                line = {
+                    "feeType": fee_type,
+                    "amount": float(row.get("amount") or 0),
+                    "paid": float(row.get("paid") or 0),
+                }
             except (TypeError, ValueError):
                 continue
-        return [r for r in clean if r["feeType"]]
+            # The cycle a recurring line paid for (and its catalog item) must
+            # survive serialization: the collect page matches receipts to
+            # dues by (name, dueFor) and falls back to FIFO without it.
+            due_for = str(row.get("dueFor") or "").strip()
+            if due_for:
+                line["dueFor"] = due_for[:10]
+            if row.get("feeItemId"):
+                line["feeItemId"] = str(row["feeItemId"])
+            clean.append(line)
+        return clean
 
     def get_collectorEmail(self, obj):
         return ""
@@ -341,9 +353,9 @@ class PaymentViewSet(EnvelopeMixin, ModelViewSet):
             amount = float(payload.get("amount") or 0)
             discount = float(payload.get("discount") or 0)
             paid = float(payload.get("paid") or 0)
-            fee_type = str(
-                payload.get("feeName") or payload.get("feeType") or "Monthly"
-            ).strip() or "Monthly"
+            fee_type = str(payload.get("feeName") or payload.get("feeType") or "").strip()
+            if not fee_type:
+                raise ValueError("Fee name is required")
         payment_date = str(payload.get("paymentDate") or local_today().isoformat())
         computed = compute_payment(amount, discount, paid, payment_date)
         receipt = "" if skip_receipt else next_receipt_number(payment_date)
@@ -531,10 +543,13 @@ class PaymentViewSet(EnvelopeMixin, ModelViewSet):
                 if not student:
                     raise ValueError("Student not found")
                 payment_date = str(row.get("paymentDate") or "") or local_today().isoformat()
+                fee_name = str(row.get("feeName") or row.get("feeType") or "").strip()
+                if not fee_name:
+                    raise ValueError("Fee name is required")
                 payment = self._create_with_receipt_retry(
                     {
                         "studentId": student_id,
-                        "feeType": row.get("feeName") or row.get("feeType") or "Monthly",
+                        "feeType": fee_name,
                         "amount": row.get("amount"),
                         "discount": row.get("discount"),
                         "paid": row.get("paid"),
