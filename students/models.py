@@ -1,3 +1,5 @@
+import datetime
+
 from django.db import models
 
 from core.models import StatusModel, TimeStampedModel, PublicIdModel
@@ -59,13 +61,19 @@ class Student(TimeStampedModel, StatusModel):
     gender = models.CharField(
         max_length=10, choices=Gender.choices, default=Gender.MALE
     )
-    date_of_birth = models.DateField(null=True, blank=True)
-    blood_group = models.CharField(
-        max_length=5, choices=BloodGroup.choices, blank=True, default=""
-    )
+    # Personal profile (DOB, blood group, nationality, shared present/permanent
+    # address, father/mother/guardian details and the primary phone slot). Kept
+    # in JSONB like Teacher.profile so a school can carry the fields it needs
+    # without a schema change; writes are whitelisted and validated in
+    # StudentDetailFrontSerializer.validate_profile.
+    profile = models.JSONField(default=dict, blank=True)
+    # Rarely queried paperwork: previous institute, academic records and
+    # document paths (transfer certificate, transcripts, ...). Same JSONB
+    # contract as Teacher.extra; see StudentDetailFrontSerializer.validate_extra.
+    extra = models.JSONField(default=dict, blank=True)
     # Contact for a student is the guardian's: a school has no student panel,
-    # so Guardian.phone / phone2 are the numbers SMS and calls use.
-    address = models.TextField(blank=True)
+    # so Guardian.phone (the selected primary contact) is the number SMS and
+    # calls use.
     roll = models.PositiveIntegerField(null=True, blank=True)
     unit = models.ForeignKey(
         "academics.Unit",
@@ -89,7 +97,6 @@ class Student(TimeStampedModel, StatusModel):
         related_name="students",
         db_index=True,
     )
-    institute_name = models.CharField(max_length=255, blank=True)
     admission_date = models.DateField(null=True, blank=True)
     subjects = models.ManyToManyField(
         "academics.Subject", through="StudentSubject", related_name="students"
@@ -112,6 +119,45 @@ class Student(TimeStampedModel, StatusModel):
 
     def __str__(self):
         return f"Student #{self.pk} — {self.name}"
+
+    # ---- read-only compatibility shims for the moved JSON fields ---------
+    # Old code (tools, seeds, reports) still reads these attributes; the data
+    # now lives in `profile` / `extra`, so the getters keep working without
+    # columns. New writes go through the serializer's profile/extra bags.
+
+    def _profile_value(self, *path):
+        node = self.profile if isinstance(self.profile, dict) else {}
+        for key in path:
+            if not isinstance(node, dict):
+                return ""
+            node = node.get(key)
+        return node if node is not None else ""
+
+    @property
+    def date_of_birth(self):
+        text = str(self._profile_value("dateOfBirth") or "").strip()
+        if not text:
+            return None
+        try:
+            return datetime.date.fromisoformat(text[:10])
+        except ValueError:
+            return None
+
+    @property
+    def blood_group(self):
+        return str(self._profile_value("bloodGroup") or "")
+
+    @property
+    def address(self):
+        return str(self._profile_value("presentAddress") or "")
+
+    @property
+    def institute_name(self):
+        node = self.extra if isinstance(self.extra, dict) else {}
+        prev = node.get("previousInstitute")
+        if not isinstance(prev, dict):
+            return ""
+        return str(prev.get("name") or "")
 
     @classmethod
     def find(cls, value, unit_id=None):
@@ -183,15 +229,32 @@ class StudentSubject(TimeStampedModel):
 
 
 class Guardian(TimeStampedModel):
+    """Searchable contact row for the student's guardian.
+
+    Only the name (display/search) and the selected primary phone (SMS,
+    parent login) stay as columns. Relationship, address and any alternate
+    number live in ``Student.profile["guardian"]``.
+    """
+
     student = models.OneToOneField(
         Student, on_delete=models.CASCADE, related_name="guardian"
     )
     name = models.CharField(max_length=255, blank=True)
     phone = models.CharField(max_length=20, blank=True)
-    phone2 = models.CharField(max_length=20, blank=True)
 
     def __str__(self):
         return f"{self.name} ({self.student.name})"
+
+    @property
+    def phone2(self):
+        """Compatibility read for the alternate number now kept in JSON."""
+        student = getattr(self, "student", None)
+        profile = getattr(student, "profile", None) if student is not None else None
+        if isinstance(profile, dict):
+            guardian = profile.get("guardian")
+            if isinstance(guardian, dict):
+                return str(guardian.get("altPhone") or "")
+        return ""
 
 
 class StudentFee(TimeStampedModel):

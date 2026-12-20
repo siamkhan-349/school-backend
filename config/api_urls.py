@@ -87,6 +87,7 @@ urlpatterns = [
     # Students
     path("students", StudentViewSet.as_view(student_actions), name="students-list"),
     path("students/bulk", StudentViewSet.as_view({"post": "bulk"}), name="students-bulk"),
+    path("students/files", StudentViewSet.as_view({"post": "files"}), name="students-files"),
     path(
         "students/bulk-status",
         StudentViewSet.as_view({"post": "bulk_status"}),
@@ -112,6 +113,11 @@ urlpatterns = [
         "students/<int:pk>/photo",
         StudentViewSet.as_view({"post": "photo", "delete": "photo"}),
         name="students-photo",
+    ),
+    path(
+        "students/<int:pk>/document",
+        StudentViewSet.as_view({"post": "document", "delete": "document"}),
+        name="students-document",
     ),
     # Teachers / staff / employees / leaves
     path("teachers", TeacherViewSet.as_view({"get": "list", "post": "create"}), name="teachers-list"),

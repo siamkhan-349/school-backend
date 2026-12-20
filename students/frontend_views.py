@@ -21,7 +21,7 @@ from core.api import (
     ok,
 )
 from core.permissions import ModuleGatePermission
-from core.photos import delete_photo, photo_url, save_photo
+from core.photos import delete_photo, photo_url, save_document, save_photo
 from core.school import alias_params, error, paginated_list
 from core.schooltime import local_today
 
@@ -93,6 +93,253 @@ def _clean_date(value):
         return datetime.date.fromisoformat(text[:10])
     except ValueError:
         raise ValueError(f"Invalid date '{text}'. Use YYYY-MM-DD.")
+
+
+# ------------------------------------------------------------ student JSON
+# `Student.profile` and `Student.extra` are JSONB, so the database enforces
+# no shape. These helpers are the single place that does: unknown keys are
+# dropped, text is trimmed, and dates/choices are validated (same contract as
+# the teacher profile/extra whitelists in staff.frontend_views).
+_STUDENT_BLOOD_GROUPS = {"A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"}
+_PRIMARY_PHONE_SLOTS = ("father", "mother", "guardian")
+_STUDENT_DOCUMENT_CATEGORIES = {
+    "transfer_certificate",
+    "academic_certificate",
+    "transcript",
+    "testimonial",
+    "birth_certificate",
+    "national_id",
+    "previous_school_record",
+    "other",
+}
+
+
+def _text(value, limit=255):
+    if value is None:
+        return ""
+    return str(value).strip()[:limit]
+
+
+def empty_student_profile():
+    return {
+        "dateOfBirth": "",
+        "bloodGroup": "",
+        "nationality": "",
+        "presentAddress": "",
+        "permanentAddress": "",
+        "father": {"name": "", "occupation": "", "phone": ""},
+        "mother": {"name": "", "occupation": "", "phone": ""},
+        "guardian": {
+            "name": "",
+            "relationship": "",
+            "phone": "",
+            "altPhone": "",
+        },
+        "primaryPhone": "",
+    }
+
+
+def empty_student_extra():
+    return {
+        "schemaVersion": 1,
+        "previousInstitute": {
+            "name": "",
+            "address": "",
+        },
+        "academicRecords": [],
+        "documents": [],
+    }
+
+
+def _merge_dict(base, value):
+    merged = dict(base) if isinstance(base, dict) else {}
+    if isinstance(value, dict):
+        merged.update(value)
+    return merged
+
+
+def clean_student_profile(value, base=None):
+    """Whitelist + normalize the `Student.profile` JSON bag.
+
+    A partial update merges onto `base` (the stored profile) so a PATCH that
+    only names one section never wipes the others.
+    """
+    start = empty_student_profile()
+    if isinstance(base, dict):
+        for key in ("father", "mother", "guardian"):
+            if isinstance(base.get(key), dict):
+                start[key].update(base[key])
+        for key in (
+            "dateOfBirth",
+            "bloodGroup",
+            "nationality",
+            "presentAddress",
+            "permanentAddress",
+            "primaryPhone",
+        ):
+            if base.get(key) is not None:
+                start[key] = base.get(key)
+    if value in (None, ""):
+        return start
+    if not isinstance(value, dict):
+        raise serializers.ValidationError("profile must be an object.")
+    father_in = _merge_dict(start["father"], value.get("father"))
+    mother_in = _merge_dict(start["mother"], value.get("mother"))
+    guardian_in = _merge_dict(start["guardian"], value.get("guardian"))
+    father = {
+        "name": _text(father_in.get("name"), 255),
+        "occupation": _text(father_in.get("occupation"), 255),
+        "phone": _text(father_in.get("phone"), 32),
+    }
+    mother = {
+        "name": _text(mother_in.get("name"), 255),
+        "occupation": _text(mother_in.get("occupation"), 255),
+        "phone": _text(mother_in.get("phone"), 32),
+    }
+    guardian = {
+        "name": _text(guardian_in.get("name"), 255),
+        "relationship": _text(guardian_in.get("relationship"), 100),
+        "phone": _text(guardian_in.get("phone"), 32),
+        "altPhone": _text(guardian_in.get("altPhone"), 32),
+    }
+    dob = _text(value.get("dateOfBirth", start["dateOfBirth"]), 10)
+    if dob:
+        try:
+            datetime.date.fromisoformat(dob)
+        except ValueError:
+            raise serializers.ValidationError("dateOfBirth must be YYYY-MM-DD.")
+    blood = _text(value.get("bloodGroup", start["bloodGroup"]), 5).upper()
+    if blood and blood not in _STUDENT_BLOOD_GROUPS:
+        raise serializers.ValidationError("Invalid blood group.")
+    primary = _text(value.get("primaryPhone", start["primaryPhone"]), 20).lower()
+    if primary not in _PRIMARY_PHONE_SLOTS:
+        primary = ""
+    return {
+        "dateOfBirth": dob,
+        "bloodGroup": blood,
+        "nationality": _text(value.get("nationality", start["nationality"]), 100),
+        "presentAddress": _text(
+            value.get("presentAddress", start["presentAddress"]), 1000
+        ),
+        "permanentAddress": _text(
+            value.get("permanentAddress", start["permanentAddress"]), 1000
+        ),
+        "father": father,
+        "mother": mother,
+        "guardian": guardian,
+        "primaryPhone": primary,
+    }
+
+
+def clean_student_extra(value, base=None):
+    """Whitelist + normalize the `Student.extra` JSON bag."""
+    start = empty_student_extra()
+    if isinstance(base, dict):
+        prev = base.get("previousInstitute")
+        if isinstance(prev, dict):
+            start["previousInstitute"].update(prev)
+        if isinstance(base.get("academicRecords"), list):
+            start["academicRecords"] = base["academicRecords"]
+        if isinstance(base.get("documents"), list):
+            start["documents"] = base["documents"]
+    if value in (None, ""):
+        return start
+    if not isinstance(value, dict):
+        raise serializers.ValidationError("extra must be an object.")
+    previous_in = _merge_dict(
+        start["previousInstitute"], value.get("previousInstitute")
+    )
+    previous = {
+        "name": _text(previous_in.get("name"), 255),
+        "address": _text(previous_in.get("address"), 500),
+    }
+
+    def clean_records(raw):
+        if not isinstance(raw, list):
+            return []
+        rows = []
+        for item in raw[:100]:
+            if not isinstance(item, dict):
+                continue
+            row = {
+                key: _text(
+                    item.get(key),
+                    500 if key in ("institution", "document") else 100,
+                )
+                for key in (
+                    "exam",
+                    "institution",
+                    "board",
+                    "year",
+                    "roll",
+                    "result",
+                    "document",
+                )
+            }
+            if any(row.values()):
+                rows.append(row)
+        return rows
+
+    def clean_documents(raw):
+        if not isinstance(raw, list):
+            return []
+        rows = []
+        for item in raw[:100]:
+            if not isinstance(item, dict):
+                continue
+            category = _text(item.get("category"), 40) or "other"
+            if category not in _STUDENT_DOCUMENT_CATEGORIES:
+                category = "other"
+            date_text = _text(item.get("date"), 10)
+            if date_text:
+                try:
+                    datetime.date.fromisoformat(date_text)
+                except ValueError:
+                    raise serializers.ValidationError(
+                        "Document date must be YYYY-MM-DD."
+                    )
+            row = {
+                "category": category,
+                "title": _text(item.get("title"), 255),
+                "path": _text(item.get("path"), 500),
+                "date": date_text,
+            }
+            if row["path"] or row["title"]:
+                rows.append(row)
+        return rows
+
+    records = (
+        clean_records(value.get("academicRecords"))
+        if "academicRecords" in value
+        else list(start["academicRecords"])
+    )
+    documents = (
+        clean_documents(value.get("documents"))
+        if "documents" in value
+        else list(start["documents"])
+    )
+    return {
+        "schemaVersion": 1,
+        "previousInstitute": previous,
+        "academicRecords": records,
+        "documents": documents,
+    }
+
+
+def resolved_primary_phone(profile):
+    """(slot, number) for SMS + parent login from a clean profile."""
+    slots = {
+        "father": (profile.get("father") or {}).get("phone") or "",
+        "mother": (profile.get("mother") or {}).get("phone") or "",
+        "guardian": (profile.get("guardian") or {}).get("phone") or "",
+    }
+    slot = profile.get("primaryPhone") or ""
+    if slot in slots and str(slots[slot]).strip():
+        return slot, str(slots[slot]).strip()
+    for candidate in ("guardian", "father", "mother"):
+        if str(slots[candidate]).strip():
+            return candidate, str(slots[candidate]).strip()
+    return "", ""
 
 
 def serialize_enrollment(enrollment):
@@ -245,24 +492,33 @@ class StudentFrontSerializer(serializers.Serializer):
         source="card_id", max_length=64, required=False, allow_blank=True
     )
     email = serializers.SerializerMethodField()
-    dateOfBirth = serializers.DateField(
-        source="date_of_birth", required=False, allow_null=True
+    # Legacy flat inputs kept for older clients / imports: they are folded
+    # into `profile` / `extra` on save and re-emitted as read aliases in
+    # to_representation (the data no longer lives in dedicated columns).
+    dateOfBirth = serializers.CharField(
+        required=False, allow_blank=True, allow_null=True, write_only=True
     )
     gender = serializers.ChoiceField(choices=Student.Gender.choices)
-    bloodGroup = serializers.ChoiceField(
-        source="blood_group",
-        choices=Student.BloodGroup.choices,
-        required=False,
-        allow_blank=True,
+    bloodGroup = serializers.CharField(
+        required=False, allow_blank=True, write_only=True
     )
-    address = serializers.CharField(required=False, allow_blank=True)
-    guardianName = serializers.CharField(required=False, allow_blank=True)
-    guardianPhone = serializers.CharField(required=False, allow_blank=True)
-    guardianPhone2 = serializers.CharField(required=False, allow_blank=True)
+    address = serializers.CharField(required=False, allow_blank=True, write_only=True)
+    guardianName = serializers.CharField(
+        required=False, allow_blank=True, write_only=True
+    )
+    guardianPhone = serializers.CharField(
+        required=False, allow_blank=True, write_only=True
+    )
+    guardianPhone2 = serializers.CharField(
+        required=False, allow_blank=True, write_only=True
+    )
     instituteName = serializers.CharField(
-        source="institute_name", required=False, allow_blank=True
+        required=False, allow_blank=True, write_only=True
     )
     roll = serializers.CharField(required=False, allow_blank=True)
+    admissionDate = serializers.DateField(
+        source="admission_date", required=False, allow_null=True
+    )
     # The year this admission belongs to. Write-only: the response's sessionId
     # is read from the enrollment row, so a stale request cannot echo back.
     sessionId = serializers.CharField(
@@ -390,15 +646,34 @@ class StudentFrontSerializer(serializers.Serializer):
         data["cardAssignedAt"] = (
             obj.card_assigned_at.isoformat() if obj.card_assigned_at else ""
         )
+        profile = getattr(obj, "profile", None)
+        if not isinstance(profile, dict):
+            profile = {}
+        extra = getattr(obj, "extra", None)
+        if not isinstance(extra, dict):
+            extra = {}
+        guardian_json = (
+            profile.get("guardian") if isinstance(profile.get("guardian"), dict) else {}
+        )
+        previous = (
+            extra.get("previousInstitute")
+            if isinstance(extra.get("previousInstitute"), dict)
+            else {}
+        )
+        # Read aliases for the flat keys older screens/tools still consume;
+        # the stored values now live inside profile / extra.
+        data["dateOfBirth"] = profile.get("dateOfBirth") or None
+        data["bloodGroup"] = profile.get("bloodGroup") or ""
+        data["address"] = profile.get("presentAddress") or ""
+        data["instituteName"] = previous.get("name") or ""
         guardian = getattr(obj, "guardian", None)
         if guardian:
-            data["guardianName"] = guardian.name or ""
+            data["guardianName"] = guardian.name or guardian_json.get("name") or ""
             data["guardianPhone"] = guardian.phone or ""
-            data["guardianPhone2"] = guardian.phone2 or ""
         else:
-            data["guardianName"] = ""
+            data["guardianName"] = guardian_json.get("name") or ""
             data["guardianPhone"] = ""
-            data["guardianPhone2"] = ""
+        data["guardianPhone2"] = guardian_json.get("altPhone") or ""
         # School keys beside the coaching ones: the Vue frontend reads classId
         # / sectionId / sessionId, the data layer stores unit / section.
         data["classId"] = data.get("unitId") or ""
@@ -435,6 +710,21 @@ class StudentFrontSerializer(serializers.Serializer):
             qs = qs.exclude(pk=self.instance.pk)
         if qs.exists():
             raise serializers.ValidationError("This card ID is already assigned.")
+        return text
+
+    def validate_dateOfBirth(self, value):
+        text = str(value or "").strip()
+        if not text:
+            return ""
+        try:
+            return datetime.date.fromisoformat(text[:10]).isoformat()
+        except ValueError:
+            raise serializers.ValidationError("Invalid date. Use YYYY-MM-DD.")
+
+    def validate_bloodGroup(self, value):
+        text = str(value or "").strip().upper()
+        if text and text not in _STUDENT_BLOOD_GROUPS:
+            raise serializers.ValidationError("Invalid blood group.")
         return text
 
     def validate(self, attrs):
@@ -517,6 +807,42 @@ class StudentFrontSerializer(serializers.Serializer):
             )
         return department
 
+    @staticmethod
+    def _fold_legacy_profile(profile, extra, validated_data, instance=None):
+        """Fold legacy flat inputs (dateOfBirth/bloodGroup/address/...) into JSON.
+
+        Keys only apply when the client actually sent them (DRF omits absent
+        optional fields), so a PATCH never wipes a sibling value.
+        """
+        if "dateOfBirth" in validated_data:
+            profile["dateOfBirth"] = str(validated_data.pop("dateOfBirth") or "").strip()
+        if "bloodGroup" in validated_data:
+            profile["bloodGroup"] = (
+                str(validated_data.pop("bloodGroup") or "").strip().upper()
+            )
+        if "address" in validated_data:
+            profile["presentAddress"] = str(validated_data.pop("address") or "").strip()
+        if "instituteName" in validated_data:
+            extra["previousInstitute"]["name"] = str(
+                validated_data.pop("instituteName") or ""
+            ).strip()[:255]
+        legacy_guardian = {
+            "name": validated_data.pop("guardianName", None),
+            "phone": validated_data.pop("guardianPhone", None),
+            "phone2": validated_data.pop("guardianPhone2", None),
+        }
+        if legacy_guardian["name"] is not None:
+            profile["guardian"]["name"] = str(legacy_guardian["name"] or "").strip()
+        if legacy_guardian["phone"] is not None:
+            profile["guardian"]["phone"] = str(legacy_guardian["phone"] or "").strip()
+            if profile["guardian"]["phone"] and not profile.get("primaryPhone"):
+                profile["primaryPhone"] = "guardian"
+        if legacy_guardian["phone2"] is not None:
+            profile["guardian"]["altPhone"] = str(
+                legacy_guardian["phone2"] or ""
+            ).strip()
+        return legacy_guardian
+
     def create(self, validated_data):
         unit_id = validated_data.pop("unitId")
         section_id = validated_data.pop("batchId", "")
@@ -532,11 +858,16 @@ class StudentFrontSerializer(serializers.Serializer):
         if fee_dues or fee_items_extra:
             # List form wins: it carries feeItemId + dueFor per cycle.
             fee_breakdown = fee_dues or fee_items_extra
-        guardian = {
-            "name": validated_data.pop("guardianName", ""),
-            "phone": validated_data.pop("guardianPhone", ""),
-            "phone2": validated_data.pop("guardianPhone2", ""),
-        }
+        profile_in = validated_data.pop("profile", None)
+        profile = (
+            profile_in if isinstance(profile_in, dict) else empty_student_profile()
+        )
+        extra_in = validated_data.pop("extra", None)
+        extra = extra_in if isinstance(extra_in, dict) else empty_student_extra()
+        self._fold_legacy_profile(profile, extra, validated_data)
+        guardian_name = profile["guardian"].get("name") or ""
+        slot, primary_phone = resolved_primary_phone(profile)
+        profile["primaryPhone"] = slot if primary_phone else ""
         roll = validated_data.pop("roll", None)
         session = self._admission_session(validated_data.pop("sessionId", ""))
         unit, section = self._unit_section(unit_id, section_id)
@@ -545,6 +876,8 @@ class StudentFrontSerializer(serializers.Serializer):
             section=section,
             department=self._department(department_id, unit),
             roll=roll,
+            profile=profile,
+            extra=extra,
             **validated_data,
         )
         if obj.card_id:
@@ -553,10 +886,13 @@ class StudentFrontSerializer(serializers.Serializer):
 
             obj.card_assigned_at = timezone.now()
             obj.save(update_fields=["card_assigned_at"])
-        if any(guardian.values()):
-            Guardian.objects.create(student=obj, **guardian)
-        # Auto-link/create parent login by guardian phone (no password; set via forgot-password).
-        sync_parent_login(obj, guardian.get("phone"), guardian.get("name"))
+        if guardian_name or primary_phone:
+            Guardian.objects.create(
+                student=obj, name=guardian_name, phone=primary_phone
+            )
+        # Auto-link/create parent login by the selected primary phone
+        # (no password; set via forgot-password).
+        sync_parent_login(obj, primary_phone, guardian_name)
         sync_student_subjects(obj, subjects, unit)
         sync_fee_breakdown(obj, fee_breakdown)
         obj.recalculate_fees()
@@ -586,19 +922,64 @@ class StudentFrontSerializer(serializers.Serializer):
             # Field default fills {} for omitted keys — only an explicitly
             # sent map may rewrite the snapshot (edit page sends none).
             fee_breakdown = None
-        update_guardian = {
-            "name": validated_data.pop("guardianName", None),
-            "phone": validated_data.pop("guardianPhone", None),
-            "phone2": validated_data.pop("guardianPhone2", None),
-        }
-        # Reads the phone BEFORE update_or_create rewrites it: an edit that
-        # does not touch the phone must not churn the parent link, and one
-        # that does must know which old login to unlink from.
-        previous_phone = (
-            Guardian.objects.filter(student=obj).values_list("phone", flat=True).first()
-            if update_guardian.get("phone")
-            else ""
+        profile_in = validated_data.pop("profile", None)
+        profile_touched = profile_in is not None
+        profile = (
+            profile_in
+            if isinstance(profile_in, dict)
+            else clean_student_profile(obj.profile or {}, None)
         )
+        extra_in = validated_data.pop("extra", None)
+        extra_touched = extra_in is not None
+        extra = (
+            extra_in
+            if isinstance(extra_in, dict)
+            else clean_student_extra(obj.extra or {}, None)
+        )
+        legacy_keys_before = {
+            key
+            for key in (
+                "dateOfBirth",
+                "bloodGroup",
+                "address",
+                "instituteName",
+                "guardianName",
+                "guardianPhone",
+                "guardianPhone2",
+            )
+            if key in validated_data
+        }
+        self._fold_legacy_profile(profile, extra, validated_data)
+        if legacy_keys_before:
+            if legacy_keys_before & {"dateOfBirth", "bloodGroup", "address", "guardianName", "guardianPhone", "guardianPhone2"}:
+                profile_touched = True
+            if "instituteName" in legacy_keys_before:
+                extra_touched = True
+        old_guardian = Guardian.objects.filter(student=obj).first()
+        previous_phone = old_guardian.phone if old_guardian else ""
+        if profile_touched:
+            # Direct-created / legacy rows may have a Guardian row but an
+            # empty profile; seed the fallback from the row before resolving.
+            slots = (
+                profile["father"].get("phone") or "",
+                profile["mother"].get("phone") or "",
+                profile["guardian"].get("phone") or "",
+            )
+            if old_guardian is not None:
+                if not any(str(x).strip() for x in slots) and old_guardian.phone:
+                    profile["guardian"]["phone"] = old_guardian.phone
+                    if not profile.get("primaryPhone"):
+                        profile["primaryPhone"] = "guardian"
+                if (
+                    not profile["guardian"].get("name")
+                    and old_guardian.name
+                    and "guardianName" not in (self.initial_data or {})
+                ):
+                    profile["guardian"]["name"] = old_guardian.name
+            slot, primary_phone = resolved_primary_phone(profile)
+            profile["primaryPhone"] = slot if primary_phone else ""
+        else:
+            primary_phone = previous_phone
         if unit_id is not None:
             unit, section = self._unit_section(unit_id, section_id or "")
             obj.unit = unit
@@ -607,6 +988,10 @@ class StudentFrontSerializer(serializers.Serializer):
             obj.department = self._department(department_id, obj.unit)
         if "roll" in validated_data:
             obj.roll = self.validate_roll(validated_data.pop("roll"))
+        if profile_touched:
+            obj.profile = profile
+        if extra_touched:
+            obj.extra = extra
         for key, value in validated_data.items():
             setattr(obj, key, value)
         # validated_data keys follow `source`, so the card lives on the
@@ -618,23 +1003,22 @@ class StudentFrontSerializer(serializers.Serializer):
 
             obj.card_assigned_at = timezone.now()
         obj.save()
-        if any(update_guardian.values()):
-            Guardian.objects.update_or_create(
-                student=obj,
-                defaults={
-                    k: (v or "") for k, v in update_guardian.items() if v is not None
-                },
-            )
-        # Update matches create: an explicit guardian phone keeps the parent
-        # login in step (moving the child between logins when the number
-        # changes). A phone the client left out changes nothing here.
-        if update_guardian.get("phone"):
-            sync_parent_login(
-                obj,
-                update_guardian["phone"],
-                update_guardian.get("name") if update_guardian.get("name") is not None else "",
-                previous_phone=previous_phone,
-            )
+        if profile_touched:
+            guardian_name = profile["guardian"].get("name") or ""
+            if guardian_name or primary_phone or old_guardian is not None:
+                Guardian.objects.update_or_create(
+                    student=obj,
+                    defaults={"name": guardian_name, "phone": primary_phone},
+                )
+            # Keep the parent login in step with the selected primary phone
+            # (moving the child between logins when the number changes).
+            if primary_phone:
+                sync_parent_login(
+                    obj,
+                    primary_phone,
+                    guardian_name,
+                    previous_phone=previous_phone,
+                )
         if subjects is not None:
             sync_student_subjects(obj, subjects, obj.unit)
             obj.recalculate_fees()
@@ -644,6 +1028,52 @@ class StudentFrontSerializer(serializers.Serializer):
         return obj
 
 
+class StudentDetailFrontSerializer(StudentFrontSerializer):
+    """List/write shape plus the `profile` and `extra` JSON bags.
+
+    The list endpoint keeps the lighter parent serializer; personal details
+    (father/mother/guardian, addresses, nationality, documents) are only sent
+    on retrieve / create / update / files / document. Same split as
+    TeacherDetailFrontSerializer.
+    """
+
+    profile = serializers.JSONField(required=False)
+    extra = serializers.JSONField(required=False)
+
+    # (extra list, path key) pairs whose media link is resolved per response.
+    _MEDIA_ROWS = (
+        ("documents", "path"),
+        ("academicRecords", "document"),
+    )
+
+    def validate_profile(self, value):
+        return clean_student_profile(
+            value,
+            base=self.instance.profile if self.instance is not None else None,
+        )
+
+    def validate_extra(self, value):
+        return clean_student_extra(
+            value,
+            base=self.instance.extra if self.instance is not None else None,
+        )
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        profile = clean_student_profile(getattr(instance, "profile", None) or {}, None)
+        extra = clean_student_extra(getattr(instance, "extra", None) or {}, None)
+        for list_key, path_key in self._MEDIA_ROWS:
+            rows = extra.get(list_key)
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if isinstance(row, dict) and row.get(path_key):
+                    row["url"] = photo_url(row[path_key])
+        data["profile"] = profile
+        data["extra"] = extra
+        return data
+
+
 def apply_student_filters(qs, params):
     params = alias_params(params)
     search = params.get("search")
@@ -651,6 +1081,8 @@ def apply_student_filters(qs, params):
         qs = qs.filter(
             Q(name__icontains=search)
             | Q(card_id__icontains=search)
+            | Q(guardian__name__icontains=search)
+            | Q(guardian__phone__icontains=search)
         )
     unit_id = params.get("unitId")
     section_id = params.get("batchId")
@@ -704,6 +1136,14 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
     serializer_class = StudentFrontSerializer
     pagination_class = EnvelopePagination
     lookup_field = "pk"
+
+    def get_serializer_class(self):
+        # The list stays light — no profile/extra details in a paginated list.
+        # Every other action (retrieve/create/update/files/document) uses the
+        # detail shape carrying the JSON bags.
+        if self.action == "list":
+            return StudentFrontSerializer
+        return StudentDetailFrontSerializer
     # Newest-first for the dashboard's "recent students" (`?ordering=-created_at`).
     # Without the param the queryset's own order (class, section, roll) stands,
     # so the students list page is untouched. list() must run the queryset
@@ -719,7 +1159,15 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
         # API must not be the weaker lock.
         if self.action in ("destroy", "bulk_promote"):
             return [IsAdminWriteOrReadOnly(), ModuleGatePermission()]
-        if self.action in ("create", "update", "photo", "bulk", "bulk_status"):
+        if self.action in (
+            "create",
+            "update",
+            "photo",
+            "files",
+            "document",
+            "bulk",
+            "bulk_status",
+        ):
             return [IsManagementStaffOrReadOnly(), ModuleGatePermission()]
         return super().get_permissions()
 
@@ -805,7 +1253,11 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
         serializer.is_valid(raise_exception=True)
         obj = serializer.save()
         self._apply_fee_totals(obj, payload)
-        return ok(StudentFrontSerializer(obj).data, message="Student created successfully", status=201)
+        return ok(
+            StudentDetailFrontSerializer(obj).data,
+            message="Student created successfully",
+            status=201,
+        )
 
     def update(self, request, *args, **kwargs):
         partial = kwargs.pop("partial", True)
@@ -815,7 +1267,10 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
         serializer.is_valid(raise_exception=True)
         obj = serializer.save()
         self._apply_fee_totals(obj, payload)
-        return ok(StudentFrontSerializer(obj).data, message="Student updated successfully")
+        return ok(
+            StudentDetailFrontSerializer(obj).data,
+            message="Student updated successfully",
+        )
 
     def destroy(self, request, *args, **kwargs):
         instance = self.get_object()
@@ -854,7 +1309,7 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
             delete_photo(getattr(student, "photo", "") or "")
             student.photo = ""
             student.save(update_fields=["photo"])
-            return ok(StudentFrontSerializer(student).data, message="Photo removed")
+            return ok(StudentDetailFrontSerializer(student).data, message="Photo removed")
         upload = request.FILES.get("photo")
         if not upload:
             return error("No photo file received. Send it as 'photo'.")
@@ -865,7 +1320,101 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
         delete_photo(getattr(student, "photo", "") or "")
         student.photo = rel_path
         student.save(update_fields=["photo"])
-        return ok(StudentFrontSerializer(student).data, message="Photo uploaded")
+        return ok(StudentDetailFrontSerializer(student).data, message="Photo uploaded")
+
+    @action(
+        detail=False,
+        methods=["post"],
+        url_path="files",
+        parser_classes=[MultiPartParser, FormParser],
+    )
+    def files(self, request):
+        """Store one student document and return its media path.
+
+        Used by academic-record / document rows on the add page: the file is
+        uploaded before the student row exists, and only the returned path is
+        kept in `extra`. Orphan files from an abandoned form are harmless.
+        """
+        upload = request.FILES.get("file")
+        if not upload:
+            return error("No file received. Send it as 'file'.")
+        try:
+            rel_path = save_document(upload, "students", "document")
+        except ValueError as exc:
+            return error(str(exc))
+        return ok(
+            {"path": rel_path, "url": photo_url(rel_path)},
+            message="File uploaded",
+            status=201,
+        )
+
+    @action(
+        detail=True,
+        methods=["post", "delete"],
+        url_path="document",
+        parser_classes=[MultiPartParser, FormParser],
+    )
+    def document(self, request, pk=None):
+        """Upload / remove one student document, kept in `extra.documents`.
+
+        POST multipart keys: `document` (file), `category`, `title`, `date`.
+        DELETE takes `?index=N`. The file lands in media storage; the JSON
+        only carries the relative path.
+        """
+        student = self.get_object()
+        extra = clean_student_extra(student.extra or {}, None)
+        documents = list(extra.get("documents") or [])
+
+        if request.method == "DELETE":
+            try:
+                index = int(request.query_params.get("index", "-1"))
+            except (TypeError, ValueError):
+                index = -1
+            if index < 0 or index >= len(documents):
+                return error("Document not found.")
+            delete_photo(documents[index].get("path", ""))
+            documents.pop(index)
+            extra["documents"] = documents
+            student.extra = extra
+            student.save(update_fields=["extra"])
+            return ok(
+                StudentDetailFrontSerializer(student).data,
+                message="Document removed",
+            )
+
+        upload = request.FILES.get("document")
+        if not upload:
+            return error("No document file received. Send it as 'document'.")
+        category = _text(request.data.get("category"), 40) or "other"
+        if category not in _STUDENT_DOCUMENT_CATEGORIES:
+            category = "other"
+        title = _text(request.data.get("title"), 255) or upload.name
+        date_text = _text(request.data.get("date"), 10)
+        if date_text:
+            try:
+                datetime.date.fromisoformat(date_text)
+            except ValueError:
+                return error("Date must be YYYY-MM-DD.")
+        try:
+            rel_path = save_document(upload, "students", student.name)
+        except ValueError as exc:
+            return error(str(exc))
+        documents.append(
+            {
+                "category": category,
+                "title": title,
+                "path": rel_path,
+                "date": date_text,
+            }
+        )
+        extra["documents"] = documents
+        student.extra = extra
+        student.save(update_fields=["extra"])
+        return ok(
+            StudentDetailFrontSerializer(student).data,
+            message="Document uploaded",
+            status=201,
+        )
 
     @action(detail=True, methods=["get"], url_path="payments")
     def payments(self, request, pk=None):
@@ -948,20 +1497,26 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
                 gender = str(row.get("gender") or "").strip().lower()
                 if gender in Student.Gender.values:
                     student.gender = gender
-                fields = {
-                    "address": str(row.get("address") or "").strip(),
-                    "institute_name": str(
-                        row.get("instituteName", row.get("institute_name", ""))
-                        or ""
-                    ).strip(),
-                }
-                for field, value in fields.items():
-                    if value:
-                        setattr(student, field, value)
+                # Flat import columns now live in the profile/extra JSON bags.
+                profile = clean_student_profile(student.profile or {}, None)
+                extra = clean_student_extra(student.extra or {}, None)
+                address = str(row.get("address") or "").strip()
+                if address:
+                    profile["presentAddress"] = address[:1000]
+                institute = str(
+                    row.get("instituteName", row.get("institute_name", "")) or ""
+                ).strip()
+                if institute:
+                    extra["previousInstitute"]["name"] = institute[:255]
                 # Single entry collects these optionally; bulk used to drop them.
                 dob_raw = row.get("dateOfBirth", row.get("date_of_birth", ""))
                 if str(dob_raw or "").strip():
-                    student.date_of_birth = _clean_date(dob_raw)
+                    profile["dateOfBirth"] = _clean_date(dob_raw).isoformat()
+                blood = str(
+                    row.get("bloodGroup", row.get("blood_group", "")) or ""
+                ).strip().upper()
+                if blood and blood in _STUDENT_BLOOD_GROUPS:
+                    profile["bloodGroup"] = blood
                 admission_raw = row.get(
                     "admissionDate", row.get("admission_date", "")
                 )
@@ -984,13 +1539,24 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
                         or ""
                     ).strip(),
                 }
+                if guardian_fields["name"]:
+                    profile["guardian"]["name"] = guardian_fields["name"][:255]
+                if guardian_fields["phone"]:
+                    profile["guardian"]["phone"] = guardian_fields["phone"][:20]
+                    if not profile.get("primaryPhone"):
+                        profile["primaryPhone"] = "guardian"
+                if guardian_fields["phone2"]:
+                    profile["guardian"]["altPhone"] = guardian_fields["phone2"][:20]
+                student.profile = profile
+                student.extra = extra
                 is_new = student.pk is None
                 student.save()
                 if any(guardian_fields.values()):
+                    _slot, primary_phone = resolved_primary_phone(profile)
                     guardian, _ = Guardian.objects.get_or_create(student=student)
-                    for field, value in guardian_fields.items():
-                        if value:
-                            setattr(guardian, field, value)
+                    guardian.name = profile["guardian"].get("name") or ""
+                    if primary_phone:
+                        guardian.phone = primary_phone
                     guardian.save()
                 sync_current_enrollment(student, session=session)
                 (created if is_new else updated).append(

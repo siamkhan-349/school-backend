@@ -32,7 +32,7 @@ MAX_BYTES = 5 * 1024 * 1024
 PHOTO_KINDS = ("students", "teachers", "website", "gallery", "branding", "applications")
 ALLOWED_DOCUMENT_EXTENSIONS = {".pdf", ".jpg", ".jpeg", ".png", ".doc", ".docx"}
 MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
-DOCUMENT_KINDS = ("teachers",)
+DOCUMENT_KINDS = ("teachers", "students", "applications")
 _CONTENT_TYPES = {
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",

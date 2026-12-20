@@ -42,9 +42,31 @@ def guardian_phone(student, recipient_type="guardian"):
     if not student:
         return "", ""
     guardian = getattr(student, "guardian", None)
-    candidates = [
+    profile = getattr(student, "profile", None)
+    if not isinstance(profile, dict):
+        profile = {}
+    father = profile.get("father") if isinstance(profile.get("father"), dict) else {}
+    mother = profile.get("mother") if isinstance(profile.get("mother"), dict) else {}
+    guardian_json = (
+        profile.get("guardian") if isinstance(profile.get("guardian"), dict) else {}
+    )
+    # The ticked primary slot wins; Guardian.phone mirrors it for search and
+    # the parent login, and the rest are fallbacks for older/imported rows.
+    primary = str(profile.get("primaryPhone") or "").strip().lower()
+    slots = {
+        "father": father.get("phone", ""),
+        "mother": mother.get("phone", ""),
+        "guardian": guardian_json.get("phone", ""),
+    }
+    candidates = []
+    if primary in slots:
+        candidates.append((primary, slots[primary]))
+    candidates += [
         ("guardian", getattr(guardian, "phone", "")),
-        ("guardian 2nd", getattr(guardian, "phone2", "")),
+        ("father", slots["father"]),
+        ("mother", slots["mother"]),
+        ("guardian", slots["guardian"]),
+        ("guardian alt", guardian_json.get("altPhone", "")),
     ]
     for source, value in candidates:
         number = _as_number(value)

@@ -213,7 +213,15 @@ class Command(BaseCommand):
                 s = Student.objects.create(
                     name=name.strip(), gender=gender, status="active",
                     roll=roll, unit=unit, section=section_a, department=dept,
-                    institute_name="Ma Haad School & College",
+                    extra={
+                        "schemaVersion": 1,
+                        "previousInstitute": {
+                            "name": "Ma Haad School & College",
+                            "address": "",
+                        },
+                        "academicRecords": [],
+                        "documents": [],
+                    },
                     admission_date=date(2026, 1, 10) if roll % 5 else date(2026, 6, 12),
                     total_amount=total,
                 )

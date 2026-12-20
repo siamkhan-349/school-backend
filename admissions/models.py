@@ -1,8 +1,10 @@
 """Public admission applications submitted through the /apply form.
 
 The applicant fields mirror the subset of Student fields a visitor may
-supply — no roll/session/card/fees here, the office fills those at
-conversion through the regular admit form. The review workflow uses its
+supply (student profile, parents, address, guardian and previous
+institute in the JSON ``profile`` / ``extra`` bags) — no roll / session /
+card / fees / subjects here, the office fills those at conversion
+through the regular admit form. The review workflow uses its
 own status (pending → approved / rejected → admitted), separate from the
 student statuses, so a rejected application never pollutes the students
 table.
@@ -41,6 +43,12 @@ class AdmissionApplication(TimeStampedModel):
     address = models.TextField(blank=True)
     institute_name = models.CharField(max_length=255, blank=True)
     note = models.TextField(blank=True)
+
+    # Structured intake — the same whitelisted shape as Student.profile /
+    # Student.extra (students.frontend_views). The flat columns below stay
+    # as legacy mirrors for search, duplicate detection and older rows.
+    profile = models.JSONField(default=dict, blank=True)
+    extra = models.JSONField(default=dict, blank=True)
 
     guardian_name = models.CharField(max_length=255, blank=True)
     guardian_phone = models.CharField(max_length=20, blank=True, db_index=True)

@@ -991,3 +991,309 @@ class ParentStudentScopeTests(BulkStudentTestsBase):
         self.assertEqual(
             self.client.get(f"/students/{self.stranger.pk}/payments").status_code, 404
         )
+
+
+class StudentProfileExtraTests(BulkStudentTestsBase):
+    """Parents / guardian / paperwork ride in JSON bags, not extra columns.
+
+    Only searchable fields stay on the row (name, roll, class, guardian
+    name/primary phone). Everything the admission form added later is kept in
+    Student.profile / Student.extra and whitelisted on write, like the teacher
+    profile/extra contract.
+    """
+
+    def _profile(self, **overrides):
+        profile = {
+            "dateOfBirth": "2012-05-04",
+            "bloodGroup": "O+",
+            "nationality": "Bangladeshi",
+            "presentAddress": "House 12, Rampura, Dhaka",
+            "permanentAddress": "Village Kazipara, Comilla",
+            "father": {
+                "name": "Abdul Karim",
+                "occupation": "Service",
+                "phone": "01700000021",
+            },
+            "mother": {
+                "name": "Rahima Begum",
+                "occupation": "Housewife",
+                "phone": "01700000022",
+            },
+            "guardian": {
+                "name": "Uncle Rahim",
+                "relationship": "Uncle",
+                "phone": "01700000023",
+                "altPhone": "01700000024",
+            },
+            "primaryPhone": "father",
+        }
+        profile.update(overrides)
+        return profile
+
+    def _extra(self, **overrides):
+        extra = {
+            "previousInstitute": {
+                "name": "Adarsha High School",
+                "address": "Dhaka",
+            },
+            "academicRecords": [
+                {
+                    "exam": "PEC",
+                    "institution": "Adarsha High School",
+                    "board": "Dhaka",
+                    "year": "2025",
+                    "roll": "123456",
+                    "result": "GPA 5.00",
+                }
+            ],
+            "documents": [
+                {
+                    "category": "transfer_certificate",
+                    "title": "TC 2025",
+                    "path": "documents/students/tc.pdf",
+                    "date": "2025-12-15",
+                }
+            ],
+        }
+        extra.update(overrides)
+        return extra
+
+    def _create(self, **extra):
+        payload = {
+            "name": "Nadia",
+            "gender": "female",
+            "status": "active",
+            "unitId": self.unit.public_id,
+            "profile": self._profile(),
+            "extra": self._extra(),
+        }
+        payload.update(extra)
+        return self.client.post("/students", payload, format="json")
+
+    def test_nested_profile_and_extra_round_trip(self):
+        response = self._create()
+
+        self.assertEqual(response.status_code, 201, response.data)
+        student = Student.objects.get(name="Nadia")
+        self.assertEqual(student.profile["father"]["name"], "Abdul Karim")
+        self.assertEqual(student.profile["mother"]["occupation"], "Housewife")
+        self.assertEqual(student.profile["guardian"]["relationship"], "Uncle")
+        self.assertEqual(
+            student.profile["presentAddress"], "House 12, Rampura, Dhaka"
+        )
+        self.assertEqual(student.profile["nationality"], "Bangladeshi")
+        self.assertEqual(student.extra["previousInstitute"]["name"], "Adarsha High School")
+        self.assertEqual(student.extra["academicRecords"][0]["exam"], "PEC")
+        document = student.extra["documents"][0]
+        self.assertEqual(document["category"], "transfer_certificate")
+        data = response.data["data"]
+        self.assertEqual(data["profile"]["father"]["phone"], "01700000021")
+        self.assertEqual(data["extra"]["documents"][0]["category"], "transfer_certificate")
+        self.assertIn("/media/documents/students/tc.pdf", data["extra"]["documents"][0]["url"])
+
+    def test_primary_phone_selects_guardian_phone_and_parent_login(self):
+        self._create(profile=self._profile(primaryPhone="mother"))
+
+        student = Student.objects.get(name="Nadia")
+        self.assertEqual(student.guardian.phone, "01700000022")
+        self.assertEqual(student.guardian.name, "Uncle Rahim")
+        self.assertTrue(
+            User.objects.filter(role=User.Role.PARENT, phone="01700000022").exists()
+        )
+        self.assertFalse(
+            User.objects.filter(role=User.Role.PARENT, phone="01700000021").exists()
+        )
+
+    def test_changing_primary_phone_moves_the_parent_login(self):
+        self._create()
+        student = Student.objects.get(name="Nadia")
+        old = User.objects.get(role=User.Role.PARENT, phone="01700000021")
+
+        response = self.client.patch(
+            f"/students/{student.pk}",
+            {"profile": self._profile(primaryPhone="guardian")},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        student.refresh_from_db()
+        old.refresh_from_db()
+        self.assertEqual(student.guardian.phone, "01700000023")
+        self.assertNotIn(str(student.pk), [str(r) for r in old.children_refs or []])
+        new = User.objects.get(role=User.Role.PARENT, phone="01700000023")
+        ids = [str(r.get("id") if isinstance(r, dict) else r) for r in new.children_refs]
+        self.assertIn(str(student.pk), ids)
+
+    def test_partial_profile_patch_keeps_other_sections(self):
+        self._create()
+        student = Student.objects.get(name="Nadia")
+
+        response = self.client.patch(
+            f"/students/{student.pk}",
+            {"profile": {"nationality": "Bangladeshi (dual)"}},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        student.refresh_from_db()
+        self.assertEqual(student.profile["nationality"], "Bangladeshi (dual)")
+        self.assertEqual(student.profile["father"]["name"], "Abdul Karim")
+        self.assertEqual(student.profile["primaryPhone"], "father")
+        self.assertEqual(student.guardian.phone, "01700000021")
+
+    def test_invalid_profile_values_are_rejected_not_stored(self):
+        response = self._create(
+            profile=self._profile(bloodGroup="ZZ", dateOfBirth="not-a-date")
+        )
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertFalse(Student.objects.filter(name="Nadia").exists())
+
+    def test_unknown_json_keys_are_dropped(self):
+        profile = self._profile(secret="should not persist")
+        profile["father"]["hacked"] = "x"
+        extra = self._extra(schemaVersion=99)
+
+        response = self._create(profile=profile, extra=extra)
+
+        self.assertEqual(response.status_code, 201, response.data)
+        student = Student.objects.get(name="Nadia")
+        self.assertNotIn("secret", student.profile)
+        self.assertNotIn("hacked", student.profile["father"])
+        self.assertEqual(student.extra["schemaVersion"], 1)
+
+    def test_legacy_flat_fields_fold_into_json_and_aliases_still_respond(self):
+        response = self.client.post(
+            "/students",
+            {
+                "name": "Rafi",
+                "gender": "male",
+                "status": "active",
+                "unitId": self.unit.public_id,
+                "dateOfBirth": "2013-01-02",
+                "bloodGroup": "B+",
+                "address": "Uttara, Dhaka",
+                "instituteName": "Old School",
+                "guardianName": "Guardian Sir",
+                "guardianPhone": "01700000025",
+                "guardianPhone2": "01700000026",
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 201, response.data)
+        student = Student.objects.get(name="Rafi")
+        self.assertEqual(student.profile["dateOfBirth"], "2013-01-02")
+        self.assertEqual(student.profile["bloodGroup"], "B+")
+        self.assertEqual(student.profile["presentAddress"], "Uttara, Dhaka")
+        self.assertEqual(student.extra["previousInstitute"]["name"], "Old School")
+        self.assertEqual(student.guardian.name, "Guardian Sir")
+        self.assertEqual(student.guardian.phone, "01700000025")
+        self.assertEqual(student.guardian.phone2, "01700000026")
+        data = response.data["data"]
+        self.assertEqual(data["dateOfBirth"], "2013-01-02")
+        self.assertEqual(data["bloodGroup"], "B+")
+        self.assertEqual(data["address"], "Uttara, Dhaka")
+        self.assertEqual(data["instituteName"], "Old School")
+        self.assertEqual(data["guardianPhone"], "01700000025")
+        self.assertEqual(data["guardianPhone2"], "01700000026")
+
+    def test_document_upload_and_remove_on_a_saved_student(self):
+        import os
+        import tempfile
+        from unittest.mock import patch
+
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from django.test import override_settings
+
+        student = self.make_student("Nadia", roll=1)
+        upload = SimpleUploadedFile(
+            "tc.pdf", b"%PDF-1.4 test", content_type="application/pdf"
+        )
+        with tempfile.TemporaryDirectory() as tmp, override_settings(
+            MEDIA_ROOT=tmp
+        ), patch.dict(os.environ, {"MEDIA_STORAGE": ""}):
+            response = self.client.post(
+                f"/students/{student.pk}/document",
+                {
+                    "document": upload,
+                    "category": "transfer_certificate",
+                    "title": "TC 2025",
+                    "date": "2025-12-15",
+                },
+                format="multipart",
+            )
+
+            self.assertEqual(response.status_code, 201, response.data)
+            student.refresh_from_db()
+            self.assertEqual(len(student.extra["documents"]), 1)
+            row = student.extra["documents"][0]
+            self.assertEqual(row["category"], "transfer_certificate")
+            self.assertEqual(row["title"], "TC 2025")
+            self.assertTrue(row["path"].startswith("documents/students/"))
+            self.assertEqual(
+                response.data["data"]["extra"]["documents"][0]["url"],
+                f"/media/{row['path']}",
+            )
+
+            deleted = self.client.delete(
+                f"/students/{student.pk}/document?index=0"
+            )
+            self.assertEqual(deleted.status_code, 200, deleted.data)
+            student.refresh_from_db()
+            self.assertEqual(student.extra["documents"], [])
+
+    def test_files_endpoint_returns_a_media_path(self):
+        import os
+        import tempfile
+        from unittest.mock import patch
+
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from django.test import override_settings
+
+        upload = SimpleUploadedFile(
+            "record.png", b"\x89PNG\r\n\x1a\n tiny", content_type="image/png"
+        )
+        with tempfile.TemporaryDirectory() as tmp, override_settings(
+            MEDIA_ROOT=tmp
+        ), patch.dict(os.environ, {"MEDIA_STORAGE": ""}):
+            response = self.client.post(
+                "/students/files", {"file": upload}, format="multipart"
+            )
+
+        self.assertEqual(response.status_code, 201, response.data)
+        path = response.data["data"]["path"]
+        self.assertTrue(path.startswith("documents/students/"))
+        self.assertEqual(response.data["data"]["url"], f"/media/{path}")
+
+    def test_admission_date_round_trips_on_create_and_update(self):
+        response = self._create(admissionDate="2026-01-10")
+
+        self.assertEqual(response.status_code, 201, response.data)
+        student = Student.objects.get(name="Nadia")
+        self.assertEqual(str(student.admission_date), "2026-01-10")
+        self.assertEqual(response.data["data"]["admissionDate"], "2026-01-10")
+
+        response = self.client.patch(
+            f"/students/{student.pk}",
+            {"admissionDate": "2025-12-01"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        student.refresh_from_db()
+        self.assertEqual(str(student.admission_date), "2025-12-01")
+
+    def test_guardian_phone_reads_the_ticked_primary_slot_first(self):
+        from sms.phone import guardian_phone
+
+        student = self.make_student("Nadia", roll=1)
+        student.profile = self._profile(primaryPhone="mother")
+        student.save(update_fields=["profile"])
+        Guardian.objects.create(
+            student=student, name="Uncle", phone="01700000099"
+        )
+
+        phone, source = guardian_phone(student)
+
+        self.assertEqual(phone, "01700000022")
+        self.assertEqual(source, "mother")

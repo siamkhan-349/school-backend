@@ -14,10 +14,13 @@ the ``online_apply`` module key — a disabled module 404s like a suspended
 site does.
 """
 
+import copy
+import json
 import re
 from datetime import date, timedelta
 
 from django.utils import timezone
+from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
@@ -26,8 +29,13 @@ from rest_framework.views import APIView
 from academics.models import Unit
 from core.api import ok
 from core.frontend_views import module_enabled
-from core.photos import save_photo
+from core.photos import delete_photo, save_document, save_photo
 from core.schooltime import local_today
+from students.frontend_views import (
+    clean_student_extra,
+    clean_student_profile,
+    resolved_primary_phone,
+)
 from website.public_views import ForgivingJWTAuthentication
 
 from .models import AdmissionApplication
@@ -71,6 +79,64 @@ def _parse_date(value):
         return date.fromisoformat(raw)
     except ValueError:
         return None
+
+
+def _bad_request(errors):
+    return Response(
+        {
+            "success": False,
+            "message": "Please correct the highlighted fields.",
+            "errors": errors,
+        },
+        status=400,
+    )
+
+
+def _nested_object(raw):
+    """Parse a multipart JSON string or accept a dict; None when malformed."""
+    if raw in (None, ""):
+        return {}
+    if isinstance(raw, dict):
+        return copy.deepcopy(raw)
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    return None
+
+
+def _sub_dict(container, key):
+    value = container.get(key)
+    return dict(value) if isinstance(value, dict) else {}
+
+
+def _dict_list(raw, limit=20):
+    """Only dict rows from an untrusted list, capped to keep uploads bounded."""
+    if not isinstance(raw, list):
+        return []
+    return [dict(item) for item in raw[:limit] if isinstance(item, dict)]
+
+
+def _first_present(payload, *keys):
+    """First non-empty alias value (blank flat aliases never wipe JSON)."""
+    for key in keys:
+        if key in payload:
+            value = payload.get(key)
+            if value not in (None, ""):
+                return value
+    return None
+
+
+def _first_validation_message(exc):
+    detail = getattr(exc, "detail", None)
+    if isinstance(detail, dict) and detail:
+        first = next(iter(detail.values()))
+        return str(first[0] if isinstance(first, list) else first)
+    if isinstance(detail, list) and detail:
+        return str(detail[0])
+    return str(detail or "Invalid application data.")
 
 
 def _next_application_no():
@@ -166,22 +232,80 @@ class AdmissionApplicationPublicView(APIView):
 
         name = _clean(payload.get("name"), 255)
         gender = str(payload.get("gender") or "").strip().lower()
-        guardian_name = _clean(
-            payload.get("guardianName") or payload.get("guardian_name"), 255
+
+        profile_in = _nested_object(payload.get("profile"))
+        if profile_in is None:
+            return _bad_request({"profile": "Invalid profile payload."})
+        extra_in = _nested_object(payload.get("extra"))
+        if extra_in is None:
+            return _bad_request({"extra": "Invalid extra payload."})
+
+        profile = {
+            "dateOfBirth": profile_in.get("dateOfBirth") or "",
+            "bloodGroup": profile_in.get("bloodGroup") or "",
+            "nationality": profile_in.get("nationality") or "",
+            "presentAddress": profile_in.get("presentAddress") or "",
+            "permanentAddress": profile_in.get("permanentAddress") or "",
+            "father": _sub_dict(profile_in, "father"),
+            "mother": _sub_dict(profile_in, "mother"),
+            "guardian": _sub_dict(profile_in, "guardian"),
+            "primaryPhone": profile_in.get("primaryPhone") or "",
+        }
+        # Legacy flat aliases (older clients / simple clients) fill or
+        # override the matching nested slot; blank aliases never wipe JSON.
+        legacy_map = (
+            (("dateOfBirth", "date_of_birth"), "dateOfBirth", None),
+            (("bloodGroup", "blood_group"), "bloodGroup", None),
+            (("nationality",), "nationality", None),
+            (("address", "presentAddress", "present_address"), "presentAddress", None),
+            (("permanentAddress", "permanent_address"), "permanentAddress", None),
+            (("primaryPhone", "primary_phone"), "primaryPhone", None),
+            (("guardianName", "guardian_name"), "guardian", "name"),
+            (("guardianPhone", "guardian_phone"), "guardian", "phone"),
+            (("guardianPhone2", "guardian_phone2"), "guardian", "altPhone"),
         )
-        guardian_phone = _valid_phone(
-            payload.get("guardianPhone") or payload.get("guardian_phone")
+        for keys, target, sub in legacy_map:
+            value = _first_present(payload, *keys)
+            if value is None:
+                continue
+            if sub is None:
+                profile[target] = str(value).strip()
+            else:
+                profile[target][sub] = str(value).strip()
+
+        extra = {
+            "schemaVersion": 1,
+            "previousInstitute": _sub_dict(extra_in, "previousInstitute"),
+            "academicRecords": _dict_list(extra_in.get("academicRecords")),
+            "documents": _dict_list(extra_in.get("documents")),
+        }
+        institute_name_in = _first_present(payload, "instituteName", "institute_name")
+        if institute_name_in is not None:
+            extra["previousInstitute"]["name"] = str(institute_name_in).strip()
+        institute_addr_in = _first_present(
+            payload, "instituteAddress", "institute_address"
         )
-        address = _clean(payload.get("address"), 2000)
+        if institute_addr_in is not None:
+            extra["previousInstitute"]["address"] = str(institute_addr_in).strip()
+
+        # Coerce nested text so a stray JSON value can never crash validation.
+        for slot in ("father", "mother"):
+            section = profile[slot]
+            for key in ("name", "occupation"):
+                section[key] = str(section.get(key) or "").strip()
+            section["phone"] = str(section.get("phone") or "").strip()
+        guardian_in = profile["guardian"]
+        for key in ("name", "relationship", "phone", "altPhone"):
+            guardian_in[key] = str(guardian_in.get(key) or "").strip()
 
         errors = {}
         if len(name) < 2:
             errors["name"] = "Student name is required."
         if gender not in AdmissionApplication.Gender.values:
             errors["gender"] = "Please select a gender."
-        birth = _parse_date(
-            payload.get("dateOfBirth") or payload.get("date_of_birth")
-        )
+
+        birth = _parse_date(profile.get("dateOfBirth"))
+        profile["dateOfBirth"] = birth.isoformat() if birth else ""
         if birth is None:
             errors["dateOfBirth"] = "A valid date of birth is required."
         elif birth > local_today():
@@ -190,34 +314,132 @@ class AdmissionApplicationPublicView(APIView):
         unit = Unit.objects.filter(public_id=class_id).first()
         if unit is None:
             errors["classId"] = "Please choose the class you are applying for."
-        if len(guardian_name) < 2:
-            errors["guardianName"] = "Guardian name is required."
-        if not guardian_phone:
-            errors["guardianPhone"] = "A valid guardian phone number is required."
-        if len(address) < 4:
-            errors["address"] = "Please provide the full address."
-        if errors:
-            return Response(
-                {
-                    "success": False,
-                    "message": "Please correct the highlighted fields.",
-                    "errors": errors,
-                },
-                status=400,
-            )
 
-        # Optional fields only the listed shapes are accepted.
-        blood = str(
-            payload.get("bloodGroup") or payload.get("blood_group") or ""
-        ).strip()
-        if blood not in AdmissionApplication.BLOOD_GROUPS:
-            blood = ""
-        guardian_phone2 = _valid_phone(
-            payload.get("guardianPhone2") or payload.get("guardian_phone2")
-        )
-        institute_name = _clean(
-            payload.get("instituteName") or payload.get("institute_name"), 255
-        )
+        # Normalize / validate the phone numbers in each profile slot.
+        for slot, field_key in (
+            ("father", "fatherPhone"),
+            ("mother", "motherPhone"),
+            ("guardian", "guardianPhone"),
+        ):
+            raw_phone = profile[slot]["phone"]
+            if not raw_phone:
+                profile[slot]["phone"] = ""
+                continue
+            valid_phone = _valid_phone(raw_phone)
+            if valid_phone:
+                profile[slot]["phone"] = valid_phone
+            else:
+                profile[slot]["phone"] = ""
+                errors[field_key] = (
+                    "A valid guardian phone number is required."
+                    if slot == "guardian"
+                    else "Enter a valid mobile number (01XXXXXXXXX)."
+                )
+        alt_raw = guardian_in["altPhone"]
+        if alt_raw:
+            alt_phone = _valid_phone(alt_raw)
+            if alt_phone:
+                guardian_in["altPhone"] = alt_phone
+            else:
+                guardian_in["altPhone"] = ""
+                errors["guardianPhone2"] = "Enter a valid mobile number (01XXXXXXXXX)."
+        else:
+            guardian_in["altPhone"] = ""
+
+        if len(guardian_in["name"]) < 2:
+            errors["guardianName"] = "Guardian name is required."
+        if not guardian_in["phone"] and "guardianPhone" not in errors:
+            errors["guardianPhone"] = "A valid guardian phone number is required."
+
+        blood = str(profile.get("bloodGroup") or "").strip().upper()
+        if blood and blood not in AdmissionApplication.BLOOD_GROUPS:
+            errors["bloodGroup"] = "Select a valid blood group."
+        profile["bloodGroup"] = blood if blood in AdmissionApplication.BLOOD_GROUPS else ""
+
+        present = _clean(profile.get("presentAddress"), 2000)
+        profile["presentAddress"] = present
+        if len(present) < 4:
+            errors["address"] = "Please provide the full address."
+        profile["permanentAddress"] = _clean(profile.get("permanentAddress"), 2000)
+
+        # Primary phone tick: an explicit slot wins, otherwise fall back to
+        # guardian → father → mother (same order as students).
+        primary = str(profile.get("primaryPhone") or "").strip().lower()
+        slot_phones = {
+            slot: profile[slot]["phone"] for slot in ("father", "mother", "guardian")
+        }
+        if primary and primary not in slot_phones:
+            errors["primaryPhone"] = "Primary phone must be father, mother or guardian."
+            primary = ""
+        elif primary and not slot_phones[primary]:
+            errors["primaryPhone"] = "Tick a phone number that has been entered."
+            primary = ""
+        if not primary:
+            primary = next(
+                (slot for slot in ("guardian", "father", "mother") if slot_phones[slot]),
+                "",
+            )
+        profile["primaryPhone"] = primary
+
+        if errors:
+            return _bad_request(errors)
+
+        # Attach applicant files to the extra rows. Client-supplied media
+        # paths are dropped first so an application can only reference files
+        # uploaded in this very request.
+        uploaded_paths = []
+        for index, row in enumerate(extra["academicRecords"]):
+            row.pop("document", None)
+            row.pop("url", None)
+            upload = request.FILES.get(f"recordFile_{index}")
+            if not upload:
+                continue
+            try:
+                rel = save_document(
+                    upload, "applications", f"{name}-academic-{index + 1}"
+                )
+            except ValueError as exc:
+                errors[f"recordFile_{index}"] = str(exc)
+            else:
+                row["document"] = rel
+                uploaded_paths.append(rel)
+        for index, row in enumerate(extra["documents"]):
+            row.pop("path", None)
+            row.pop("url", None)
+            upload = request.FILES.get(f"documentFile_{index}")
+            if not upload:
+                continue
+            try:
+                rel = save_document(
+                    upload, "applications", f"{name}-document-{index + 1}"
+                )
+            except ValueError as exc:
+                errors[f"documentFile_{index}"] = str(exc)
+            else:
+                row["path"] = rel
+                uploaded_paths.append(rel)
+
+        def _cleanup_uploads():
+            for rel_path in uploaded_paths:
+                delete_photo(rel_path)
+
+        if errors:
+            _cleanup_uploads()
+            return _bad_request(errors)
+
+        try:
+            profile = clean_student_profile(profile, None)
+        except ValidationError as exc:
+            _cleanup_uploads()
+            return _bad_request({"profile": _first_validation_message(exc)})
+        try:
+            extra = clean_student_extra(extra, None)
+        except ValidationError as exc:
+            _cleanup_uploads()
+            return _bad_request({"extra": _first_validation_message(exc)})
+        resolved_slot, primary_phone = resolved_primary_phone(profile)
+        profile["primaryPhone"] = resolved_slot if primary_phone else ""
+
         note = _clean(payload.get("note"), 1000)
 
         photo_rel = ""
@@ -226,16 +448,17 @@ class AdmissionApplicationPublicView(APIView):
             try:
                 photo_rel = save_photo(upload, "applications", name)
             except ValueError as exc:
+                _cleanup_uploads()
                 return Response(
                     {"success": False, "message": str(exc), "errors": {"photo": str(exc)}},
                     status=400,
                 )
 
-        # Duplicate guard: same name + same guardian phone within a week is
+        # Duplicate guard: same name + same primary phone within a week is
         # almost surely the same child re-submitted (a sibling shares the
         # phone too, hence name match as well). Keep the row — flag it.
         is_duplicate = AdmissionApplication.objects.filter(
-            guardian_phone=guardian_phone,
+            guardian_phone=primary_phone,
             name__iexact=name,
             created_at__gte=timezone.now() - timedelta(days=7),
         ).exists()
@@ -252,19 +475,22 @@ class AdmissionApplicationPublicView(APIView):
         if sec_id and unit:
             section = Section.objects.filter(public_id=sec_id, unit=unit).first()
 
+        guardian = profile["guardian"]
         row = AdmissionApplication.objects.create(
             application_no=_next_application_no(),
             name=name,
             gender=gender,
             date_of_birth=birth,
-            blood_group=blood,
+            blood_group=profile["bloodGroup"],
             photo=photo_rel,
-            address=address,
-            institute_name=institute_name,
+            address=profile["presentAddress"],
+            institute_name=extra["previousInstitute"]["name"],
             note=note,
-            guardian_name=guardian_name,
-            guardian_phone=guardian_phone,
-            guardian_phone2=guardian_phone2,
+            profile=profile,
+            extra=extra,
+            guardian_name=guardian["name"],
+            guardian_phone=primary_phone,
+            guardian_phone2=guardian["altPhone"],
             unit=unit,
             department=department,
             section=section,

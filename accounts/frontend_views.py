@@ -117,7 +117,10 @@ def sync_parent_login(student, phone, guardian_name="", previous_phone=""):
         return None
 
     def holds(ref):
-        return str(ref.get("id", "")) == str(student.pk)
+        # children_refs rows are {"id": pk} dicts, with bare pks from older rows.
+        if isinstance(ref, dict):
+            return str(ref.get("id", "")) == str(student.pk)
+        return str(ref) == str(student.pk)
 
     previous = normalize_phone(previous_phone)
     if previous and previous != norm:
