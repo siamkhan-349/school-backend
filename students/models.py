@@ -1,4 +1,5 @@
 import datetime
+from decimal import Decimal
 
 from django.db import models
 
@@ -74,7 +75,8 @@ class Student(TimeStampedModel, StatusModel):
     # Contact for a student is the guardian's: a school has no student panel,
     # so Guardian.phone (the selected primary contact) is the number SMS and
     # calls use.
-    roll = models.PositiveIntegerField(null=True, blank=True)
+    # Student ID/Roll: alphanumeric text ("10", "U-1", "A-12"), blank = none.
+    roll = models.CharField(max_length=32, null=True, blank=True)
     unit = models.ForeignKey(
         "academics.Unit",
         on_delete=models.CASCADE,
@@ -201,8 +203,14 @@ class Student(TimeStampedModel, StatusModel):
         if reset is not None and reset.promotion_date is not None:
             receipts = receipts.filter(payment_date__gte=reset.promotion_date)
         paid = receipts.aggregate(s=Sum("paid"))["s"] or 0
-        self.paid_amount = paid
-        self.due_amount = (self.total_amount or 0) - self.paid_amount
+        self.paid_amount = Decimal(str(paid))
+        total = (
+            self.total_amount
+            if isinstance(self.total_amount, Decimal)
+            else Decimal(str(self.total_amount or 0))
+        )
+        self.total_amount = total
+        self.due_amount = round(total - self.paid_amount, 2)
         self.save(update_fields=["paid_amount", "due_amount"])
 
 
@@ -356,8 +364,8 @@ class StudentPromotion(TimeStampedModel, PublicIdModel):
         blank=True,
         related_name="promotions_to",
     )
-    from_roll = models.PositiveIntegerField(null=True, blank=True)
-    to_roll = models.PositiveIntegerField(null=True, blank=True)
+    from_roll = models.CharField(max_length=32, null=True, blank=True)
+    to_roll = models.CharField(max_length=32, null=True, blank=True)
     promotion_date = models.DateField(db_index=True)
     fee_handling = models.CharField(
         max_length=20,
@@ -438,7 +446,7 @@ class StudentEnrollment(TimeStampedModel, PublicIdModel):
         related_name="enrollments",
         db_index=True,
     )
-    roll = models.PositiveIntegerField(null=True, blank=True)
+    roll = models.CharField(max_length=32, null=True, blank=True)
     status = models.CharField(
         max_length=20, choices=Status.choices, default=Status.ACTIVE, db_index=True
     )

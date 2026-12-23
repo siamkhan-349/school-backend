@@ -440,6 +440,120 @@ class StudentCreateTests(BulkStudentTestsBase):
         self.assertEqual(student.blood_group, "")
 
 
+class RollFormatTests(BulkStudentTestsBase):
+    """Rolls are alphanumeric text: plain numbers and IDs like U-1."""
+
+    def setUp(self):
+        super().setUp()
+        # A running session so admission also writes the enrollment row the
+        # roll assertion checks.
+        AcademicSession.objects.create(
+            label="2026",
+            start_date=date(2026, 1, 1),
+            end_date=date(2026, 12, 31),
+            is_current=True,
+            public_id="ses_2026",
+        )
+
+    def _create(self, **extra):
+        payload = {
+            "name": "Nadia",
+            "gender": "female",
+            "status": "active",
+            "unitId": self.unit.public_id,
+            "batchId": self.section.public_id,
+        }
+        payload.update(extra)
+        return self.client.post("/students", payload, format="json")
+
+    def test_accepts_an_alphanumeric_roll_like_u1(self):
+        response = self._create(roll="U-1")
+
+        self.assertEqual(response.status_code, 201, response.data)
+        student = Student.objects.get(name="Nadia")
+        self.assertEqual(student.roll, "U-1")
+        self.assertEqual(response.data["data"]["roll"], "U-1")
+        enrollment = StudentEnrollment.objects.get(student=student)
+        self.assertEqual(enrollment.roll, "U-1")
+
+    def test_trims_whitespace_around_the_roll(self):
+        response = self._create(roll="  U-1  ")
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(Student.objects.get(name="Nadia").roll, "U-1")
+
+    def test_refuses_a_duplicate_alphanumeric_roll_ignoring_case(self):
+        self._create(roll="U-1")
+
+        response = self._create(name="Other", roll="u-1")
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn("roll", response.data["errors"])
+
+    def test_refuses_symbols_that_are_not_part_of_a_roll(self):
+        response = self._create(roll="U@1")
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn("roll", response.data["errors"])
+        self.assertEqual(Student.objects.count(), 0)
+
+    def test_students_are_ordered_numerically_then_by_id(self):
+        for name, roll in [("Ten", "10"), ("Two", "2"), ("Unit", "U-1"), ("One", "1")]:
+            self._create(name=name, roll=roll)
+
+        response = self.client.get("/students?perPage=100")
+
+        self.assertEqual(response.status_code, 200, response.data)
+        names = [row["name"] for row in response.data["data"]["items"]]
+        self.assertEqual(names, ["One", "Two", "Ten", "Unit"])
+
+    def test_numeric_roll_skips_ids_and_non_ascii_digits(self):
+        from students.rolls import numeric_roll
+
+        self.assertEqual(numeric_roll("10"), 10)
+        self.assertIsNone(numeric_roll("U-1"))
+        # isdigit() is true for superscripts that int() would crash on.
+        self.assertIsNone(numeric_roll("²"))
+
+    def test_explicit_roll_ordering_stays_natural(self):
+        for name, roll in [("Ten", "10"), ("Two", "2"), ("Unit", "U-1"), ("One", "1")]:
+            self._create(name=name, roll=roll)
+
+        response = self.client.get("/students?perPage=100&ordering=roll")
+        self.assertEqual(response.status_code, 200, response.data)
+        names = [row["name"] for row in response.data["data"]["items"]]
+        self.assertEqual(names, ["One", "Two", "Ten", "Unit"])
+
+        response = self.client.get("/students?perPage=100&ordering=-roll")
+        names = [row["name"] for row in response.data["data"]["items"]]
+        self.assertEqual(names, ["Unit", "Ten", "Two", "One"])
+
+    def test_bulk_import_scopes_rolls_to_the_named_section(self):
+        from academics.models import Section
+
+        second = Section.objects.create(label="Section 2", unit=self.unit)
+        records = [
+            {"name": "Asha", "roll": "U-1", "unitId": self.unit.public_id,
+             "batchId": self.section.public_id},
+            {"name": "Rahim", "roll": "U-1", "unitId": self.unit.public_id,
+             "batchId": second.public_id},
+        ]
+        first = self.client.post("/students/bulk", {"records": records}, format="json")
+        self.assertEqual(first.status_code, 201, first.data)
+        self.assertEqual(len(first.data["data"]["created"]), 2)
+        self.assertEqual(Student.objects.filter(roll="U-1").count(), 2)
+
+        second_pass = self.client.post(
+            "/students/bulk",
+            {"records": [{**records[1], "name": "Rahim Uddin"}]},
+            format="json",
+        )
+        self.assertEqual(second_pass.status_code, 200, second_pass.data)
+        self.assertEqual(len(second_pass.data["data"]["updated"]), 1)
+        self.assertEqual(Student.objects.get(section=self.section).name, "Asha")
+        self.assertEqual(Student.objects.get(section=second).name, "Rahim Uddin")
+
+
 class AdmissionSessionTests(BulkStudentTestsBase):
     """The admission form's Session dropdown decides the enrollment year.
 
@@ -629,6 +743,43 @@ class StudentChargingTests(BulkStudentTestsBase):
         self.assertEqual(float(student.total_amount), 15000)
         self.assertEqual(float(student.due_amount), 15000)
 
+    def test_editing_a_student_that_has_a_payment_does_not_crash_on_totals(self):
+        """paid_amount comes back from recalculate_fees as Decimal; mixing it
+        with a float total crashed every edit of a student with a receipt."""
+        Subject.objects.create(label="Bangla")
+        self._create(subjects=["Bangla"], totalAmount=20000)
+        student = Student.objects.get(name="Nadia")
+        Payment.objects.create(
+            student=student,
+            amount=5000,
+            paid=5000,
+            status=Payment.Status.PAID,
+            payment_date=date(2026, 1, 10),
+            receipt_number="RCPT-EDIT-1",
+        )
+        student.recalculate_fees()
+        student.refresh_from_db()
+        self.assertEqual(float(student.paid_amount), 5000)
+
+        response = self.client.patch(
+            f"/students/{student.pk}",
+            {
+                "name": "Nadia Akter",
+                "roll": "U-1",
+                "totalAmount": 15000,
+                "subjects": ["Bangla"],
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        student.refresh_from_db()
+        self.assertEqual(student.name, "Nadia Akter")
+        self.assertEqual(student.roll, "U-1")
+        self.assertEqual(float(student.total_amount), 15000)
+        self.assertEqual(float(student.paid_amount), 5000)
+        self.assertEqual(float(student.due_amount), 10000)
+
 
 class BulkPromoteTests(BulkStudentTestsBase):
     """Promotion moves the student, records where they came from and charges
@@ -703,7 +854,7 @@ class BulkPromoteTests(BulkStudentTestsBase):
         self.student.refresh_from_db()
         self.assertEqual(self.student.unit, self.to_unit)
         self.assertEqual(self.student.section, self.to_section)
-        self.assertEqual(self.student.roll, 5)
+        self.assertEqual(self.student.roll, "5")
         # Only the ticked fee, at the overridden amount.
         self.assertEqual(float(self.student.total_amount), 900)
         self.assertEqual(float(self.student.due_amount), 900)
@@ -716,8 +867,8 @@ class BulkPromoteTests(BulkStudentTestsBase):
         # so the audit trail claimed the target section was also the source.
         self.assertEqual(history.from_section, self.section)
         self.assertEqual(history.to_section, self.to_section)
-        self.assertEqual(history.from_roll, 12)
-        self.assertEqual(history.to_roll, 5)
+        self.assertEqual(history.from_roll, "12")
+        self.assertEqual(history.to_roll, "5")
 
         fee_rows = list(self.student.fee_breakdown.all())
         self.assertEqual(
@@ -897,6 +1048,30 @@ class BulkPromoteTests(BulkStudentTestsBase):
         self.student.refresh_from_db()
         self.assertEqual(float(self.student.paid_amount), 900)
         self.assertEqual(float(self.student.due_amount), 0)
+
+    def test_manual_promotion_accepts_an_alphanumeric_roll(self):
+        response = self._promote(manualRolls={str(self.student.pk): "U-1"})
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.student.refresh_from_db()
+        self.assertEqual(self.student.roll, "U-1")
+        history = StudentPromotion.objects.get(student=self.student)
+        self.assertEqual(history.to_roll, "U-1")
+        self.assertEqual(history.from_roll, "12")
+
+    def test_auto_rolls_skip_alphanumeric_ids_and_use_the_numeric_max(self):
+        Student.objects.create(
+            name="Alpha", unit=self.to_unit, section=self.to_section, roll="U-1"
+        )
+        Student.objects.create(
+            name="Ten", unit=self.to_unit, section=self.to_section, roll="10"
+        )
+        # Merit without a published exam falls back to auto numbering.
+        response = self._promote(rollStrategy="merit")
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.student.refresh_from_db()
+        self.assertEqual(self.student.roll, "11")
 
     def test_target_section_is_named_explicitly_for_a_sectionless_student(self):
         self.student.section = None

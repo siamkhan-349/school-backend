@@ -16,6 +16,7 @@ from core.photos import photo_url
 from core.school import alias_params, error, grade_from_marks
 from staff.models import TeacherSubject
 from students.models import Student
+from students.rolls import order_by_roll
 from students.permissions import MANAGEMENT_ROLES
 
 from .models import ExamSubject, Exam, ResultEntry
@@ -496,7 +497,7 @@ class SchoolResultViewSet(EnvelopeMixin, ModelViewSet):
                 roster = roster.filter(section=exam.section)
             if exam.department is not None:
                 roster = roster.filter(department=exam.department)
-            roster = roster.order_by("roll", "name")
+            roster = order_by_roll(roster, after=["name"])
             subjects = list(exam.subjects.all())
             by_student = {}
             for m in exam.entries.select_related("student", "subject"):

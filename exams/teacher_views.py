@@ -18,6 +18,7 @@ from core.models import SystemConfig
 from core.photos import photo_url
 from core.school import alias_params, error
 from students.models import Student
+from students.rolls import order_by_roll
 
 from .models import Exam, ResultEntry
 from .school_views import _save_subject_config, exam_entry_mode, serialize_subject
@@ -279,7 +280,7 @@ class TeacherExamViewSet(EnvelopeMixin, ModelViewSet):
                     for sub in subs
                 },
             }
-            for s in roster.order_by("roll", "name")
+            for s in order_by_roll(roster, after=["name"])
         ]
         return ok(
             {

@@ -1,9 +1,10 @@
 """Frontend-facing student API (bare routes, camelCase, envelope-wrapped)."""
 
 import datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
-from django.db.models import Max, Q
+from django.db import IntegrityError
+from django.db.models import Q
 from rest_framework import serializers, status as http_status
 from rest_framework.decorators import action
 from rest_framework.filters import OrderingFilter
@@ -41,6 +42,7 @@ from .models import (
     student_pks,
 )
 from .permissions import IsAdminWriteOrReadOnly, IsManagementStaffOrReadOnly
+from .rolls import normalize_roll, numeric_roll, order_by_roll
 
 
 def resolve_subject(label, unit=None):
@@ -56,13 +58,17 @@ def resolve_subject(label, unit=None):
 
 
 def _clean_roll(value):
-    """A roll as the integer the column holds, or None for none/blank/unreadable."""
-    if value in (None, "", "0"):
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
+    """A roll as stored text ("10", "U-1"), or None for blank. Raises ValueError."""
+    return normalize_roll(value)
+
+
+def _next_numeric_roll(unit):
+    """Highest plain-number roll in the class; alphanumeric IDs like U-1 are skipped."""
+    values = Student.objects.filter(unit=unit, roll__isnull=False).values_list(
+        "roll", flat=True
+    )
+    numbers = [n for n in (numeric_roll(v) for v in values) if n is not None]
+    return max(numbers, default=0)
 
 
 # Spreadsheets speak 1/0, single entry speaks words: map them first so a row
@@ -515,7 +521,9 @@ class StudentFrontSerializer(serializers.Serializer):
     instituteName = serializers.CharField(
         required=False, allow_blank=True, write_only=True
     )
-    roll = serializers.CharField(required=False, allow_blank=True)
+    roll = serializers.CharField(
+        required=False, allow_blank=True, allow_null=True
+    )
     admissionDate = serializers.DateField(
         source="admission_date", required=False, allow_null=True
     )
@@ -693,12 +701,10 @@ class StudentFrontSerializer(serializers.Serializer):
         return data
 
     def validate_roll(self, value):
-        if value in (None, "", "0"):
-            return None
         try:
-            return int(value)
-        except (TypeError, ValueError):
-            raise serializers.ValidationError("Invalid roll.")
+            return normalize_roll(value)
+        except ValueError as exc:
+            raise serializers.ValidationError(str(exc))
 
     def validate_cardId(self, value):
         """A card number names at most one student (blank = no card yet)."""
@@ -754,7 +760,7 @@ class StudentFrontSerializer(serializers.Serializer):
         )
         if unit_obj and section_obj and roll:
             qs = Student.objects.filter(
-                unit=unit_obj, section=section_obj, roll=roll
+                unit=unit_obj, section=section_obj, roll__iexact=roll
             )
             if instance is not None:
                 qs = qs.exclude(pk=instance.pk)
@@ -1183,12 +1189,25 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
             qs = self.queryset.filter(pk__in=my_students(user).values("pk"))
         else:
             qs = self.queryset.all()
-        return apply_student_filters(qs, self.request.query_params)
+        qs = apply_student_filters(qs, self.request.query_params)
+        # Natural roster order: 2 before 10, numeric rolls before IDs like U-1.
+        return order_by_roll(qs, before=["unit__label", "section__label"])
 
     def list(self, request, *args, **kwargs):
+        base = self.get_queryset()
+        qs = self.filter_queryset(base)
+        ordering = str(request.query_params.get("ordering") or "").strip()
+        if ordering in ("roll", "-roll"):
+            # OrderingFilter would sort the CharField textually ("10" before "2");
+            # keep the natural roster order (numbers numerically, then IDs).
+            qs = order_by_roll(
+                base,
+                before=["unit__label", "section__label"],
+                descending=ordering.startswith("-"),
+            )
         return paginated_list(
             self,
-            self.filter_queryset(self.get_queryset()),
+            qs,
             StudentFrontSerializer,
             message="Students fetched",
         )
@@ -1203,26 +1222,38 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
         fall back to the merged structure sum here so the API and the UI
         can never disagree.
         """
+        def _decimal(value):
+            try:
+                return Decimal(str(value or 0))
+            except (InvalidOperation, TypeError, ValueError):
+                return None
+
         changed = False
         if payload.get("totalAmount") is not None:
-            try:
-                obj.total_amount = float(payload["totalAmount"] or 0)
+            amount = _decimal(payload["totalAmount"])
+            if amount is not None:
+                obj.total_amount = amount
                 changed = True
-            except (TypeError, ValueError):
-                pass
         elif not (obj.total_amount or 0):
             struct_total = StudentViewSet._structure_total(obj)
             if struct_total:
                 obj.total_amount = struct_total
                 changed = True
         if payload.get("paidAmount") is not None:
-            try:
-                obj.paid_amount = float(payload["paidAmount"] or 0)
+            amount = _decimal(payload["paidAmount"])
+            if amount is not None:
+                obj.paid_amount = amount
                 changed = True
-            except (TypeError, ValueError):
-                pass
         if changed:
-            obj.due_amount = round((obj.total_amount or 0) - (obj.paid_amount or 0), 2)
+            # Both columns are DecimalField: keep the in-memory values as
+            # Decimal too. Mixing float + Decimal here crashed edits on any
+            # student who already had a payment (paid_amount came back as
+            # Decimal from recalculate_fees, total_amount was set as float).
+            total = _decimal(obj.total_amount) or Decimal(0)
+            paid = _decimal(obj.paid_amount) or Decimal(0)
+            obj.total_amount = total
+            obj.paid_amount = paid
+            obj.due_amount = round(total - paid, 2)
             obj.save(update_fields=["total_amount", "paid_amount", "due_amount"])
         return obj
 
@@ -1471,7 +1502,13 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
                 roll = _clean_roll(row.get("roll"))
                 student = None
                 if roll is not None:
-                    student = Student.objects.filter(unit=unit, roll=roll).first()
+                    matches = Student.objects.filter(unit=unit, roll__iexact=roll)
+                    if section is not None:
+                        # The same roll may exist in another section of the
+                        # class; a sheet that names its section must only
+                        # update/upsert inside that section.
+                        matches = matches.filter(section=section)
+                    student = matches.first()
                 if student is None:
                     student = Student(
                         unit=unit,
@@ -1566,6 +1603,13 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
                 errors.append({"row": row_number, "message": str(exc)})
             except serializers.ValidationError as exc:
                 errors.append({"row": row_number, "message": str(exc.messages[0])})
+            except IntegrityError:
+                errors.append(
+                    {
+                        "row": row_number,
+                        "message": f"Roll {roll} is already taken in this class and section.",
+                    }
+                )
         return ok(
             {"created": created, "updated": updated, "errors": errors},
             message=(
@@ -1734,10 +1778,8 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
         )
 
         # Assign rolls based on merit rank
-        # Start from max existing roll + 1
-        max_roll = (
-            Student.objects.filter(unit=to_unit).aggregate(m=Max("roll"))["m"] or 0
-        )
+        # Start from max existing numeric roll + 1
+        max_roll = _next_numeric_roll(to_unit)
 
         merit_rolls = {}
         for i, stu in enumerate(sorted_targets):
@@ -1808,18 +1850,18 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
         manual_rolls = request.data.get("manualRolls") or {}
         if not isinstance(manual_rolls, dict):
             manual_rolls = {}
-        # Normalize keys to strings, values to positive ints. A blank/cleared
-        # input must not crash the request with a ValueError.
+        # Normalize keys to strings and values to roll text ("5", "U-1").
+        # A blank/cleared or unreadable input must not crash the request.
         normalized_rolls = {}
         for key, value in manual_rolls.items():
             key = str(key).strip()
             if not key:
                 continue
             try:
-                roll = int(value)
-            except (TypeError, ValueError):
+                roll = normalize_roll(value)
+            except ValueError:
                 continue
-            if roll >= 1:
+            if roll:
                 normalized_rolls[key] = roll
         manual_rolls = normalized_rolls
         if fee_handling == "custom":
@@ -2033,26 +2075,24 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
             for stu in targets:
                 roll = manual_rolls.get(str(stu.pk))
                 if not roll:
-                    return error(f"Enter a new roll number for {stu.name}.")
+                    return error(f"Enter a new Student ID/Roll for {stu.name}.")
                 to_section = resolved_sections[stu.pk]
-                key = (to_section.pk if to_section else None, roll)
+                key = (to_section.pk if to_section else None, roll.lower())
                 if key in used_rolls:
                     return error(
                         f"Roll {roll} is used more than once in the target section."
                     )
                 used_rolls.add(key)
                 if Student.objects.filter(
-                    unit=to_unit, section=to_section, roll=roll
+                    unit=to_unit, section=to_section, roll__iexact=roll
                 ).exists():
                     return error(
                         f"Roll {roll} already exists in target class/section "
                         f"for student {stu.name}."
                     )
 
-        # Find max existing roll in to_unit (for auto/continue fallback)
-        max_roll = (
-            Student.objects.filter(unit=to_unit).aggregate(m=Max("roll"))["m"] or 0
-        )
+        # Find max existing numeric roll in to_unit (for auto/continue fallback)
+        max_roll = _next_numeric_roll(to_unit)
 
         # The fee cards the admin ticked are the contract: charge exactly those
         # fee names, at each student's own section/department amount. A legacy

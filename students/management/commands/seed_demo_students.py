@@ -15,6 +15,8 @@ from decimal import Decimal
 
 from django.core.management.base import BaseCommand
 
+from students.rolls import numeric_roll
+
 MALE_FIRST = [
     "Rakibul", "Tanvir", "Mehedi", "Ariful", "Sakib", "Naim", "Fahim", "Rifat",
     "Tamim", "Hasan", "Mahmud", "Rahad", "Siam", "Tanjid", "Farhan", "Ibrahim",
@@ -108,12 +110,13 @@ class Command(BaseCommand):
         next_roll = {}
         for unit in units:
             for section in Section.objects.filter(unit=unit):
-                top = (
-                    Student.objects.filter(unit=unit, section=section)
-                    .order_by("-roll")
-                    .first()
-                )
-                next_roll[(unit.id, section.id)] = (top.roll or 0) + 1 if top and top.roll else 1
+                existing = Student.objects.filter(
+                    unit=unit, section=section, roll__isnull=False
+                ).values_list("roll", flat=True)
+                numbers = [
+                    n for n in (numeric_roll(value) for value in existing) if n is not None
+                ]
+                next_roll[(unit.id, section.id)] = max(numbers, default=0) + 1
 
         used_gphones = set(
             Guardian.objects.exclude(phone="").values_list("phone", flat=True)

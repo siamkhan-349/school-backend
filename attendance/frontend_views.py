@@ -12,6 +12,7 @@ from core.permissions import ModuleGatePermission
 from core.photos import photo_url
 from core.school import alias_params, error
 from students.models import Student, student_pks
+from students.rolls import order_by_roll
 from students.permissions import (
     IsAdminWriteOrReadOnly,
     IsManagementRole,
@@ -304,7 +305,7 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
             parent_ids = self._parent_student_ids()
             if parent_ids is not None:
                 roster = roster.filter(pk__in=parent_ids)
-            roster = roster.order_by("roll", "name")
+            roster = order_by_roll(roster, after=["name"])
             # `saved` must be THIS day's rows only. get_queryset() drops a
             # `date` on direct GETs (the DRF filter-backend path expects it,
             # this viewset has none), so an unfiltered build mixed every day
