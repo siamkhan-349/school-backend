@@ -1238,28 +1238,38 @@ def apply_student_filters(qs, params):
     return qs
 
 
+def student_front_queryset():
+    """Student rows with every relation the front serializer reads prefetched.
+
+    Shared by the roster endpoints and /payments/dues so a custom student
+    queryset cannot silently lose the enrollments prefetch (each student used
+    to run 5+ lazy queries there: enrollment + session/unit/section/dept).
+    """
+    return Student.objects.select_related(
+        "unit", "section", "department", "guardian"
+    ).prefetch_related(
+        # Prefetch with select_related: one query per relation instead of a
+        # separate query for every nested FK (subject, fee item, session...).
+        Prefetch(
+            "studentsubjects",
+            queryset=StudentSubject.objects.select_related("subject"),
+        ),
+        Prefetch(
+            "fee_breakdown",
+            queryset=StudentFee.objects.select_related("fee_item"),
+        ),
+        Prefetch(
+            "enrollments",
+            queryset=StudentEnrollment.objects.select_related(
+                "session", "unit", "section", "department"
+            ),
+        ),
+    )
+
+
 class StudentViewSet(EnvelopeMixin, ModelViewSet):
-    queryset = (
-        Student.objects.select_related("unit", "section", "department", "guardian")
-        .prefetch_related(
-            # Prefetch with select_related: one query per relation instead of a
-            # separate query for every nested FK (subject, fee item, session...).
-            Prefetch(
-                "studentsubjects",
-                queryset=StudentSubject.objects.select_related("subject"),
-            ),
-            Prefetch(
-                "fee_breakdown",
-                queryset=StudentFee.objects.select_related("fee_item"),
-            ),
-            Prefetch(
-                "enrollments",
-                queryset=StudentEnrollment.objects.select_related(
-                    "session", "unit", "section", "department"
-                ),
-            ),
-        )
-        .order_by("unit__label", "section__label", "roll")
+    queryset = student_front_queryset().order_by(
+        "unit__label", "section__label", "roll"
     )
     serializer_class = StudentFrontSerializer
     pagination_class = EnvelopePagination

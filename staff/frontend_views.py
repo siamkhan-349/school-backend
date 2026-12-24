@@ -428,7 +428,7 @@ def apply_teacher_filters(qs, params):
 
 
 class TeacherViewSet(EnvelopeMixin, ModelViewSet):
-    queryset = Teacher.objects.select_related("employee__user").order_by("name")
+    queryset = Teacher.objects.select_related("employee__user", "pay_type").order_by("name")
     serializer_class = TeacherFrontSerializer
     pagination_class = EnvelopePagination
     lookup_field = "public_id"

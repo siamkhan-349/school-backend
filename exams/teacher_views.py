@@ -10,7 +10,7 @@ teacher's own TeacherSubject mappings, so one teacher can never touch
 another's subject. Admin-side exam routes live in ``school_views``.
 """
 
-from django.db.models import Count
+from django.db.models import Count, Prefetch
 from rest_framework.viewsets import ModelViewSet
 
 from core.api import EnvelopeMixin, as_date_iso, ok
@@ -20,7 +20,7 @@ from core.school import alias_params, error
 from students.models import Student
 from students.rolls import order_by_roll
 
-from .models import Exam, ResultEntry
+from .models import Exam, ExamSubject, ResultEntry
 from .school_views import _save_subject_config, exam_entry_mode, serialize_subject
 
 
@@ -139,7 +139,16 @@ def _mark_pack(m):
 class TeacherExamViewSet(EnvelopeMixin, ModelViewSet):
     """Own-subject config + marks entry for the teacher panel."""
 
-    queryset = Exam.objects.select_related("unit", "section", "department").all()
+    queryset = (
+        Exam.objects.select_related("unit", "section", "department")
+        .prefetch_related(
+            Prefetch(
+                "subjects",
+                queryset=ExamSubject.objects.select_related("subject"),
+            )
+        )
+        .all()
+    )
     lookup_field = "pk"
 
     def _gate(self, request):
@@ -160,9 +169,10 @@ class TeacherExamViewSet(EnvelopeMixin, ModelViewSet):
         if denied:
             return denied
         can_config = mode == SystemConfig.ExamEntryMode.TEACHER
+        mine, labels_by_unit = _ownership_index(teacher)
         rows = []
         for exam in self.queryset.all():
-            subs = owned_subjects(teacher, exam)
+            subs = _owned_from_index(exam, mine, labels_by_unit)
             if not subs:
                 continue
             rows.append(
@@ -194,7 +204,7 @@ class TeacherExamViewSet(EnvelopeMixin, ModelViewSet):
         can_config = mode == SystemConfig.ExamEntryMode.TEACHER
         exams = [
             exam
-            for exam in self.queryset.prefetch_related("subjects").all()
+            for exam in self.queryset.all()
             if exam.status != Exam.Status.PUBLISHED
         ]
         mine, labels_by_unit = _ownership_index(teacher)

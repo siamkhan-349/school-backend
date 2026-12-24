@@ -174,6 +174,9 @@ class ApplyOptionsView(APIView):
     def get(self, request):
         if not module_enabled("online_apply"):
             return _unavailable()
+        from django.db.models import Prefetch
+
+        from academics.models import Department, Section
         from core.models import SystemConfig
         from website.models import WebsiteConfig
 
@@ -183,6 +186,13 @@ class ApplyOptionsView(APIView):
             (config.site_title if config and config.site_title else "")
             or (system.platform_name if system else "")
         )
+        # Order inside the Prefetch queryset: calling .order_by() on the
+        # prefetched manager bypasses the prefetch cache and re-queries per
+        # unit (16 units x 2 relations on the form bootstrap).
+        units = Unit.objects.prefetch_related(
+            Prefetch("departments", queryset=Department.objects.order_by("label")),
+            Prefetch("sections", queryset=Section.objects.order_by("label")),
+        ).order_by("sort_order", "id")
         classes = [
             {
                 "id": unit.public_id,
@@ -190,14 +200,14 @@ class ApplyOptionsView(APIView):
                 "hasDepartments": unit.has_departments,
                 "departments": [
                     {"id": d.public_id, "label": d.label}
-                    for d in unit.departments.all().order_by("label")
+                    for d in unit.departments.all()
                 ],
                 "sections": [
                     {"id": s.public_id, "label": s.label}
-                    for s in unit.sections.all().order_by("label")
+                    for s in unit.sections.all()
                 ],
             }
-            for unit in Unit.objects.prefetch_related("departments", "sections").order_by("sort_order", "id")
+            for unit in units
         ]
         return ok(
             {"classes": classes, "schoolName": school_name},

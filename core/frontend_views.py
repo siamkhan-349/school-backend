@@ -87,13 +87,13 @@ def enabled_module_keys():
     return list(sub.enabled_modules)
 
 
-def module_enabled(key):
+def module_enabled(key, subscription=None):
     # The normal path (subscription row with an explicit list) needs one query:
     # ModuleGatePermission runs on almost every API call, so checking the
     # module catalogue separately on every request doubled the DB round trips
     # for no benefit. Only an unseeded / list-less install consults the
     # catalogue (the fresh-install fail-open rule).
-    sub = active_subscription()
+    sub = subscription or active_subscription()
     if sub is None or sub.enabled_modules is None:
         keys = all_module_keys()
         if not keys:
@@ -1118,30 +1118,62 @@ class ReportsOverviewView(EnvelopeMixin, APIView):
             key = f"{year}-{month:02d}"
             month_labels.append({"key": key, "label": MONTH_LABELS[month - 1]})
 
-        payments_qs = Payment.objects.all()
-        collected_by_month = []
-        for label in month_labels:
-            amount = payments_qs.filter(payment_date__startswith=label["key"]).aggregate(s=Sum("paid"))["s"] or 0
-            collected_by_month.append({"month": label["key"], "label": label["label"], "amount": round(float(amount))})
+        import datetime as _dt
 
-        six_month_keys = {m["key"] for m in month_labels}
+        payments_qs = Payment.objects.all()
+        # One grouped query for the six-month trend, one for the fee-type mix
+        # and one aggregate for the whole ledger (used to be 6 + full-row scan
+        # + 3 separate SUM/COUNT queries).
+        first_year, first_month = (int(p) for p in month_labels[0]["key"].split("-"))
+        range_start = _dt.date(first_year, first_month, 1)
+        range_end = _dt.date(now.year, now.month, 1) + _dt.timedelta(days=32)
+        range_end = range_end.replace(day=1) - _dt.timedelta(days=1)
+        monthly_rows = (
+            payments_qs.filter(payment_date__gte=range_start, payment_date__lte=range_end)
+            .values("payment_date__year", "payment_date__month")
+            .annotate(total=Sum("paid"))
+        )
+        month_totals = {}
+        for row in monthly_rows:
+            year_part = row["payment_date__year"]
+            month_part = row["payment_date__month"]
+            if year_part and month_part:
+                month_totals[f"{year_part}-{int(month_part):02d}"] = row["total"] or 0
+        collected_by_month = [
+            {
+                "month": label["key"],
+                "label": label["label"],
+                "amount": round(float(month_totals.get(label["key"]) or 0)),
+            }
+            for label in month_labels
+        ]
+
         fee_totals = {}
         fee_counts = {}
-        for p in payments_qs.filter(payment_date__year__gte=int(now.year - 1)):
-            if p.payment_date.strftime("%Y-%m") in six_month_keys:
-                key = p.fee_type or "other"
-                fee_totals[key] = fee_totals.get(key, 0) + float(p.paid)
-                fee_counts[key] = fee_counts.get(key, 0) + 1
+        fee_rows = (
+            payments_qs.filter(payment_date__gte=range_start, payment_date__lte=range_end)
+            .values("fee_type")
+            .annotate(amount=Sum("paid"), count=Count("pk"))
+        )
+        for row in fee_rows:
+            key = row["fee_type"] or "other"
+            fee_totals[key] = fee_totals.get(key, 0.0) + float(row["amount"] or 0)
+            fee_counts[key] = fee_counts.get(key, 0) + int(row["count"] or 0)
         collected_by_fee_type = [
             {"feeType": key, "amount": round(value), "count": fee_counts.get(key, 0)}
             for key, value in fee_totals.items()
         ]
         collected_by_fee_type.sort(key=lambda x: x["amount"], reverse=True)
 
+        finance_totals = payments_qs.aggregate(
+            total_paid=Sum("paid"),
+            total_due=Sum("due"),
+            outstanding_count=Count("pk", filter=Q(due__gt=0)),
+        )
         finance = {
-            "collected": round(float(payments_qs.aggregate(s=Sum("paid"))["s"] or 0)),
-            "due": round(float(payments_qs.aggregate(s=Sum("due"))["s"] or 0)),
-            "outstandingCount": payments_qs.filter(due__gt=0).count(),
+            "collected": round(float(finance_totals["total_paid"] or 0)),
+            "due": round(float(finance_totals["total_due"] or 0)),
+            "outstandingCount": finance_totals["outstanding_count"] or 0,
             "byFeeType": collected_by_fee_type,
         }
 

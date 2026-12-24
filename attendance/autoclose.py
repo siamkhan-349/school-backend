@@ -20,6 +20,9 @@ Callers: ``POST /attendance/close-day`` (manual button), the lazy trigger in
 """
 
 import datetime
+import uuid
+
+from django.utils import timezone
 
 from academics.models import Unit
 from students.models import Student
@@ -34,20 +37,20 @@ def config():
     return SystemConfig.objects.filter(pk=1).first()
 
 
-def auto_close_enabled():
-    cfg = config()
+def auto_close_enabled(cfg=None):
+    cfg = cfg if cfg is not None else config()
     return bool(cfg and getattr(cfg, "auto_close_enabled", False))
 
 
-def auto_close_minutes():
-    cfg = config()
+def auto_close_minutes(cfg=None):
+    cfg = cfg if cfg is not None else config()
     try:
         return max(0, int(getattr(cfg, "auto_close_minutes", 60) or 0))
     except (TypeError, ValueError):
         return 60
 
 
-def _day_open_units(day, units=None):
+def _day_open_units(day, units=None, cfg=None):
     """Units whose window has passed for ``day``.
 
     ``units`` is an optional pre-filtered queryset/list (the caller's class).
@@ -58,14 +61,19 @@ def _day_open_units(day, units=None):
     today = local_today()
     if day > today:
         return []
-    grace = auto_close_minutes()
+    cfg = cfg if cfg is not None else config()
+    grace = auto_close_minutes(cfg)
     now = local_now() if day == today else None
     if units is None:
         units = Unit.objects.all()
-    return [unit for unit in units if is_after_close(unit, now=now, grace=grace)]
+    return [
+        unit
+        for unit in units
+        if is_after_close(unit, now=now, grace=grace, config=cfg)
+    ]
 
 
-def close_day(day, units=None, force=False):
+def close_day(day, units=None, force=False, cfg=None):
     """Stamp the missing rows for ``day``; returns ``{absent, holiday}``.
 
     ``units`` limits the classes (None = every class). ``force`` skips the
@@ -74,35 +82,49 @@ def close_day(day, units=None, force=False):
     """
     if isinstance(day, str):
         day = datetime.date.fromisoformat(day[:10])
-    label = holiday_on(day)
+    cfg = cfg if cfg is not None else config()
+    label = holiday_on(day, config=cfg)
     scope = units
     if not force:
-        scope = _day_open_units(day, units)
+        scope = _day_open_units(day, units, cfg=cfg)
         if not scope:
             return {"absent": 0, "holiday": 0}
     targets = Student.objects.filter(status="active").select_related("unit", "section")
     if scope is not None:
         targets = targets.filter(unit__in=[u.pk for u in scope])
-    absent = holiday = 0
-    for student in targets:
-        if StudentAttendance.objects.filter(student=student, date=day).exists():
-            continue
-        StudentAttendance.objects.create(
+    students = list(targets)
+    if not students:
+        return {"absent": 0, "holiday": 0}
+    existing = set(
+        StudentAttendance.objects.filter(date=day).values_list(
+            "student_id", flat=True
+        )
+    )
+    now = timezone.now()
+    status = (
+        StudentAttendance.Status.HOLIDAY
+        if label
+        else StudentAttendance.Status.ABSENT
+    )
+    rows = [
+        StudentAttendance(
+            public_id=f"att_{uuid.uuid4().hex[:10]}",
             student=student,
             unit=student.unit,
             section=student.section,
             date=day,
-            status=(
-                StudentAttendance.Status.HOLIDAY
-                if label
-                else StudentAttendance.Status.ABSENT
-            ),
+            status=status,
+            created_at=now,
+            updated_at=now,
         )
-        if label:
-            holiday += 1
-        else:
-            absent += 1
-    return {"absent": absent, "holiday": holiday}
+        for student in students
+        if student.pk not in existing
+    ]
+    if rows:
+        StudentAttendance.objects.bulk_create(rows, batch_size=500)
+    if label:
+        return {"absent": 0, "holiday": len(rows)}
+    return {"absent": len(rows), "holiday": 0}
 
 
 def close_pending_days(lookback=7):
@@ -117,23 +139,24 @@ def close_pending_days(lookback=7):
     so a school that comes back from a week off finds a clean calendar.
     Returns ``{date: {absent, holiday}}`` for the days that changed.
     """
-    if not auto_close_enabled():
+    cfg = config()
+    if not auto_close_enabled(cfg):
         return {}
-    grace = auto_close_minutes()
+    grace = auto_close_minutes(cfg)
     today = local_today()
     now = local_now()
     changed = {}
     # Yesterday and earlier: the clock no longer matters, only the switch.
     for back in range(1, max(1, int(lookback)) + 1):
         day = today - datetime.timedelta(days=back)
-        result = close_day(day, force=True)
+        result = close_day(day, force=True, cfg=cfg)
         if result["absent"] or result["holiday"]:
             changed[day.isoformat()] = result
     # Today: only once the school end + grace has actually passed.
-    if is_after_close(None, now=now, grace=grace):
-        units = _day_open_units(today)
+    if is_after_close(None, now=now, grace=grace, config=cfg):
+        units = _day_open_units(today, cfg=cfg)
         if units:
-            result = close_day(today, units=units)
+            result = close_day(today, units=units, cfg=cfg)
             if result["absent"] or result["holiday"]:
                 changed[today.isoformat()] = result
     return changed

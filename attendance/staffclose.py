@@ -10,6 +10,8 @@ settings.
 
 import datetime
 
+from django.utils import timezone
+
 from .holidays import (
     _minutes_of,
     holiday_on,
@@ -26,13 +28,13 @@ def config():
     return SystemConfig.objects.filter(pk=1).first()
 
 
-def staff_auto_close_enabled():
-    cfg = config()
+def staff_auto_close_enabled(cfg=None):
+    cfg = cfg if cfg is not None else config()
     return bool(cfg and getattr(cfg, "staff_auto_close_enabled", False))
 
 
-def staff_auto_close_minutes():
-    cfg = config()
+def staff_auto_close_minutes(cfg=None):
+    cfg = cfg if cfg is not None else config()
     try:
         return max(0, int(getattr(cfg, "staff_auto_close_minutes", 60) or 0))
     except (TypeError, ValueError):
@@ -71,9 +73,11 @@ def _after(end_hhmm, current_minutes, grace):
     return current_minutes >= end_minutes + max(0, int(grace or 0))
 
 
-def staff_day_is_over(staff_type, teacher, employee, now, grace):
+def staff_day_is_over(staff_type, teacher, employee, now, grace, cfg=None):
     """True once this person's own end time + grace has passed."""
-    end = school_end_for_staff(teacher if teacher is not None else employee)
+    end = school_end_for_staff(
+        teacher if teacher is not None else employee, config=cfg
+    )
     if not end:
         return False
     current = now.hour * 60 + now.minute if not isinstance(now, str) else _minutes(now)
@@ -82,7 +86,7 @@ def staff_day_is_over(staff_type, teacher, employee, now, grace):
     return _after(end, current, grace)
 
 
-def close_staff_day(day, force=False):
+def close_staff_day(day, force=False, cfg=None, roster=None):
     """Stamp missing staff rows for ``day``; returns {absent, holiday}.
 
     Existing rows are never touched — an entry tap, a manual leave or an
@@ -91,38 +95,52 @@ def close_staff_day(day, force=False):
     """
     if isinstance(day, str):
         day = datetime.date.fromisoformat(day[:10])
-    if day > local_today():
+    today = local_today()
+    if day > today:
         return {"absent": 0, "holiday": 0}
-    label = holiday_on(day)
-    same_day = day == local_today()
+    cfg = cfg if cfg is not None else config()
+    label = holiday_on(day, config=cfg)
+    same_day = day == today
     now = local_now() if same_day else None
-    grace = staff_auto_close_minutes()
-    absent = holiday = 0
-    for staff_id, staff_type, teacher, employee in _staff_roster():
-        if same_day and not force:
-            if not staff_day_is_over(staff_type, teacher, employee, now, grace):
-                continue
-        if StaffAttendance.objects.filter(
-            staff_id=staff_id, staff_type=staff_type, date=day
-        ).exists():
-            continue
-        StaffAttendance.objects.create(
-            staff_id=staff_id,
-            staff_type=staff_type,
-            teacher=teacher,
-            employee=employee,
-            date=day,
-            status=(
-                StaffAttendance.Status.HOLIDAY
-                if label
-                else StaffAttendance.Status.ABSENT
-            ),
+    grace = staff_auto_close_minutes(cfg)
+    roster = _staff_roster() if roster is None else roster
+    existing = set(
+        StaffAttendance.objects.filter(date=day).values_list(
+            "staff_id", "staff_type"
         )
-        if label:
-            holiday += 1
-        else:
-            absent += 1
-    return {"absent": absent, "holiday": holiday}
+    )
+    now_dt = timezone.now()
+    status = (
+        StaffAttendance.Status.HOLIDAY
+        if label
+        else StaffAttendance.Status.ABSENT
+    )
+    rows = []
+    for staff_id, staff_type, teacher, employee in roster:
+        if same_day and not force:
+            if not staff_day_is_over(
+                staff_type, teacher, employee, now, grace, cfg=cfg
+            ):
+                continue
+        if (staff_id, staff_type) in existing:
+            continue
+        rows.append(
+            StaffAttendance(
+                staff_id=staff_id,
+                staff_type=staff_type,
+                teacher=teacher,
+                employee=employee,
+                date=day,
+                status=status,
+                created_at=now_dt,
+                updated_at=now_dt,
+            )
+        )
+    if rows:
+        StaffAttendance.objects.bulk_create(rows, batch_size=500)
+    if label:
+        return {"absent": 0, "holiday": len(rows)}
+    return {"absent": len(rows), "holiday": 0}
 
 
 def close_pending_staff_days(lookback=7):
@@ -131,17 +149,19 @@ def close_pending_staff_days(lookback=7):
     Days before today close silently; today only once the school end + grace
     has passed. Off means an empty result and no writes.
     """
-    if not staff_auto_close_enabled():
+    cfg = config()
+    if not staff_auto_close_enabled(cfg):
         return {}
     today = local_today()
+    roster = _staff_roster()
     changed = {}
     for back in range(1, max(1, int(lookback)) + 1):
         day = today - datetime.timedelta(days=back)
-        result = close_staff_day(day, force=True)
+        result = close_staff_day(day, force=True, cfg=cfg, roster=roster)
         if result["absent"] or result["holiday"]:
             changed[day.isoformat()] = result
     # Today: each person is judged on their own end time inside close_staff_day.
-    result = close_staff_day(today)
+    result = close_staff_day(today, cfg=cfg, roster=roster)
     if result["absent"] or result["holiday"]:
         changed[today.isoformat()] = result
     return changed

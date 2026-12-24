@@ -190,7 +190,10 @@ class SitePublicView(APIView):
     throttle_scope = "public_site"
 
     def get(self, request):
-        if not module_enabled("website"):
+        from core.frontend_views import active_subscription
+
+        subscription = active_subscription()
+        if not module_enabled("website", subscription):
             return _unavailable()
         config = WebsiteConfig.objects.filter(pk=1).first()
         if config is None:
@@ -202,7 +205,7 @@ class SitePublicView(APIView):
         if not config.is_published and not preview:
             return _unavailable()
 
-        home = HomeContent.objects.filter(pk=1).first()
+        home = HomeContent.objects.select_related("map_campus").filter(pk=1).first()
         about = AboutContent.objects.filter(pk=1).first()
         admission = AdmissionContent.objects.filter(pk=1).first()
         digi = DigiClassContent.objects.filter(pk=1).first()
@@ -249,15 +252,18 @@ class SitePublicView(APIView):
 
         # Homepage message teaser: the role pinned in Home Content, else the
         # first active principal, else the first active message of any role.
+        # One query feeds both the teaser and the messages section.
+        active_messages = list(SiteMessage.objects.filter(is_active=True))
         teaser = None
         wanted_role = home.message_teaser_role if home else ""
         msg = None
         if wanted_role:
-            msg = SiteMessage.objects.filter(is_active=True, role=wanted_role).first()
+            msg = next((m for m in active_messages if m.role == wanted_role), None)
         if msg is None:
-            msg = SiteMessage.objects.filter(
-                is_active=True, role=SiteMessage.Role.PRINCIPAL
-            ).first() or SiteMessage.objects.filter(is_active=True).first()
+            msg = next(
+                (m for m in active_messages if m.role == SiteMessage.Role.PRINCIPAL),
+                None,
+            ) or (active_messages[0] if active_messages else None)
         if msg is not None:
             excerpt = " ".join(msg.body.split())
             if len(excerpt) > 220:
@@ -277,7 +283,9 @@ class SitePublicView(APIView):
         dgi_items = list(DigiClassItem.objects.filter(is_active=True))
         digi_sections = list(DigiClassSection.objects.filter(is_active=True))
         albums = []
-        for album in GalleryAlbum.objects.filter(is_active=True):
+        for album in GalleryAlbum.objects.filter(is_active=True).prefetch_related(
+            "images"
+        ):
             images = list(album.images.all())
             data = album_data(album, images)
             data["coverUrl"] = data["coverUrl"] or (
@@ -285,7 +293,9 @@ class SitePublicView(APIView):
             )
             albums.append(data)
 
-        published_pages = [custom_page_data(p) for p in CustomPage.objects.filter(is_published=True)]
+        published_page_rows = list(CustomPage.objects.filter(is_published=True))
+        published_pages = [custom_page_data(p) for p in published_page_rows]
+        apply_enabled = module_enabled("online_apply", subscription)
 
         config_payload = config_data(config)
         # Raw storage paths are management-only; the public payload only needs
@@ -295,7 +305,7 @@ class SitePublicView(APIView):
 
         payload = {
             "config": config_payload,
-            "nav": self._nav(config, preview),
+            "nav": self._nav(config, preview, published_page_rows),
             "pageCopy": page_copy_data(
                 WebPageCopy.objects.filter(pk=1).first() or WebPageCopy(pk=1)
             ),
@@ -363,7 +373,7 @@ class SitePublicView(APIView):
             # Drives the site's "Apply for Admission" CTA (header + admission
             # page): ON → internal /apply; OFF → today's external link. Its
             # own facet in the ETag so a module toggle revalidates caches.
-            "applyEnabled": module_enabled("online_apply"),
+            "applyEnabled": apply_enabled,
             "about": about_data(about),
             "committee": [
                 committee_member_data(m)
@@ -375,9 +385,7 @@ class SitePublicView(APIView):
                 trustee_summary_data(t)
                 for t in Trustee.objects.filter(is_active=True)
             ],
-            "messages": [
-                message_data(m) for m in SiteMessage.objects.filter(is_active=True)
-            ],
+            "messages": [message_data(m) for m in active_messages],
             "admission": admission_data(admission),
             "digiClass": digi_class_data(
                 digi,
@@ -389,9 +397,7 @@ class SitePublicView(APIView):
             "pages": published_pages,
         }
 
-        etag = self._etag(
-            config, board_notices, module_enabled("online_apply")
-        )
+        etag = self._etag(config, board_notices, apply_enabled)
         response = ok(payload, message="Site content")
         response["ETag"] = etag
         # ``no-cache`` (not ``max-age``): the browser may store the payload but
@@ -409,7 +415,7 @@ class SitePublicView(APIView):
         return response
 
     @staticmethod
-    def _nav(config, preview):
+    def _nav(config, preview, pages=None):
         hidden = set(config.hidden_nav_keys or [])
         # The page used to be /digi-class; keep hiding it for configs saved
         # before the rename.
@@ -427,9 +433,13 @@ class SitePublicView(APIView):
             if custom:
                 row["label"] = custom
             items.append(row)
-        for page in CustomPage.objects.filter(
-            is_published=True, show_in_nav=True
-        ).order_by("sort_order", "id"):
+        if pages is None:
+            nav_pages = CustomPage.objects.filter(
+                is_published=True, show_in_nav=True
+            ).order_by("sort_order", "id")
+        else:
+            nav_pages = [page for page in pages if page.show_in_nav]
+        for page in nav_pages:
             items.append({"key": page.slug, "label": page.title, "path": f"/{page.slug}"})
         return nest_nav(items, hidden, config.nav_nesting or {})
 

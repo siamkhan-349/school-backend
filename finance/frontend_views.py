@@ -487,7 +487,10 @@ class PaymentViewSet(EnvelopeMixin, ModelViewSet):
 
     @action(detail=False, methods=["get"], url_path="dues")
     def dues(self, request):
-        from students.frontend_views import StudentFrontSerializer
+        from students.frontend_views import (
+            StudentFrontSerializer,
+            student_front_queryset,
+        )
 
         months_param = str(request.query_params.get("months") or "").strip()
         single_month = str(request.query_params.get("month") or "").strip()
@@ -502,17 +505,13 @@ class PaymentViewSet(EnvelopeMixin, ModelViewSet):
         if keys and any(bound is None for bound in bounds):
             return error("Invalid month. Use YYYY-MM.")
 
-        prefetch = ["studentsubjects__subject", "fee_breakdown__fee_item"]
-        if bounds:
-            prefetch.append("payments")
-
         rows = (
-            Student.objects.select_related("unit", "section", "department", "guardian")
-            .prefetch_related(*prefetch)
+            student_front_queryset()
             .filter(due_amount__gt=0)
             .order_by("-due_amount")
         )
         if bounds:
+            rows = rows.prefetch_related("payments")
             cycle_filter = Q()
             for start, end in bounds:
                 cycle_filter |= Q(
@@ -1618,6 +1617,61 @@ class SalaryViewSet(EnvelopeMixin, ModelViewSet):
         }
 
     @staticmethod
+    def _build_fields(
+        employee,
+        teacher,
+        month_value,
+        year_value,
+        payload,
+        attendance=None,
+        late=None,
+    ):
+        """Pure field builder shared by single create and monthly generation."""
+        def provided(key):
+            return key in payload and payload.get(key) not in (None, "")
+
+        master_basic = float(
+            (teacher.basic_salary if teacher else employee.basic_salary) or 0
+        )
+        master_allowance = float(getattr(teacher, "extra_allowance", 0) or 0)
+        basic = float(payload.get("basic")) if provided("basic") else master_basic
+        allowance = (
+            float(payload.get("allowance")) if provided("allowance") else master_allowance
+        )
+        deduction = float(payload.get("deduction") or 0)
+        bonus = float(payload.get("bonus") or 0)
+        gross = basic + allowance + bonus
+        net = gross - deduction
+        status_value = "paid" if payload.get("paymentDate") else "pending"
+        if attendance is None:
+            attendance = SalaryViewSet._attendance_counts(
+                teacher, month_value, year_value, payload
+            )
+        if late is None:
+            late = SalaryViewSet._late_cut(teacher, month_value, year_value)
+        return {
+            "employee": employee,
+            "teacher": teacher,
+            "month": month_value,
+            "year": year_value or local_today().year,
+            "basic": basic,
+            "allowance": allowance,
+            "deduction": deduction,
+            "bonus": bonus,
+            "gross_salary": gross,
+            "net_salary": net,
+            "status": status_value,
+            "attendance_days": attendance["days"],
+            "present_days": attendance["present"],
+            "absent_days": attendance["absent"],
+            "late_days": attendance["late"],
+            "late_cut_days": late["cutDays"],
+            "late_deduction": late["amount"],
+            "payment_date": payload.get("paymentDate") or None,
+            "notes": str(payload.get("notes") or ""),
+        }
+
+    @staticmethod
     def _attendance_counts(teacher, month_value, year_value, payload):
         """Present/absent/late for the sheet month from StaffAttendance.
 
@@ -1763,7 +1817,14 @@ class SalaryViewSet(EnvelopeMixin, ModelViewSet):
         return cuts
 
     @staticmethod
-    def _late_cut(teacher, month_value, year_value):
+    def _late_cut(
+        teacher,
+        month_value,
+        year_value,
+        config=None,
+        holiday_days=None,
+        late_dates=None,
+    ):
         """Late days → hajira cut for one teacher + month.
 
         Reads the Payroll card's late rule: N late days = one hajira
@@ -1786,7 +1847,8 @@ class SalaryViewSet(EnvelopeMixin, ModelViewSet):
         }
         if teacher is None or not month_value or not year_value:
             return result
-        config = SystemConfig.objects.filter(pk=1).first()
+        if config is None:
+            config = SystemConfig.objects.filter(pk=1).first()
         days_per_cut = int(
             getattr(config, "staff_late_days_per_cut", 0) or 0
         )
@@ -1804,7 +1866,6 @@ class SalaryViewSet(EnvelopeMixin, ModelViewSet):
             holiday_ranges,
             weekly_holidays,
         )
-        from attendance.models import StaffAttendance
 
         month_start = _dt.date(int(year_value), int(month_value), 1)
         next_month = _dt.date(
@@ -1812,34 +1873,33 @@ class SalaryViewSet(EnvelopeMixin, ModelViewSet):
             int(month_value) % 12 + 1,
             1,
         )
-        weekly = weekly_holidays()
-        spans = holiday_ranges()
+        if holiday_days is None:
+            weekly = weekly_holidays(config)
+            spans = holiday_ranges(config)
+            holiday_days = set()
+            day = month_start
+            while day < next_month:
+                if WEEKDAY_CODES[day.weekday()] in weekly or any(
+                    span["from"] <= day <= span["to"] for span in spans
+                ):
+                    holiday_days.add(day)
+                day += _dt.timedelta(days=1)
+        if late_dates is None:
+            from attendance.models import StaffAttendance
 
-        def is_holiday(day):
-            if WEEKDAY_CODES[day.weekday()] in weekly:
-                return True
-            return any(span["from"] <= day <= span["to"] for span in spans)
-
-        holiday_days = set()
-        day = month_start
-        while day < next_month:
-            if is_holiday(day):
-                holiday_days.add(day)
-            day += _dt.timedelta(days=1)
-
-        rows = (
-            StaffAttendance.objects.filter(
-                date__gte=month_start, date__lt=next_month
+            rows = (
+                StaffAttendance.objects.filter(
+                    date__gte=month_start, date__lt=next_month
+                )
+                .filter(Q(teacher=teacher) | Q(staff_id=teacher.public_id))
+                .only("date", "status")
             )
-            .filter(Q(teacher=teacher) | Q(staff_id=teacher.public_id))
-            .only("date", "status")
-        )
-        late_dates = [
-            row.date
-            for row in rows
-            if row.status == StaffAttendance.Status.LATE
-            and row.date not in holiday_days
-        ]
+            late_dates = [
+                row.date
+                for row in rows
+                if row.status == StaffAttendance.Status.LATE
+            ]
+        late_dates = [day for day in late_dates if day not in holiday_days]
         result["late"] = len(late_dates)
         if not late_dates:
             return result
@@ -1893,6 +1953,139 @@ class SalaryViewSet(EnvelopeMixin, ModelViewSet):
         amount = round(days * per_day * 100) / 100
         return days, working_days, per_day, amount
 
+    @staticmethod
+    def _salary_month_context(teachers, month_value, year_value):
+        """Preload the month's payroll inputs in a handful of queries.
+
+        sheet_draft and generate_month used to run ~8 queries per teacher
+        (config, leave, leave again, two attendance, existing sheet). One
+        query each for config, attendance, leaves, existing sheets and
+        employees replaces the whole per-teacher fan-out.
+        """
+        import calendar as _cal
+        import datetime as _dt
+
+        from attendance.holidays import (
+            WEEKDAY_CODES,
+            holiday_ranges,
+            weekly_holidays,
+        )
+        from attendance.models import StaffAttendance
+        from core.models import SystemConfig
+
+        config = SystemConfig.objects.filter(pk=1).first()
+        month_start = _dt.date(int(year_value), int(month_value), 1)
+        month_end = _dt.date(
+            int(year_value),
+            int(month_value),
+            _cal.monthrange(int(year_value), int(month_value))[1],
+        )
+        next_month = _dt.date(
+            int(year_value) + (1 if int(month_value) == 12 else 0),
+            int(month_value) % 12 + 1,
+            1,
+        )
+        weekly = weekly_holidays(config)
+        spans = holiday_ranges(config)
+        holiday_days = set()
+        day = month_start
+        while day < next_month:
+            if WEEKDAY_CODES[day.weekday()] in weekly or any(
+                span["from"] <= day <= span["to"] for span in spans
+            ):
+                holiday_days.add(day)
+            day += _dt.timedelta(days=1)
+
+        teacher_ids = [t.pk for t in teachers]
+        by_public = {t.public_id: t.pk for t in teachers}
+        by_id = set(teacher_ids)
+        counts = {
+            tid: {"present": 0, "absent": 0, "late": 0}
+            for tid in teacher_ids
+        }
+        late_dates = {tid: [] for tid in teacher_ids}
+        if teacher_ids:
+            rows = (
+                StaffAttendance.objects.filter(
+                    date__gte=month_start, date__lt=next_month
+                )
+                .filter(Q(teacher_id__in=teacher_ids) | Q(staff_id__in=list(by_public)))
+                .values_list("teacher_id", "staff_id", "date", "status")
+            )
+            for teacher_id, staff_id, att_date, att_status in rows:
+                matched = set()
+                if teacher_id in by_id:
+                    matched.add(teacher_id)
+                pub_owner = by_public.get(staff_id)
+                if pub_owner is not None:
+                    matched.add(pub_owner)
+                if not matched:
+                    continue
+                for tid in matched:
+                    bucket = counts[tid]
+                    if att_status == StaffAttendance.Status.PRESENT:
+                        bucket["present"] += 1
+                    elif att_status == StaffAttendance.Status.ABSENT:
+                        bucket["absent"] += 1
+                    elif att_status == StaffAttendance.Status.LATE:
+                        bucket["late"] += 1
+                        late_dates[tid].append(att_date)
+                    elif att_status == StaffAttendance.Status.LEAVE:
+                        bucket["absent"] += 1
+        leaves = {}
+        if teacher_ids:
+            leaf_rows = Leave.objects.filter(
+                teacher_id__in=teacher_ids,
+                status="approved",
+                start_date__lte=month_end,
+                end_date__gte=month_start,
+            ).values_list(
+                "teacher_id", "start_date", "end_date", "salary_deductible"
+            )
+            for tid, start, end, deductible in leaf_rows:
+                start = max(start, month_start)
+                end = min(end, month_end)
+                days = max(0, (end - start).days + 1)
+                entry = leaves.setdefault(
+                    tid, {"approved": 0, "deductible": 0}
+                )
+                entry["approved"] += days
+                if deductible:
+                    entry["deductible"] += days
+        existing = {}
+        if teacher_ids:
+            recs = (
+                SalaryRecord.objects.filter(
+                    month=month_value, year=year_value
+                )
+                .filter(
+                    Q(employee__teacher_id__in=teacher_ids)
+                    | Q(teacher_id__in=teacher_ids)
+                )
+                .select_related("employee__teacher", "teacher")
+                .order_by("-year", "-month", "pk")
+            )
+            for rec in recs:
+                matched = set()
+                if rec.teacher_id in by_id:
+                    matched.add(rec.teacher_id)
+                employee = getattr(rec, "employee", None)
+                if employee is not None and employee.teacher_id in by_id:
+                    matched.add(employee.teacher_id)
+                for tid in matched:
+                    existing.setdefault(tid, rec)
+        return {
+            "config": config,
+            "month_start": month_start,
+            "month_end": month_end,
+            "next_month": next_month,
+            "holiday_days": holiday_days,
+            "counts": counts,
+            "late_dates": late_dates,
+            "leaves": leaves,
+            "existing": existing,
+        }
+
     @action(detail=False, methods=["get"], url_path="sheet-draft")
     def sheet_draft(self, request):
         """Preview rows for a month before creating: master pay, leave + late
@@ -1912,39 +2105,28 @@ class SalaryViewSet(EnvelopeMixin, ModelViewSet):
             pass
         if not month_value or not year_value:
             return error("month and year are required.")
+        teachers = list(Teacher.objects.filter(status="active").order_by("name"))
+        ctx = self._salary_month_context(teachers, month_value, year_value)
+        cfg = ctx["config"]
         rows = []
-        for teacher in Teacher.objects.filter(status="active").order_by("name"):
-            days, _wd, per_day, amount = self._leave_deduction(
-                teacher, month_value, year_value
+        for teacher in teachers:
+            per_day = self._per_day_rate(teacher)
+            leave_days = ctx["leaves"].get(
+                teacher.pk, {"approved": 0, "deductible": 0}
             )
-            att = self._attendance_counts(teacher, month_value, year_value, {})
-            late = self._late_cut(teacher, month_value, year_value)
-            import calendar as _cal
-            import datetime as _dt
-
-            _month_start = _dt.date(int(year_value), int(month_value), 1)
-            _month_end = _dt.date(
-                int(year_value), int(month_value),
-                _cal.monthrange(int(year_value), int(month_value))[1],
+            days = leave_days["deductible"]
+            approved_leave_days = leave_days["approved"]
+            amount = round(days * per_day * 100) / 100
+            att = ctx["counts"][teacher.pk]
+            late = self._late_cut(
+                teacher,
+                month_value,
+                year_value,
+                config=cfg,
+                holiday_days=ctx["holiday_days"],
+                late_dates=ctx["late_dates"][teacher.pk],
             )
-            # Informational: all approved leaves in the month (whether or not
-            # they are salary-deductible), so the sheet reflects reality even
-            # when a leave is approved but not deducted.
-            approved_leave_days = 0
-            for lv in Leave.objects.filter(
-                teacher=teacher,
-                status="approved",
-                start_date__lte=_month_end,
-                end_date__gte=_month_start,
-            ):
-                s = max(lv.start_date, _month_start)
-                e = min(lv.end_date, _month_end)
-                approved_leave_days += max(0, (e - s).days + 1)
-            existing = SalaryRecord.objects.filter(
-                Q(employee__teacher=teacher) | Q(teacher=teacher),
-                month=month_value,
-                year=year_value,
-            ).first()
+            existing = ctx["existing"].get(teacher.pk)
             rows.append(
                 {
                     "teacherId": teacher.public_id,
@@ -2002,20 +2184,36 @@ class SalaryViewSet(EnvelopeMixin, ModelViewSet):
             for entry in raw_rows:
                 if isinstance(entry, dict) and entry.get("teacherId"):
                     overrides[str(entry["teacherId"])] = entry
+        teachers = list(Teacher.objects.filter(status="active").order_by("name"))
+        ctx = self._salary_month_context(teachers, month_value, year_value)
+        cfg = ctx["config"]
+        employees = {}
+        if teachers:
+            employees = {
+                emp.teacher_id: emp
+                for emp in Employee.objects.filter(
+                    teacher_id__in=[t.pk for t in teachers]
+                )
+            }
         created = []
         skipped = []
-        for teacher in Teacher.objects.filter(status="active").order_by("name"):
-            if SalaryRecord.objects.filter(
-                Q(employee__teacher=teacher) | Q(teacher=teacher),
-                month=month_value,
-                year=year_value,
-            ).exists():
+        for teacher in teachers:
+            if teacher.pk in ctx["existing"]:
                 skipped.append(teacher.name)
                 continue
-            _, _, _, amount = self._leave_deduction(
-                teacher, month_value, year_value
+            per_day = self._per_day_rate(teacher)
+            leave_days = ctx["leaves"].get(
+                teacher.pk, {"approved": 0, "deductible": 0}
+            )["deductible"]
+            amount = round(leave_days * per_day * 100) / 100
+            late = self._late_cut(
+                teacher,
+                month_value,
+                year_value,
+                config=cfg,
+                holiday_days=ctx["holiday_days"],
+                late_dates=ctx["late_dates"][teacher.pk],
             )
-            late = self._late_cut(teacher, month_value, year_value)
             build_payload = {
                 "teacherId": teacher.public_id,
                 "month": month_value,
@@ -2030,8 +2228,38 @@ class SalaryViewSet(EnvelopeMixin, ModelViewSet):
                         build_payload[key] = float(override[key])
                     except (TypeError, ValueError):
                         pass
+            employee = employees.get(teacher.pk)
+            if employee is None:
+                try:
+                    employee = teacher.employee
+                except Exception:
+                    employee = None
+            if employee is None:
+                employee = Employee.objects.create(
+                    name=teacher.name,
+                    phone=teacher.phone,
+                    basic_salary=teacher.basic_salary,
+                    type=Employee.Type.TEACHER,
+                    teacher=teacher,
+                )
+            employees[teacher.pk] = employee
+            att = ctx["counts"][teacher.pk]
+            attendance = {
+                "days": att["present"] + att["absent"] + att["late"],
+                "present": att["present"],
+                "absent": att["absent"],
+                "late": att["late"],
+            }
             try:
-                fields = self._build(build_payload)
+                fields = self._build_fields(
+                    employee,
+                    teacher,
+                    month_value,
+                    year_value,
+                    build_payload,
+                    attendance=attendance,
+                    late=late,
+                )
             except ValueError as exc:
                 skipped.append(f"{teacher.name} ({exc})")
                 continue

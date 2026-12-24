@@ -18,15 +18,16 @@ def _config():
     return SystemConfig.objects.filter(pk=1).first()
 
 
-def weekly_holidays():
-    cfg = _config()
+def _weekly_from(cfg):
     raw = getattr(cfg, "weekly_holidays", None) or []
     return {str(d).strip().title()[:3] for d in raw if str(d).strip()} & set(WEEKDAY_CODES)
 
 
-def holiday_ranges():
-    """Cleaned [{"from": date, "to": date, "label": str}] fixed breaks."""
-    cfg = _config()
+def weekly_holidays(config=None):
+    return _weekly_from(config if config is not None else _config())
+
+
+def _ranges_from(cfg):
     raw = getattr(cfg, "holiday_dates", None) or []
     out = []
     for entry in raw:
@@ -48,22 +49,28 @@ def holiday_ranges():
     return out
 
 
-def holiday_on(day):
+def holiday_ranges(config=None):
+    """Cleaned [{"from": date, "to": date, "label": str}] fixed breaks."""
+    return _ranges_from(config if config is not None else _config())
+
+
+def holiday_on(day, config=None):
     """Holiday label for ``day`` (date), or "" for a working day."""
     if isinstance(day, datetime.datetime):
         day = day.date()
+    cfg = config if config is not None else _config()
     code = WEEKDAY_CODES[day.weekday()]
-    if code in weekly_holidays():
+    if code in _weekly_from(cfg):
         return "Weekly holiday"
-    for span in holiday_ranges():
+    for span in _ranges_from(cfg):
         if span["from"] <= day <= span["to"]:
             return span["label"] or "Holiday"
     return ""
 
 
-def school_times():
+def school_times(config=None):
     """(start "HH:MM", end "HH:MM") daily timings, blanks when unset."""
-    cfg = _config()
+    cfg = config if config is not None else _config()
     if not cfg:
         return "", ""
     return (cfg.school_start_time or "", cfg.school_end_time or "")
@@ -83,9 +90,9 @@ def _plus_minutes(hhmm, minutes):
     return f"{total // 60:02d}:{total % 60:02d}"
 
 
-def school_late_minutes():
+def school_late_minutes(config=None):
     """Student grace minutes after the start before a tap counts late."""
-    cfg = _config()
+    cfg = config if config is not None else _config()
     if not cfg:
         return 0
     try:
@@ -94,14 +101,14 @@ def school_late_minutes():
         return 0
 
 
-def staff_late_minutes():
+def staff_late_minutes(config=None):
     """Staff grace minutes after the start before a tap counts late.
 
     Separate from the student grace — a teacher's late time does not have to
     match the students'. Configured on the Payroll card (staff attendance
     lives under Payroll).
     """
-    cfg = _config()
+    cfg = config if config is not None else _config()
     if not cfg:
         return 0
     try:
@@ -110,29 +117,29 @@ def staff_late_minutes():
         return 0
 
 
-def late_threshold():
+def late_threshold(config=None):
     """Staff tap at/after this is late: school start + the staff grace.
 
     Minutes, not a clock time — the legacy absolute late_time is read only
     when the school has no start time to measure from.
     """
-    cfg = _config()
+    cfg = config if config is not None else _config()
     if not cfg:
         return ""
     start = cfg.school_start_time or ""
     if not start:
         return (getattr(cfg, "late_time", "") or "")[:5]
-    return _plus_minutes(start, staff_late_minutes())
+    return _plus_minutes(start, staff_late_minutes(cfg))
 
 
-def staff_late_threshold(teacher=None):
+def staff_late_threshold(teacher=None, config=None):
     """Staff tap late cutoff: (own base time while per-person timing is on
     and set, else the school start) + the staff grace.
 
     Teachers can run different shifts; per-person timing is the super-admin's
     opt-in for that, and it stays off until the Payroll card turns it on.
     """
-    cfg = _config()
+    cfg = config if config is not None else _config()
     own = None
     if teacher is not None and cfg and getattr(cfg, "staff_own_times", False):
         own = getattr(teacher, "base_time", None)
@@ -142,23 +149,23 @@ def staff_late_threshold(teacher=None):
         start = (cfg.school_start_time or "") if cfg else ""
     if not start:
         return ((getattr(cfg, "late_time", "") or "")[:5]) if cfg else ""
-    return _plus_minutes(start, staff_late_minutes())
+    return _plus_minutes(start, staff_late_minutes(cfg))
 
 
-def staff_school_end(teacher=None):
+def staff_school_end(teacher=None, config=None):
     """Staff exit-window open time: while per-person timing is on and the
     person has an own end time, their exit window opens from there — else
     the school end."""
-    cfg = _config()
+    cfg = config if config is not None else _config()
     if teacher is not None and cfg and getattr(cfg, "staff_own_times", False):
         own = getattr(teacher, "end_time", None)
         if own is not None:
             return own.strftime("%H:%M")
-    _, end = school_times()
+    _, end = school_times(cfg)
     return end
 
 
-def school_end_for_staff(person=None):
+def school_end_for_staff(person=None, config=None):
     """The end time a staff member is judged by, per-person timing or not.
 
     Unlike ``staff_school_end`` (which is about the exit *window* and only
@@ -181,14 +188,14 @@ def school_end_for_staff(person=None):
             raw = str(own)[:5]
             if raw:
                 return raw
-    _, end = school_times()
+    _, end = school_times(config)
     return end
 
 
-def class_times(unit):
+def class_times(unit, config=None):
     """(start "HH:MM", end "HH:MM") for ``unit`` — the class's own hours when
     set, else the school-wide timings. Each side falls back independently."""
-    s_raw, e_raw = school_times()
+    s_raw, e_raw = school_times(config)
     if unit is None:
         return s_raw, e_raw
     return (
@@ -197,10 +204,10 @@ def class_times(unit):
     )
 
 
-def class_late_threshold(unit):
+def class_late_threshold(unit, config=None):
     """Late cutoff for a class: (its own start time, else the school start)
     plus (its own grace minutes, else the school-wide grace)."""
-    cfg = _config()
+    cfg = config if config is not None else _config()
     if unit is not None and unit.start_time:
         start = unit.start_time.strftime("%H:%M")
     else:
@@ -208,7 +215,10 @@ def class_late_threshold(unit):
     if unit is not None and getattr(unit, "late_minutes", None) is not None:
         minutes = unit.late_minutes
     else:
-        minutes = school_late_minutes()
+        try:
+            minutes = max(0, int(getattr(cfg, "late_minutes", 0) or 0)) if cfg else 0
+        except (TypeError, ValueError):
+            minutes = 0
     if not start:
         return ((getattr(cfg, "late_time", "") or "")[:5]) if cfg else ""
     return _plus_minutes(start, minutes)
@@ -225,7 +235,7 @@ def _minutes_of(hhmm):
     return total if 0 <= total < 24 * 60 else None
 
 
-def is_after_close(unit=None, now=None, grace=0):
+def is_after_close(unit=None, now=None, grace=0, config=None):
     """True once ``unit``'s day is over: its end time (else the school end)
     plus ``grace`` minutes has passed.
 
@@ -234,7 +244,7 @@ def is_after_close(unit=None, now=None, grace=0):
     A class with no end time (and a blank school end) never closes: with no
     window there is nothing to measure from.
     """
-    _, end = class_times(unit)
+    _, end = class_times(unit, config)
     end_minutes = _minutes_of(end)
     if end_minutes is None:
         return False

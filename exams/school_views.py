@@ -5,7 +5,7 @@ with none of the coaching template/OMR machinery. Lives beside the coaching
 ``ResultViewSet`` so old data keeps working while the school UI uses this.
 """
 
-from django.db.models import Q
+from django.db.models import Prefetch, Q
 from rest_framework.decorators import action
 from rest_framework.viewsets import ModelViewSet
 
@@ -146,6 +146,64 @@ def subject_teachers(exam):
     return out
 
 
+def subject_teachers_bulk(exams):
+    """{exam pk: {exam-subject pk: [teachers]}} for a page of exams.
+
+    Same ownership rules as ``subject_teachers`` (linked FK first, hand-typed
+    rows by class + label), but two TeacherSubject queries cover every exam
+    instead of one or two per exam.
+    """
+    exams = list(exams)
+    if not exams:
+        return {}
+    subs_by_exam = {exam.pk: list(exam.subjects.all()) for exam in exams}
+    linked_ids = {
+        sub.subject_id
+        for subs in subs_by_exam.values()
+        for sub in subs
+        if sub.subject_id
+    }
+    unlinked_units = {
+        exam.unit_id
+        for exam in exams
+        if exam.unit_id
+        and any(not sub.subject_id for sub in subs_by_exam.get(exam.pk, []))
+    }
+    by_subject = {}
+    if linked_ids:
+        for r in (
+            TeacherSubject.objects.filter(subject_id__in=linked_ids)
+            .select_related("teacher")
+            .order_by("teacher__name")
+        ):
+            by_subject.setdefault(r.subject_id, {})[r.teacher_id] = r.teacher
+    by_unit_label = {}
+    if unlinked_units:
+        for r in (
+            TeacherSubject.objects.filter(subject__unit_id__in=unlinked_units)
+            .select_related("teacher", "subject")
+            .order_by("teacher__name")
+        ):
+            label = (r.subject.label or "").strip().lower()
+            by_unit_label.setdefault((r.subject.unit_id, label), {})[
+                r.teacher_id
+            ] = r.teacher
+    out = {}
+    for exam in exams:
+        owners = {}
+        for sub in subs_by_exam.get(exam.pk, []):
+            if sub.subject_id:
+                owners[sub.pk] = list(by_subject.get(sub.subject_id, {}).values())
+            else:
+                owners[sub.pk] = list(
+                    by_unit_label.get(
+                        (exam.unit_id, sub.name.strip().lower()), {}
+                    ).values()
+                )
+        out[exam.pk] = owners
+    return out
+
+
 def pending_subjects(exam):
     """Names of subject rows not configured yet (teacher-entry mode)."""
     return [s.name for s in exam.subjects.all() if float(s.full_marks or 0) <= 0]
@@ -206,8 +264,9 @@ def serialize_subject(s, owners=None):
     }
 
 
-def serialize_exam(exam):
-    owners = subject_teachers(exam)
+def serialize_exam(exam, owners=None):
+    if owners is None:
+        owners = subject_teachers(exam)
     subjects = [serialize_subject(s, owners) for s in exam.subjects.all()]
     return {
         "id": str(exam.pk),
@@ -293,7 +352,16 @@ def _rollup(exam):
 
 
 class SchoolResultViewSet(EnvelopeMixin, ModelViewSet):
-    queryset = Exam.objects.select_related("unit", "section", "department").all()
+    queryset = (
+        Exam.objects.select_related("unit", "section", "department")
+        .prefetch_related(
+            Prefetch(
+                "subjects",
+                queryset=ExamSubject.objects.select_related("subject"),
+            )
+        )
+        .all()
+    )
     pagination_class = EnvelopePagination
     lookup_field = "pk"
     permission_classes = [IsAdminOrSuperadmin, ModuleGatePermission]
@@ -325,8 +393,17 @@ class SchoolResultViewSet(EnvelopeMixin, ModelViewSet):
         qs = self.get_queryset()
         page = self.paginate_queryset(qs)
         if page is not None:
-            return self.get_paginated_response([serialize_exam(e) for e in page])
-        return ok([serialize_exam(e) for e in qs], message="Exams fetched")
+            rows = list(page)
+            owners = subject_teachers_bulk(rows)
+            return self.get_paginated_response(
+                [serialize_exam(e, owners.get(e.pk)) for e in rows]
+            )
+        rows = list(qs)
+        owners = subject_teachers_bulk(rows)
+        return ok(
+            [serialize_exam(e, owners.get(e.pk)) for e in rows],
+            message="Exams fetched",
+        )
 
     def retrieve(self, request, *args, **kwargs):
         return ok(serialize_exam(self.get_object()), message="Exam fetched")

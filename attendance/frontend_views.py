@@ -135,7 +135,7 @@ def serialize_list(queryset):
     return StudentAttendanceFrontSerializer(queryset, many=True).data
 
 
-def maybe_tap_sms(kind, student, when_hhmm, day_iso):
+def maybe_tap_sms(kind, student, when_hhmm, day_iso, cfg=None):
     """Guardian SMS on card-tap entry/exit, gated by super-admin toggles.
 
     Entry → "present + entry time", exit → "exit time". Template bodies come
@@ -148,7 +148,7 @@ def maybe_tap_sms(kind, student, when_hhmm, day_iso):
         from sms.phone import guardian_phone
         from sms.render import render_body
 
-        config = SystemConfig.objects.filter(pk=1).first()
+        config = cfg if cfg is not None else SystemConfig.objects.filter(pk=1).first()
         if kind == "entry" and not (config and config.entry_sms_enabled):
             return
         if kind == "exit" and not (config and config.exit_sms_enabled):
@@ -338,6 +338,11 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
 
     @action(detail=False, methods=["post"])
     def bulk(self, request):
+        import datetime as _dt
+        import uuid
+
+        from django.utils import timezone
+
         from .holidays import holiday_on
 
         payload = request.data if isinstance(request.data, dict) else dict(request.data)
@@ -349,17 +354,44 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
             return error("Class not found.")
         entries = payload.get("marks") or payload.get("records") or []
         forced_holiday = ""
+        parsed_date = None
         if date:
-            import datetime as _dt
-
             try:
-                forced_holiday = holiday_on(_dt.date.fromisoformat(str(date)[:10]))
+                parsed_date = _dt.date.fromisoformat(str(date)[:10])
+                forced_holiday = holiday_on(parsed_date)
             except ValueError:
                 forced_holiday = ""
-        created = []
-        created_count = 0
-        for entry in entries:
-            student = Student.find(entry.get("studentId", ""))
+        # Roster save: load every named student and the day's existing rows in
+        # two queries instead of two queries per mark, then write in bulk.
+        entry_list = [entry for entry in entries if isinstance(entry, dict)]
+        numeric_ids = {
+            int(sid)
+            for entry in entry_list
+            for sid in [str(entry.get("studentId") or "").strip()]
+            if sid.isdigit()
+        }
+        students = {
+            str(student.pk): student
+            for student in Student.objects.filter(pk__in=numeric_ids).select_related(
+                "section"
+            )
+        }
+        existing = {}
+        if numeric_ids:
+            for record in (
+                StudentAttendance.objects.filter(
+                    student_id__in=numeric_ids, date=date
+                )
+                .select_related("student", "unit", "section")
+                .order_by("pk")
+            ):
+                existing.setdefault(record.student_id, record)
+        now = timezone.now()
+        new_rows = []
+        touched_existing = {}
+        records_out = []
+        for entry in entry_list:
+            student = students.get(str(entry.get("studentId") or "").strip())
             if not student:
                 continue
             status = entry.get("status", "present")
@@ -379,12 +411,37 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
                 exit_time = _parse_time(entry.get("exitTime"))
                 if exit_time is not None:
                     defaults["exit_time"] = exit_time
-            record, was_created = student_day_record(student, date, unit=unit)
-            created_count += 1 if was_created else 0
+            record = existing.get(student.pk)
+            if record is None:
+                record = StudentAttendance(
+                    public_id=f"att_{uuid.uuid4().hex[:10]}",
+                    student=student,
+                    unit=unit,
+                    section=student.section,
+                    date=parsed_date or date,
+                    status=StudentAttendance.Status.PRESENT,
+                    created_at=now,
+                    updated_at=now,
+                )
+                existing[student.pk] = record
+                new_rows.append(record)
+            elif record.pk:
+                touched_existing[record.pk] = record
             for field, value in defaults.items():
                 setattr(record, field, value)
-            record.save()
-            created.append(record)
+            records_out.append(record)
+        if new_rows:
+            StudentAttendance.objects.bulk_create(new_rows, batch_size=500)
+        if touched_existing:
+            for record in touched_existing.values():
+                record.updated_at = now
+            StudentAttendance.objects.bulk_update(
+                list(touched_existing.values()),
+                ["status", "entry_time", "exit_time", "updated_at"],
+                batch_size=500,
+            )
+        created = records_out
+        created_count = len(new_rows)
         message = "Attendance saved"
         if forced_holiday and not payload.get("force"):
             message = f"{forced_holiday} — marked holiday for everyone."
@@ -410,7 +467,11 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
         card = str(payload.get("cardId") or "").strip()
         if not card:
             return error("cardId is required.")
-        student = Student.objects.filter(card_id=card).first()
+        student = (
+            Student.objects.filter(card_id=card)
+            .select_related("unit", "section")
+            .first()
+        )
         if not student:
             return error("No student has this card.", status=404)
         # Fresh cards stay in "processing" for the super-admin's cooldown:
@@ -447,7 +508,7 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
             day = _dt.date.fromisoformat(raw_date)
         except ValueError:
             return error("date must be YYYY-MM-DD.")
-        label = holiday_on(day)
+        label = holiday_on(day, config=_cfg)
         if label:
             return error(f"{label} — no attendance today.", status=400)
         raw_at = str(payload.get("at") or "").strip()
@@ -457,8 +518,8 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
         from .holidays import local_now
 
         now_time = _parse_time(raw_at) or local_now().time().replace(second=0, microsecond=0)
-        start, end = class_times(student.unit)
-        late_mark = class_late_threshold(student.unit)
+        start, end = class_times(student.unit, config=_cfg)
+        late_mark = class_late_threshold(student.unit, config=_cfg)
         late = bool(late_mark) and now_time.strftime("%H:%M") >= late_mark
         record, _ = student_day_record(student, day.isoformat(), unit=student.unit)
         entry_hhmm = record.entry_time.strftime("%H:%M") if record.entry_time else ""
@@ -481,7 +542,7 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
             record.save()
             tap_kind = "entry"
             message = f"Entry recorded for {student.name}."
-            maybe_tap_sms("entry", student, now_time.strftime("%H:%M"), day.isoformat())
+            maybe_tap_sms("entry", student, now_time.strftime("%H:%M"), day.isoformat(), cfg=_cfg)
         elif end and now_time.strftime("%H:%M") < end:
             # Exit window not open yet (school ends at `end`): repeated
             # reads only confirm the morning entry, never close the day.
@@ -501,7 +562,7 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
             record.save()
             tap_kind = "exit"
             message = f"Exit recorded for {student.name}."
-            maybe_tap_sms("exit", student, now_time.strftime("%H:%M"), day.isoformat())
+            maybe_tap_sms("exit", student, now_time.strftime("%H:%M"), day.isoformat(), cfg=_cfg)
         else:
             return ok(
                 {
@@ -545,6 +606,8 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
         """
         import datetime as _dt
 
+        from core.models import SystemConfig
+
         from .autoclose import close_day
         from .holidays import holiday_on, local_today
 
@@ -571,10 +634,11 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
         # student in the school and ignored the section filter entirely, so
         # a section close stamped the whole class absent.
         units = Unit.objects.filter(pk__in=scope.values("unit_id").distinct())
+        cfg = SystemConfig.objects.filter(pk=1).first()
         result = close_day(
-            day, units=list(units), force=bool(payload.get("force"))
+            day, units=list(units), force=bool(payload.get("force")), cfg=cfg
         )
-        label = holiday_on(day)
+        label = holiday_on(day, config=cfg)
         if label:
             message = f"{label}: {result['holiday']} marked holiday."
         else:
@@ -622,19 +686,23 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
 
         # School contract: one row per date with a count per status.
         by_date = {}
-        for row in records.order_by("-date"):
-            key = row.date.isoformat() if hasattr(row.date, "isoformat") else str(row.date)
+        # Only two columns are needed - values_list avoids hydrating a model
+        # instance per attendance row (the endpoint can span a whole term).
+        for row_date, row_status in records.order_by("-date").values_list(
+            "date", "status"
+        ):
+            key = row_date.isoformat() if hasattr(row_date, "isoformat") else str(row_date)
             agg = by_date.get(key)
             if agg is None:
                 agg = {"date": key, "present": 0, "absent": 0, "late": 0, "leave": 0, "holiday": 0}
                 by_date[key] = agg
-            if row.status == StudentAttendance.Status.PRESENT:
+            if row_status == StudentAttendance.Status.PRESENT:
                 agg["present"] += 1
-            elif row.status == StudentAttendance.Status.ABSENT:
+            elif row_status == StudentAttendance.Status.ABSENT:
                 agg["absent"] += 1
-            elif row.status == StudentAttendance.Status.LATE:
+            elif row_status == StudentAttendance.Status.LATE:
                 agg["late"] += 1
-            elif row.status == StudentAttendance.Status.HOLIDAY:
+            elif row_status == StudentAttendance.Status.HOLIDAY:
                 # A holiday day is not "leave": the old else-branch folded it
                 # into the leave count, so the dashboard's Leave chip showed
                 # Fridays. Leave is a person-level decision; holiday is the
@@ -706,16 +774,35 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
                 "hasRecord": False,
             }
             order.append(sid)
-        for row in records.order_by("date"):
-            sid = str(row.student_id)
+        # Flat projection: a year of attendance rows would otherwise hydrate
+        # one model instance (plus its student/unit) per row.
+        record_rows = records.order_by("date").values_list(
+            "student_id",
+            "status",
+            "student__name",
+            "student__roll",
+            "student__photo",
+            "student__gender",
+            "unit__label",
+        )
+        for (
+            student_id,
+            status_raw,
+            student_name,
+            student_roll,
+            student_photo,
+            student_gender,
+            unit_label,
+        ) in record_rows:
+            sid = str(student_id)
             if sid not in agg:
                 agg[sid] = {
                     "studentId": sid,
-                    "studentName": row.student.name,
-                    "roll": row.student.roll,
-                    "classLabel": row.unit.label if row.unit else "",
-                    "photoUrl": photo_url(getattr(row.student, "photo", "") or ""),
-                    "gender": getattr(row.student, "gender", "") or "",
+                    "studentName": student_name,
+                    "roll": student_roll,
+                    "classLabel": unit_label or "",
+                    "photoUrl": photo_url(student_photo or ""),
+                    "gender": student_gender or "",
                     "present": 0,
                     "late": 0,
                     "absent": 0,
@@ -726,7 +813,7 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
                 }
                 order.append(sid)
             agg[sid]["hasRecord"] = True
-            status = (row.status or "").lower()
+            status = (status_raw or "").lower()
             if status == "present":
                 agg[sid]["present"] += 1
             elif status == "late":
@@ -865,6 +952,8 @@ class StaffAttendanceViewSet(EnvelopeMixin, GenericViewSet):
         """
         import datetime as _dt
 
+        from core.models import SystemConfig
+
         from .holidays import holiday_on, local_today
         from .staffclose import close_staff_day
 
@@ -874,8 +963,9 @@ class StaffAttendanceViewSet(EnvelopeMixin, GenericViewSet):
             day = _dt.date.fromisoformat(raw_date)
         except ValueError:
             return error("date must be YYYY-MM-DD.")
-        result = close_staff_day(day, force=bool(payload.get("force")))
-        label = holiday_on(day)
+        cfg = SystemConfig.objects.filter(pk=1).first()
+        result = close_staff_day(day, force=bool(payload.get("force")), cfg=cfg)
+        label = holiday_on(day, config=cfg)
         message = (
             f"{label}: {result['holiday']} staff marked holiday."
             if label
@@ -917,17 +1007,60 @@ class StaffAttendanceViewSet(EnvelopeMixin, GenericViewSet):
             if isinstance(entry, dict) and "teacherId" in entry and "staffId" not in entry:
                 entry = {**entry, "staffId": entry["teacherId"], "staffType": "teacher"}
             normalized.append(entry)
+        from django.db.models import Q
+        from django.utils import timezone
+        from staff.models import Employee, Teacher
+
+        entry_list = [entry for entry in normalized if isinstance(entry, dict)]
+        teacher_keys = {
+            str(entry.get("staffId", ""))
+            for entry in entry_list
+            if entry.get("staffType", "teacher") == "teacher"
+        }
+        employee_keys = {
+            str(entry.get("staffId", ""))
+            for entry in entry_list
+            if entry.get("staffType", "teacher") != "teacher"
+        }
+        teachers = list(
+            Teacher.objects.filter(
+                Q(public_id__in=teacher_keys) | Q(name__in=teacher_keys)
+            )
+        )
+        teachers_by_pub = {t.public_id: t for t in teachers}
+        teachers_by_name = {}
+        for t in teachers:
+            teachers_by_name.setdefault(t.name, t)
+        employees = list(
+            Employee.objects.filter(
+                Q(public_id__in=employee_keys) | Q(name__in=employee_keys)
+            )
+        )
+        employees_by_pub = {e.public_id: e for e in employees}
+        employees_by_name = {}
+        for e in employees:
+            employees_by_name.setdefault(e.name, e)
+        records_by_key = {}
+        new_rows = []
+        new_keys = set()
+        touched = {}
+        if entry_list:
+            for record in StaffAttendance.objects.filter(date=date).select_related(
+                "teacher", "employee"
+            ):
+                records_by_key.setdefault((record.staff_id, record.staff_type), record)
+        now = timezone.now()
         saved = []
         created_count = 0
-        for entry in normalized:
+        for entry in entry_list:
             staff_id = entry.get("staffId", "")
             staff_type = entry.get("staffType", "teacher")
             teacher = None
             employee = None
             if staff_type == "teacher":
-                teacher = Teacher_pick(staff_id)
+                teacher = teachers_by_pub.get(staff_id) or teachers_by_name.get(staff_id)
             else:
-                employee = Employee_pick(staff_id)
+                employee = employees_by_pub.get(staff_id) or employees_by_name.get(staff_id)
             status = entry.get("status", "present")
             defaults = {"status": status}
             if status == StaffAttendance.Status.ABSENT:
@@ -942,14 +1075,35 @@ class StaffAttendanceViewSet(EnvelopeMixin, GenericViewSet):
                     defaults["exit_time"] = exit_time
             defaults["teacher"] = teacher
             defaults["employee"] = employee
-            record, was_created = StaffAttendance.objects.update_or_create(
-                staff_id=staff_id,
-                staff_type=staff_type,
-                date=date,
-                defaults=defaults,
-            )
-            created_count += 1 if was_created else 0
+            key = (staff_id, staff_type)
+            record = records_by_key.get(key)
+            if record is None:
+                record = StaffAttendance(
+                    staff_id=staff_id,
+                    staff_type=staff_type,
+                    date=date,
+                    created_at=now,
+                    updated_at=now,
+                )
+                records_by_key[key] = record
+                new_rows.append(record)
+                new_keys.add(key)
+                created_count += 1
+            elif key not in new_keys:
+                touched[key] = record
+            for field, value in defaults.items():
+                setattr(record, field, value)
             saved.append(record)
+        if new_rows:
+            StaffAttendance.objects.bulk_create(new_rows, batch_size=500)
+        if touched:
+            for record in touched.values():
+                record.updated_at = now
+            StaffAttendance.objects.bulk_update(
+                list(touched.values()),
+                ["status", "entry_time", "exit_time", "teacher", "employee", "updated_at"],
+                batch_size=500,
+            )
         return ok(
             {"saved": len(saved), "records": _serialize_staff(saved)},
             message="Staff attendance saved",
@@ -988,6 +1142,8 @@ class StaffAttendanceViewSet(EnvelopeMixin, GenericViewSet):
         """
         import datetime as _dt
 
+        from core.models import SystemConfig
+
         from .holidays import holiday_on, local_today, staff_late_threshold, staff_school_end
 
         payload = request.data if isinstance(request.data, dict) else {}
@@ -1004,7 +1160,8 @@ class StaffAttendanceViewSet(EnvelopeMixin, GenericViewSet):
             day = _dt.date.fromisoformat(raw_date)
         except ValueError:
             return error("date must be YYYY-MM-DD.")
-        label = holiday_on(day)
+        cfg = SystemConfig.objects.filter(pk=1).first()
+        label = holiday_on(day, config=cfg)
         if label:
             return error(f"{label} — no attendance today.", status=400)
         raw_at = str(payload.get("at") or "").strip()
@@ -1014,8 +1171,8 @@ class StaffAttendanceViewSet(EnvelopeMixin, GenericViewSet):
         from .holidays import local_now
 
         now_time = _parse_time(raw_at) or local_now().time().replace(second=0, microsecond=0)
-        end = staff_school_end(teacher)
-        late_mark = staff_late_threshold(teacher)
+        end = staff_school_end(teacher, config=cfg)
+        late_mark = staff_late_threshold(teacher, config=cfg)
         late = bool(late_mark) and now_time.strftime("%H:%M") >= late_mark
         record, _ = StaffAttendance.objects.get_or_create(
             staff_id=teacher.public_id,
