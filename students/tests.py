@@ -8,7 +8,9 @@ here.
 """
 
 from django.core.cache import cache
+from django.db import connection
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 from rest_framework.test import APIClient
 
 from accounts.models import User
@@ -711,6 +713,43 @@ class StudentChargingTests(BulkStudentTestsBase):
         )
         self.assertEqual(float(student.total_amount), 20000)
         self.assertEqual(float(student.due_amount), 20000)
+
+    def test_many_subjects_and_fees_are_written_in_bulk(self):
+        """Admission query count must not grow per subject / fee row.
+
+        Each subject and each fee row used to add its own SELECT + INSERT (and
+        a per-row catalog lookup), which on a remote database turned admission
+        into a minute-long sequence of round trips.
+        """
+        labels = [f"Subject {i}" for i in range(10)]
+        fees = [
+            FeeItem.objects.create(unit=self.unit, name=f"Fee {i}", amount=100)
+            for i in range(8)
+        ]
+        payload = {
+            "name": "Nadia",
+            "gender": "female",
+            "status": "active",
+            "unitId": self.unit.public_id,
+            "subjects": {label: 0 for label in labels},
+            "feeDues": [
+                {"name": fee.name, "amount": 100, "feeItemId": fee.public_id}
+                for fee in fees
+            ],
+            "totalAmount": 800,
+        }
+        with CaptureQueriesContext(connection) as queries:
+            response = self.client.post("/students", payload, format="json")
+
+        self.assertEqual(response.status_code, 201, response.data)
+        student = Student.objects.get(name="Nadia")
+        self.assertEqual(student.studentsubjects.count(), len(labels))
+        self.assertEqual(student.fee_breakdown.count(), len(fees))
+        self.assertLessEqual(
+            len(queries),
+            36,
+            f"Admission used {len(queries)} queries for 10 subjects + 8 fees",
+        )
 
     def test_a_price_sent_is_kept_when_the_student_is_edited(self):
         Subject.objects.create(label="Bangla", amount=500)

@@ -208,6 +208,24 @@ elif database_url:
             ssl_require=not is_local_db,
         )
     }
+    # Bound connection attempts and detect dead TCP sessions so a network/DB
+    # stall fails with a clear error instead of holding a sync worker (and the
+    # browser's 60s request) until the OS timeout. Configurable via env.
+    db_options = DATABASES['default'].setdefault('OPTIONS', {})
+    db_options.setdefault(
+        "connect_timeout", int(os.environ.get("DB_CONNECT_TIMEOUT", "10"))
+    )
+    if not is_local_db:
+        db_options.setdefault("keepalives", 1)
+        db_options.setdefault(
+            "keepalives_idle", int(os.environ.get("DB_KEEPALIVES_IDLE", "30"))
+        )
+        db_options.setdefault(
+            "keepalives_interval", int(os.environ.get("DB_KEEPALIVES_INTERVAL", "10"))
+        )
+        db_options.setdefault(
+            "keepalives_count", int(os.environ.get("DB_KEEPALIVES_COUNT", "3"))
+        )
 else:
     DATABASES = {
         'default': {
@@ -219,6 +237,9 @@ else:
             'PASSWORD': os.environ.get("DB_PASSWORD", "postgres"),
             'HOST': os.environ.get("DB_HOST", "127.0.0.1"),
             'PORT': os.environ.get("DB_PORT", "5432"),
+            'OPTIONS': {
+                "connect_timeout": int(os.environ.get("DB_CONNECT_TIMEOUT", "10")),
+            },
         }
     }
 

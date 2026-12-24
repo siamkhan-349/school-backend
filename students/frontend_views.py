@@ -3,8 +3,8 @@
 import datetime
 from decimal import Decimal, InvalidOperation
 
-from django.db import IntegrityError
-from django.db.models import Q
+from django.db import IntegrityError, transaction
+from django.db.models import Prefetch, Q
 from rest_framework import serializers, status as http_status
 from rest_framework.decorators import action
 from rest_framework.filters import OrderingFilter
@@ -373,7 +373,7 @@ def serialize_enrollment(enrollment):
     }
 
 
-def sync_fee_breakdown(student, mapping):
+def sync_fee_breakdown(student, mapping, clear=True):
     """Replace the student's per-name charge snapshot.
 
     Only called when the caller names fees explicitly (admit / edit) —
@@ -393,7 +393,15 @@ def sync_fee_breakdown(student, mapping):
         rows = mapping
     else:
         return
-    StudentFee.objects.filter(student=student).delete()
+    if clear:
+        StudentFee.objects.filter(student=student).delete()
+
+    # Parse and resolve everything in memory first. The old loop ran two
+    # queries per fee row (plus a four-query catalog lookup when feeItemId was
+    # absent). On a remote server that turned admission into dozens of
+    # sequential round trips, so resolve ids in bulk and insert in one query.
+    parsed = []
+    explicit_ids = set()
     for entry in rows:
         if not isinstance(entry, dict):
             continue
@@ -408,21 +416,11 @@ def sync_fee_breakdown(student, mapping):
             continue
         if value <= 0:
             continue
-        item = None
-        raw_item = str(entry.get("feeItemId") or entry.get("fee_item") or "").strip()
+        raw_item = str(
+            entry.get("feeItemId") or entry.get("fee_item") or ""
+        ).strip()
         if raw_item:
-            item = FeeItem.objects.filter(public_id=raw_item).first()
-            if item is None and raw_item.isdigit():
-                item = FeeItem.objects.filter(pk=int(raw_item)).first()
-        if item is None:
-            from finance.cycle import catalog_for_student
-
-            for candidate in catalog_for_student(
-                student.unit, student.department, student.section
-            ):
-                if candidate.name.strip().lower() == name.strip().lower():
-                    item = candidate
-                    break
+            explicit_ids.add(raw_item)
         due_for = None
         raw_due = str(entry.get("dueFor") or entry.get("due_for") or "").strip()
         if raw_due:
@@ -433,27 +431,80 @@ def sync_fee_breakdown(student, mapping):
         source = str(entry.get("source") or StudentFee.Source.ADMISSION).strip()
         if source not in StudentFee.Source.values:
             source = StudentFee.Source.ADMISSION
-        StudentFee.objects.create(
-            student=student,
-            fee_type=name,
-            fee_name=name,
-            fee_item=item,
-            amount=value,
-            due_for=due_for,
-            source=source,
+        parsed.append((name, value, raw_item, due_for, source))
+
+    if not parsed:
+        return
+
+    by_public_id = {}
+    by_pk = {}
+    public_ids = [raw for raw in explicit_ids if not raw.isdigit()]
+    if public_ids:
+        for item in FeeItem.objects.filter(public_id__in=public_ids):
+            by_public_id[item.public_id] = item
+    numeric_ids = []
+    for raw in explicit_ids:
+        if raw.isdigit():
+            try:
+                numeric_ids.append(int(raw))
+            except ValueError:
+                pass
+    if numeric_ids:
+        for item in FeeItem.objects.filter(pk__in=numeric_ids):
+            by_pk[item.pk] = item
+    # A numeric feeItemId may actually be a public_id (or vice versa); mirror
+    # the old two-step lookup only for ids not found in the first pass.
+    missing_numeric_public = [raw for raw in explicit_ids if raw.isdigit()]
+    if missing_numeric_public:
+        for item in FeeItem.objects.filter(public_id__in=missing_numeric_public):
+            by_public_id[item.public_id] = item
+
+    catalog_by_name = None
+    to_create = []
+    for name, value, raw_item, due_for, source in parsed:
+        item = None
+        if raw_item:
+            item = by_public_id.get(raw_item)
+            if item is None and raw_item.isdigit():
+                try:
+                    item = by_pk.get(int(raw_item))
+                except ValueError:
+                    item = None
+        if item is None:
+            if catalog_by_name is None:
+                from finance.cycle import catalog_for_student
+
+                catalog = catalog_for_student(
+                    student.unit, student.department, student.section
+                )
+                catalog_by_name = {}
+                for candidate in catalog:
+                    catalog_by_name.setdefault(
+                        candidate.name.strip().lower(), candidate
+                    )
+            item = catalog_by_name.get(name.strip().lower())
+        to_create.append(
+            StudentFee(
+                student=student,
+                fee_type=name,
+                fee_name=name,
+                fee_item=item,
+                amount=value,
+                due_for=due_for,
+                source=source,
+            )
         )
+    if to_create:
+        StudentFee.objects.bulk_create(to_create)
 
 
-def sync_student_subjects(student, subjects, unit=None):
-    StudentSubject.objects.filter(student=student).delete()
+def sync_student_subjects(student, subjects, unit=None, clear=True):
+    if clear:
+        StudentSubject.objects.filter(student=student).delete()
+    entries = []
     if isinstance(subjects, dict):
         for label, amount in subjects.items():
-            subject = resolve_subject(label, unit)
-            StudentSubject.objects.create(
-                student=student,
-                subject=subject,
-                amount=Decimal(str(amount or 0)),
-            )
+            entries.append((label, Decimal(str(amount or 0))))
     elif isinstance(subjects, list):
         # A bare list of names says nothing about money, so none is charged.
         # `Subject` holds the subjects a class teaches and the fees charged at
@@ -463,8 +514,42 @@ def sync_student_subjects(student, subjects, unit=None):
         # travel on the {label: amount} map, where somebody has actually
         # decided what this student owes.
         for label in subjects:
-            subject = resolve_subject(label, unit)
-            StudentSubject.objects.create(student=student, subject=subject, amount=0)
+            entries.append((label, Decimal("0")))
+    if not entries:
+        return
+
+    # Resolve all subject labels in one query and insert the links in one
+    # query instead of two round trips per subject.
+    labels = list(dict.fromkeys(label for label, _amount in entries))
+    existing = {}
+    for subject in Subject.objects.filter(label__in=labels).order_by("pk"):
+        existing.setdefault(subject.label, subject)
+    missing = [
+        Subject(
+            label=label,
+            category="subject",
+            unit=unit,
+            unit_name=unit.label if unit else "",
+        )
+        for label in labels
+        if label not in existing
+    ]
+    if missing:
+        Subject.objects.bulk_create(missing)
+        for subject in missing:
+            existing[subject.label] = subject
+    by_label = {}
+    for label, amount in entries:
+        subject = existing.get(label)
+        if subject is None:
+            continue
+        by_label.setdefault(subject.pk, (subject, amount))
+    StudentSubject.objects.bulk_create(
+        [
+            StudentSubject(student=student, subject=subject, amount=amount)
+            for subject, amount in by_label.values()
+        ]
+    )
 
 
 class FkPublicIdField(serializers.CharField):
@@ -744,14 +829,9 @@ class StudentFrontSerializer(serializers.Serializer):
         unit_obj = instance.unit if instance is not None else None
         section_obj = instance.section if instance is not None else None
         if "unitId" in attrs:
-            unit_obj = Unit.objects.filter(public_id=attrs.get("unitId")).first()
+            unit_obj = self._get_unit(attrs.get("unitId"))
         if "batchId" in attrs:
-            section_id = attrs.get("batchId")
-            section_obj = (
-                Section.objects.filter(public_id=section_id).first()
-                if section_id
-                else None
-            )
+            section_obj = self._get_section(attrs.get("batchId"))
         elif "unitId" in attrs:
             # update() drops the section when the class changes without one.
             section_obj = None
@@ -770,21 +850,40 @@ class StudentFrontSerializer(serializers.Serializer):
                 )
         return attrs
 
+    def _get_unit(self, unit_id):
+        cache = getattr(self, "_unit_lookup_cache", None)
+        if cache is None:
+            cache = {}
+            self._unit_lookup_cache = cache
+        key = str(unit_id or "").strip()
+        if key not in cache:
+            cache[key] = Unit.objects.filter(public_id=key).first()
+        return cache[key]
+
+    def _get_section(self, section_id):
+        key = str(section_id or "").strip()
+        if not key:
+            return None
+        cache = getattr(self, "_section_lookup_cache", None)
+        if cache is None:
+            cache = {}
+            self._section_lookup_cache = cache
+        if key not in cache:
+            cache[key] = Section.objects.filter(public_id=key).first()
+        return cache[key]
+
     def _unit_section(self, unit_id, section_id):
-        unit = Unit.objects.filter(public_id=unit_id).first()
+        unit = self._get_unit(unit_id)
         if not unit:
             raise serializers.ValidationError({"unitId": "Invalid class."})
-        section = None
-        if section_id:
-            section = Section.objects.filter(public_id=section_id).first()
-            if section and section.unit_id != unit.id:
-                raise serializers.ValidationError(
-                    {"batchId": "Section does not belong to this class."}
-                )
+        section = self._get_section(section_id) if section_id else None
+        if section and section.unit_id != unit.id:
+            raise serializers.ValidationError(
+                {"batchId": "Section does not belong to this class."}
+            )
         return unit, section
 
-    @staticmethod
-    def _admission_session(session_id):
+    def _admission_session(self, session_id):
         """The session named at admission, or None for the default.
 
         A blank value keeps the old behaviour (current, then latest), so a
@@ -793,18 +892,28 @@ class StudentFrontSerializer(serializers.Serializer):
         text = str(session_id or "").strip()
         if not text:
             return None
-        session = AcademicSession.objects.filter(public_id=text).first()
+        cache = getattr(self, "_session_lookup_cache", None)
+        if cache is None:
+            cache = {}
+            self._session_lookup_cache = cache
+        if text not in cache:
+            cache[text] = AcademicSession.objects.filter(public_id=text).first()
+        session = cache[text]
         if session is None:
             raise serializers.ValidationError({"sessionId": "Invalid session."})
         return session
 
-    @staticmethod
-    def _department(department_id, unit):
-        from academics.models import Department
-
+    def _department(self, department_id, unit):
         if not department_id:
             return None
-        department = Department.objects.filter(public_id=department_id).first()
+        text = str(department_id).strip()
+        cache = getattr(self, "_department_lookup_cache", None)
+        if cache is None:
+            cache = {}
+            self._department_lookup_cache = cache
+        if text not in cache:
+            cache[text] = Department.objects.filter(public_id=text).first()
+        department = cache[text]
         if not department:
             raise serializers.ValidationError({"departmentId": "Invalid department."})
         if department.unit_id != unit.id:
@@ -849,6 +958,7 @@ class StudentFrontSerializer(serializers.Serializer):
             ).strip()
         return legacy_guardian
 
+    @transaction.atomic
     def create(self, validated_data):
         unit_id = validated_data.pop("unitId")
         section_id = validated_data.pop("batchId", "")
@@ -899,8 +1009,10 @@ class StudentFrontSerializer(serializers.Serializer):
         # Auto-link/create parent login by the selected primary phone
         # (no password; set via forgot-password).
         sync_parent_login(obj, primary_phone, guardian_name)
-        sync_student_subjects(obj, subjects, unit)
-        sync_fee_breakdown(obj, fee_breakdown)
+        # The student row is brand new: there are no old subject/fee rows to
+        # delete first, and the whole admission commits once in one transaction.
+        sync_student_subjects(obj, subjects, unit, clear=False)
+        sync_fee_breakdown(obj, fee_breakdown, clear=False)
         obj.recalculate_fees()
         sync_current_enrollment(obj, session=session)
         return obj
@@ -1130,12 +1242,22 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
     queryset = (
         Student.objects.select_related("unit", "section", "department", "guardian")
         .prefetch_related(
-            "studentsubjects__subject",
-            "fee_breakdown__fee_item",
-            "enrollments__session",
-            "enrollments__unit",
-            "enrollments__section",
-            "enrollments__department",
+            # Prefetch with select_related: one query per relation instead of a
+            # separate query for every nested FK (subject, fee item, session...).
+            Prefetch(
+                "studentsubjects",
+                queryset=StudentSubject.objects.select_related("subject"),
+            ),
+            Prefetch(
+                "fee_breakdown",
+                queryset=StudentFee.objects.select_related("fee_item"),
+            ),
+            Prefetch(
+                "enrollments",
+                queryset=StudentEnrollment.objects.select_related(
+                    "session", "unit", "section", "department"
+                ),
+            ),
         )
         .order_by("unit__label", "section__label", "roll")
     )
@@ -1284,8 +1406,14 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
         serializer.is_valid(raise_exception=True)
         obj = serializer.save()
         self._apply_fee_totals(obj, payload)
+        # Re-read through the view's prefetch/select_related queryset: the
+        # serializer.save() instance has no prefetch cache, so serializing it
+        # directly ran one query per subject, fee row and enrollment relation.
+        detail = self.queryset.get(pk=obj.pk)
         return ok(
-            StudentDetailFrontSerializer(obj).data,
+            StudentDetailFrontSerializer(
+                detail, context=self.get_serializer_context()
+            ).data,
             message="Student created successfully",
             status=201,
         )
@@ -1298,8 +1426,11 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
         serializer.is_valid(raise_exception=True)
         obj = serializer.save()
         self._apply_fee_totals(obj, payload)
+        detail = self.queryset.get(pk=obj.pk)
         return ok(
-            StudentDetailFrontSerializer(obj).data,
+            StudentDetailFrontSerializer(
+                detail, context=self.get_serializer_context()
+            ).data,
             message="Student updated successfully",
         )
 

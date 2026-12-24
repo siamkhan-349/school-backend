@@ -88,13 +88,18 @@ def enabled_module_keys():
 
 
 def module_enabled(key):
-    keys = all_module_keys()
-    if not keys:
-        # Fresh install with no catalog yet: nothing to gate. The seed command
-        # fills the catalog; until then every module reads as enabled so the
-        # first admin can get in and seed.
-        return True
-    return key in resolve_enabled_modules(enabled_module_keys())
+    # The normal path (subscription row with an explicit list) needs one query:
+    # ModuleGatePermission runs on almost every API call, so checking the
+    # module catalogue separately on every request doubled the DB round trips
+    # for no benefit. Only an unseeded / list-less install consults the
+    # catalogue (the fresh-install fail-open rule).
+    sub = active_subscription()
+    if sub is None or sub.enabled_modules is None:
+        keys = all_module_keys()
+        if not keys:
+            return True
+        return key in resolve_enabled_modules(keys)
+    return key in resolve_enabled_modules(list(sub.enabled_modules))
 
 
 # Fields the institute admin may edit from its own Settings page: the
