@@ -18,6 +18,7 @@ from accounts.models import User
 from core.api import EnvelopeMixin, as_date_iso, as_datetime_iso, ok
 from core.models import PaymentMethod
 from core.permissions import ModuleGatePermission
+from core.photos import photo_url
 from core.school import alias_params, error, paginated_list
 from core.schooltime import local_today
 from staff.models import Employee, Leave, Teacher
@@ -489,7 +490,9 @@ class PaymentViewSet(EnvelopeMixin, ModelViewSet):
     def dues(self, request):
         from students.frontend_views import (
             StudentFrontSerializer,
+            StudentSlimFrontSerializer,
             student_front_queryset,
+            student_slim_queryset,
         )
 
         months_param = str(request.query_params.get("months") or "").strip()
@@ -505,13 +508,45 @@ class PaymentViewSet(EnvelopeMixin, ModelViewSet):
         if keys and any(bound is None for bound in bounds):
             return error("Invalid month. Use YYYY-MM.")
 
+        slim = str(request.query_params.get("slim") or "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        if slim and not bounds:
+            # Dashboard hot path: only the balance-card fields, straight off
+            # the row (no subject/fee/enrollment prefetch or serialization).
+            rows = (
+                Student.objects.filter(due_amount__gt=0)
+                .order_by("-due_amount")
+                .values("pk", "name", "roll", "due_amount", "gender", "photo")
+            )
+            return ok(
+                [
+                    {
+                        "id": str(row["pk"]),
+                        "name": row["name"],
+                        "roll": row["roll"],
+                        "dueAmount": float(row["due_amount"] or 0),
+                        "gender": row["gender"],
+                        "photoUrl": photo_url(row["photo"] or ""),
+                    }
+                    for row in rows
+                ],
+                message="Dues fetched",
+            )
+
         rows = (
-            student_front_queryset()
+            (student_slim_queryset() if slim else student_front_queryset())
             .filter(due_amount__gt=0)
             .order_by("-due_amount")
         )
         if bounds:
             rows = rows.prefetch_related("payments")
+            if slim:
+                # months_outstanding only reads the fee-row snapshot fields.
+                rows = rows.prefetch_related("fee_breakdown")
             cycle_filter = Q()
             for start, end in bounds:
                 cycle_filter |= Q(
@@ -521,7 +556,8 @@ class PaymentViewSet(EnvelopeMixin, ModelViewSet):
             rows = rows.filter(cycle_filter).distinct()
 
         students = list(rows)
-        data = StudentFrontSerializer(students, many=True).data
+        serializer = StudentSlimFrontSerializer if slim else StudentFrontSerializer
+        data = serializer(students, many=True).data
         if bounds:
             for student, payload in zip(students, data):
                 payload["monthDue"] = months_outstanding(student, keys)

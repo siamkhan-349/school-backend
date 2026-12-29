@@ -70,7 +70,7 @@ def _close_other_active(student, keep_pk=None, end_date=None):
 
 
 @transaction.atomic
-def sync_current_enrollment(student, session=None):
+def sync_current_enrollment(student, session=None, is_new=False):
     """Create/update this student's enrollment for their session.
 
     Called after admission, import, edit and any other write that can change
@@ -78,7 +78,22 @@ def sync_current_enrollment(student, session=None):
     active enrollment wins so an edit cannot silently move them into a new
     year; a brand-new student falls back to the current session. Other active
     sessions are closed, because a student is only on one current roster.
+
+    ``is_new`` skips the active/existing-row lookups for a just-inserted
+    student (no prior enrollments can exist), saving two SELECTs per admit.
     """
+    if is_new:
+        if session is None:
+            session = enrollment_session()
+        if session is None or not student.unit_id:
+            return None
+        return StudentEnrollment.objects.create(
+            student=student,
+            session=session,
+            start_date=student.admission_date or session.start_date,
+            status=_status_for_student(student),
+            **_scope(student),
+        )
     if session is None:
         # An edit or re-import must not silently move a student into whatever
         # year happens to be current: until a promotion says otherwise, the

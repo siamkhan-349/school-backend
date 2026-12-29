@@ -576,6 +576,35 @@ class SubjectsField(serializers.JSONField):
         return {}
 
 
+def select_student_enrollment(obj, requested_session_id=""):
+    """The row the caller asked for, or the student's current membership."""
+    enrollments = list(obj.enrollments.all())
+    if requested_session_id:
+        return next(
+            (
+                row
+                for row in enrollments
+                if getattr(row.session, "public_id", "") == requested_session_id
+            ),
+            None,
+        )
+    active = [
+        row
+        for row in enrollments
+        if row.status == StudentEnrollment.Status.ACTIVE
+    ]
+    candidates = active or enrollments
+    if not candidates:
+        return None
+    return max(
+        candidates,
+        key=lambda row: (
+            row.session.start_date or datetime.date.min,
+            row.pk or 0,
+        ),
+    )
+
+
 class StudentFrontSerializer(serializers.Serializer):
     id = serializers.SerializerMethodField()
     name = serializers.CharField(max_length=255)
@@ -677,32 +706,7 @@ class StudentFrontSerializer(serializers.Serializer):
 
     def _enrollment_for(self, obj):
         """The row the caller asked for, or the student's current membership."""
-        enrollments = list(obj.enrollments.all())
-        requested = self._requested_session_id()
-        if requested:
-            return next(
-                (
-                    row
-                    for row in enrollments
-                    if getattr(row.session, "public_id", "") == requested
-                ),
-                None,
-            )
-        active = [
-            row
-            for row in enrollments
-            if row.status == StudentEnrollment.Status.ACTIVE
-        ]
-        candidates = active or enrollments
-        if not candidates:
-            return None
-        return max(
-            candidates,
-            key=lambda row: (
-                row.session.start_date or datetime.date.min,
-                row.pk or 0,
-            ),
-        )
+        return select_student_enrollment(obj, self._requested_session_id())
 
     def to_representation(self, obj):
         data = super().to_representation(obj)
@@ -1013,8 +1017,10 @@ class StudentFrontSerializer(serializers.Serializer):
         # delete first, and the whole admission commits once in one transaction.
         sync_student_subjects(obj, subjects, unit, clear=False)
         sync_fee_breakdown(obj, fee_breakdown, clear=False)
-        obj.recalculate_fees()
-        sync_current_enrollment(obj, session=session)
+        # A just-created student has no receipts to sum: the view's
+        # _apply_fee_totals computes total/paid/due from the payload. Skipping
+        # recalculate_fees() avoids its receipt SUM + extra student UPDATE.
+        sync_current_enrollment(obj, session=session, is_new=True)
         return obj
 
     def update(self, obj, validated_data):
@@ -1192,6 +1198,142 @@ class StudentDetailFrontSerializer(StudentFrontSerializer):
         return data
 
 
+def _truthy_flag(value):
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+class StudentSlimFrontSerializer(serializers.Serializer):
+    """Picker/roster shape for ``GET /students?slim=1``.
+
+    Skips the per-student subjects/fee rows/enrollment snapshot the full list
+    serializer emits — 70%+ of the old payload was ``feeDues`` rows that
+    dropdowns and rosters never read. Every field here is read straight off
+    the row or its prefetched ``enrollments`` (only session/status needed).
+    """
+
+    id = serializers.SerializerMethodField()
+    name = serializers.CharField(max_length=255)
+    cardId = serializers.CharField(source="card_id")
+    roll = serializers.CharField(allow_null=True, required=False)
+    gender = serializers.CharField()
+    status = serializers.CharField()
+    classId = serializers.SerializerMethodField()
+    unitId = serializers.SerializerMethodField()
+    sectionId = serializers.SerializerMethodField()
+    batchId = serializers.SerializerMethodField()
+    departmentId = serializers.SerializerMethodField()
+    department = serializers.SerializerMethodField()
+    cardAssignedAt = serializers.SerializerMethodField()
+    admissionDate = serializers.DateField(
+        source="admission_date", format="%Y-%m-%d", allow_null=True
+    )
+    guardianName = serializers.SerializerMethodField()
+    guardianPhone = serializers.SerializerMethodField()
+    guardianPhone2 = serializers.SerializerMethodField()
+    totalAmount = serializers.SerializerMethodField()
+    paidAmount = serializers.SerializerMethodField()
+    dueAmount = serializers.SerializerMethodField()
+    photo = serializers.SerializerMethodField()
+    photoUrl = serializers.SerializerMethodField()
+    sessionId = serializers.SerializerMethodField()
+    sessionLabel = serializers.SerializerMethodField()
+    createdAt = serializers.SerializerMethodField()
+    updatedAt = serializers.SerializerMethodField()
+
+    def get_id(self, obj):
+        return str(obj.pk)
+
+    def get_classId(self, obj):
+        unit = getattr(obj, "unit", None)
+        return getattr(unit, "public_id", "") or ""
+
+    get_unitId = get_classId
+
+    def get_sectionId(self, obj):
+        section = getattr(obj, "section", None)
+        return getattr(section, "public_id", None) or None
+
+    def get_batchId(self, obj):
+        section = getattr(obj, "section", None)
+        return getattr(section, "public_id", "") or ""
+
+    def get_departmentId(self, obj):
+        department = getattr(obj, "department", None)
+        return getattr(department, "public_id", None) or None
+
+    def get_department(self, obj):
+        department = getattr(obj, "department", None)
+        return department.label if department else ""
+
+    def get_cardAssignedAt(self, obj):
+        when = getattr(obj, "card_assigned_at", None)
+        return when.isoformat() if when else ""
+
+    def _guardian_json(self, obj):
+        profile = getattr(obj, "profile", None)
+        if not isinstance(profile, dict):
+            return {}
+        guardian = profile.get("guardian")
+        return guardian if isinstance(guardian, dict) else {}
+
+    def get_guardianName(self, obj):
+        guardian = getattr(obj, "guardian", None)
+        if guardian:
+            return guardian.name or self._guardian_json(obj).get("name") or ""
+        return self._guardian_json(obj).get("name") or ""
+
+    def get_guardianPhone(self, obj):
+        guardian = getattr(obj, "guardian", None)
+        return (guardian.phone or "") if guardian else ""
+
+    def get_guardianPhone2(self, obj):
+        return self._guardian_json(obj).get("altPhone") or ""
+
+    def get_totalAmount(self, obj):
+        return float(obj.total_amount or 0)
+
+    def get_paidAmount(self, obj):
+        return float(obj.paid_amount or 0)
+
+    def get_dueAmount(self, obj):
+        return float(obj.due_amount or 0)
+
+    def get_photo(self, obj):
+        return getattr(obj, "photo", "") or ""
+
+    def get_photoUrl(self, obj):
+        return photo_url(getattr(obj, "photo", "") or "")
+
+    def _enrollment_for(self, obj):
+        request = self.context.get("request")
+        requested = ""
+        if request is not None:
+            requested = str(request.query_params.get("sessionId") or "").strip()
+        return select_student_enrollment(obj, requested)
+
+    def get_sessionId(self, obj):
+        enrollment = self._enrollment_for(obj)
+        return (
+            enrollment.session.public_id
+            if enrollment is not None and enrollment.session is not None
+            else ""
+        )
+
+    def get_sessionLabel(self, obj):
+        enrollment = self._enrollment_for(obj)
+        return (
+            enrollment.session.label
+            if enrollment is not None and enrollment.session is not None
+            else ""
+        )
+
+    def get_createdAt(self, obj):
+        return as_datetime_iso(obj.created_at)
+
+    def get_updatedAt(self, obj):
+        return as_datetime_iso(obj.updated_at)
+
+
 def apply_student_filters(qs, params):
     params = alias_params(params)
     search = params.get("search")
@@ -1267,6 +1409,23 @@ def student_front_queryset():
     )
 
 
+def student_slim_queryset():
+    """Picker/roster rows: no subjects, fee rows or enrollment snapshots.
+
+    Only the enrollment's session is joined (needed for sessionId/sessionLabel
+    and the session filter); this drops two prefetch queries and the heavy
+    per-row serialization of ``student_front_queryset``.
+    """
+    return Student.objects.select_related(
+        "unit", "section", "department", "guardian"
+    ).prefetch_related(
+        Prefetch(
+            "enrollments",
+            queryset=StudentEnrollment.objects.select_related("session"),
+        ),
+    )
+
+
 class StudentViewSet(EnvelopeMixin, ModelViewSet):
     queryset = student_front_queryset().order_by(
         "unit__label", "section__label", "roll"
@@ -1309,8 +1468,14 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
             return [IsManagementStaffOrReadOnly(), ModuleGatePermission()]
         return super().get_permissions()
 
+    def _slim_requested(self):
+        return self.action == "list" and _truthy_flag(
+            self.request.query_params.get("slim")
+        )
+
     def get_queryset(self):
         user = getattr(self.request, "user", None)
+        base_queryset = student_slim_queryset() if self._slim_requested() else self.queryset
         if getattr(user, "role", None) == User.Role.PARENT:
             # The parent portal reads through this endpoint (children list,
             # child detail, payment history). Only the children linked to that
@@ -1318,9 +1483,9 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
             # the school roster (the same contract my_students() carries).
             from core.frontend_views import my_students
 
-            qs = self.queryset.filter(pk__in=my_students(user).values("pk"))
+            qs = base_queryset.filter(pk__in=my_students(user).values("pk"))
         else:
-            qs = self.queryset.all()
+            qs = base_queryset.all()
         qs = apply_student_filters(qs, self.request.query_params)
         # Natural roster order: 2 before 10, numeric rolls before IDs like U-1.
         return order_by_roll(qs, before=["unit__label", "section__label"])
@@ -1337,10 +1502,15 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
                 before=["unit__label", "section__label"],
                 descending=ordering.startswith("-"),
             )
+        serializer_class = (
+            StudentSlimFrontSerializer
+            if self._slim_requested()
+            else StudentFrontSerializer
+        )
         return paginated_list(
             self,
             qs,
-            StudentFrontSerializer,
+            serializer_class,
             message="Students fetched",
         )
 
@@ -1590,11 +1760,26 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
 
     @action(detail=True, methods=["get"], url_path="payments")
     def payments(self, request, pk=None):
+        from django.shortcuts import get_object_or_404
+
         from finance.frontend_views import PaymentFrontSerializer
         from finance.models import Payment
 
-        student = self.get_object()
-        rows = Payment.objects.filter(student=student).select_related("payment_method").order_by("-payment_date")
+        # Do not route this through get_queryset(): that prefetches subjects,
+        # fee rows and full enrollments for a student whose payment list only
+        # needs the id. Keep the parent-ownership rule identical to it.
+        students = Student.objects.all()
+        user = getattr(request, "user", None)
+        if getattr(user, "role", None) == User.Role.PARENT:
+            from core.frontend_views import my_students
+
+            students = students.filter(pk__in=my_students(user).values("pk"))
+        student = get_object_or_404(students, pk=pk)
+        rows = (
+            Payment.objects.filter(student=student)
+            .select_related("payment_method", "student", "student__unit")
+            .order_by("-payment_date")
+        )
         return ok(PaymentFrontSerializer(rows, many=True).data, message="Payments fetched")
 
     @action(detail=True, methods=["get"], url_path="enrollments")

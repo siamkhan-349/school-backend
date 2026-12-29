@@ -247,12 +247,6 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
         if params.get("status") in ("present", "absent", "late", "leave", "holiday"):
             qs = qs.filter(status=params["status"])
         if params.get("teacherId"):
-            teacher_units = (
-                qs.exclude(routines__isnull=True)
-                .filter(routines__teacher__public_id=params["teacherId"])
-                .distinct()
-            )
-            del teacher_units
             from staff.models import Teacher
 
             teacher = Teacher.objects.filter(public_id=params["teacherId"]).first()
@@ -331,7 +325,21 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
             # The day's rows are now authoritative: a lazily-closed day shows
             # its absent rows here instead of a misleading "present" default.
             return ok(marks, message="Attendance retrieved")
-        return ok(serialize_list(self.get_queryset()), message="Attendance retrieved")
+        # Filtered reads (student history, day sheet, teacher/class/status
+        # filters) keep the exact old contract. The truly bare list used to
+        # ship every row ever recorded; cap it to the most recent 200.
+        selective = (
+            "date", "unitId", "batchId", "departmentId",
+            "studentId", "status", "teacherId",
+        )
+        if any(params.get(key) for key in selective):
+            return ok(serialize_list(self.get_queryset()), message="Attendance retrieved")
+        qs = self.get_queryset().order_by("-date", "-id")
+        try:
+            cap = max(1, min(int(params.get("perPage") or 200), 1000))
+        except (TypeError, ValueError):
+            cap = 200
+        return ok(serialize_list(qs[:cap]), message="Attendance retrieved")
 
     def create(self, request, *args, **kwargs):
         return self.bulk(request)

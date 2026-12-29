@@ -1251,18 +1251,19 @@ class ReportsOverviewView(EnvelopeMixin, APIView):
                 "exams": len(exams),
             })
 
-        students_total = Student.objects.count()
-        active_students = Student.objects.filter(status="active").count()
+        student_totals = Student.objects.aggregate(
+            total=Count("pk"),
+            active=Count("pk", filter=Q(status="active")),
+            due=Sum("due_amount"),
+        )
+        students_total = student_totals["total"] or 0
+        active_students = student_totals["active"] or 0
         active_teachers = Teacher.objects.filter(status="active").count()
         collected_this_month = collected_by_month[-1]["amount"] if collected_by_month else 0
         present_today = StudentAttendance.objects.filter(
             date=now.isoformat(), status__in=["present", "late"]
         ).count()
-        dues_amount = round(
-            float(
-                Student.objects.aggregate(s=Sum("due_amount"))["s"] or 0
-            )
-        )
+        dues_amount = round(float(student_totals["due"] or 0))
 
         return ok(
             {
