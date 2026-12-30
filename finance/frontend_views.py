@@ -166,6 +166,14 @@ class PaymentFrontSerializer(serializers.Serializer):
                 line["dueFor"] = due_for[:10]
             if row.get("feeItemId"):
                 line["feeItemId"] = str(row["feeItemId"])
+            # Late fee line count for the receipt ("N late days").
+            if row.get("lateDays") not in (None, ""):
+                try:
+                    late_days = int(row.get("lateDays"))
+                except (TypeError, ValueError):
+                    late_days = 0
+                if late_days > 0:
+                    line["lateDays"] = late_days
             clean.append(line)
         return clean
 
@@ -359,6 +367,15 @@ class PaymentViewSet(EnvelopeMixin, ModelViewSet):
                 clean["dueFor"] = due_for[:10]
             if row.get("feeItemId"):
                 clean["feeItemId"] = str(row.get("feeItemId"))
+            # Late fee rows are one line on the receipt; keep the day count
+            # sent by the collect screen so the printed receipt can show it.
+            if row.get("lateDays") not in (None, ""):
+                try:
+                    late_days = int(row.get("lateDays"))
+                except (TypeError, ValueError):
+                    late_days = 0
+                if late_days > 0:
+                    clean["lateDays"] = late_days
             rows.append(clean)
         return rows
 

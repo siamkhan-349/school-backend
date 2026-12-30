@@ -280,6 +280,7 @@ class StudentFee(TimeStampedModel):
         ADMISSION = "admission", "Admission"
         CYCLE = "cycle", "Cycle"
         MANUAL = "manual", "Manual"
+        LATE_FEE = "late_fee", "Late Fee"
 
     student = models.ForeignKey(
         Student, on_delete=models.CASCADE, related_name="fee_breakdown"

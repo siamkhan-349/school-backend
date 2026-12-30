@@ -59,6 +59,7 @@ from finance.frontend_views import (
     StudentAdvanceDuesView,
     StudentBillView,
 )
+from finance.late_fee_views import StudentLateDaysView
 from finance.waiver_views import BulkMonthWaiveView, StudentFeeWaiveView
 from sms.frontend_views import (
     SmsBalanceView,
@@ -230,6 +231,7 @@ urlpatterns = [
     path("fees/advance-dues", StudentAdvanceDuesView.as_view(), name="fees-advance-dues"),
     path("fees/waive", StudentFeeWaiveView.as_view(), name="fees-waive"),
     path("fees/bulk-waive", BulkMonthWaiveView.as_view(), name="fees-bulk-waive"),
+    path("fees/late-days", StudentLateDaysView.as_view(), name="fees-late-days"),
     path("fees/extra", ExtraFeeView.as_view(), name="fees-extra"),
     path("fees/extra/preview", ExtraFeePreviewView.as_view(), name="fees-extra-preview"),
     path("fees/extra/<str:public_id>", ExtraFeeDetailView.as_view(), name="fees-extra-detail"),

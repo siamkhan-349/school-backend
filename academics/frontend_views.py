@@ -623,6 +623,58 @@ def _new_public_id(prefix):
     return f"{prefix}_{uuid.uuid4().hex[:10]}"
 
 
+def apply_late_fee_rule_payload(payload, *, unit=None, section=None, user=None):
+    """Apply the optional ``lateFeeRule`` key from a class/section update.
+
+    ``null`` or ``{"inherit": true}`` clears this scope's override so it
+    inherits again; an object with rule fields creates/updates the override.
+    Returns an error message ('' on success).
+    """
+    if "lateFeeRule" not in payload:
+        return ""
+    from finance.late_fees import clear_late_fee_override, save_late_fee_rule
+
+    raw = payload.get("lateFeeRule")
+    if raw is None or (
+        isinstance(raw, dict)
+        and str(raw.get("inherit") or "").strip().lower() in ("1", "true", "yes", "on")
+    ):
+        clear_late_fee_override(unit=unit, section=section)
+        return ""
+    if not isinstance(raw, dict):
+        return "lateFeeRule must be an object or null."
+    try:
+        save_late_fee_rule(raw, unit=unit, section=section, user=user)
+    except ValueError as exc:
+        return str(exc)
+    return ""
+
+
+def _class_late_fee_rule(unit):
+    from finance.late_fees import serialize_late_fee_rule
+    from finance.models import LateFeeRule
+
+    # Use the prefetched reverse cache on list endpoints (no N+1 queries).
+    cached = getattr(unit, "_prefetched_objects_cache", {}).get("late_fee_rules")
+    if cached is not None:
+        rule = next((r for r in cached if r.section_id is None), None)
+    else:
+        rule = LateFeeRule.objects.filter(unit=unit, section__isnull=True).first()
+    return serialize_late_fee_rule(rule)
+
+
+def _section_late_fee_rule(section):
+    from finance.late_fees import serialize_late_fee_rule
+    from finance.models import LateFeeRule
+
+    cached = getattr(section, "_prefetched_objects_cache", {}).get("late_fee_rules")
+    if cached is not None:
+        rule = next(iter(cached), None)
+    else:
+        rule = LateFeeRule.objects.filter(section=section).first()
+    return serialize_late_fee_rule(rule)
+
+
 def serialize_class(unit):
     from core.school import unit_session_id
 
@@ -635,6 +687,7 @@ def serialize_class(unit):
         "startTime": unit.start_time.strftime("%H:%M") if unit.start_time else "",
         "endTime": unit.end_time.strftime("%H:%M") if unit.end_time else "",
         "lateMinutes": unit.late_minutes,
+        "lateFeeRule": _class_late_fee_rule(unit),
     }
 
 
@@ -656,6 +709,7 @@ def serialize_section(section):
         "startTime": section.start_time.strftime("%H:%M") if section.start_time else "",
         "endTime": section.end_time.strftime("%H:%M") if section.end_time else "",
         "lateMinutes": section.late_minutes,
+        "lateFeeRule": _section_late_fee_rule(section),
     }
 
 
@@ -702,7 +756,7 @@ class MetaClassesView(EnvelopeMixin, APIView):
         if public_id is not None:
             # The detail URL carries put/delete/post only (never GET).
             return self.http_method_not_allowed(request)
-        qs = Unit.objects.all()
+        qs = Unit.objects.prefetch_related("late_fee_rules")
         return ok(
             [serialize_class(c) for c in qs.order_by("sort_order", "label")],
             message="Classes retrieved",
@@ -753,7 +807,12 @@ class MetaClassesView(EnvelopeMixin, APIView):
                     unit.sort_order = position
                     unit.save(update_fields=["sort_order"])
         return ok(
-            [serialize_class(c) for c in Unit.objects.order_by("sort_order", "label")],
+            [
+                serialize_class(c)
+                for c in Unit.objects.prefetch_related("late_fee_rules").order_by(
+                    "sort_order", "label"
+                )
+            ],
             message="Classes reordered",
         )
 
@@ -879,7 +938,14 @@ class MetaClassesView(EnvelopeMixin, APIView):
             if late_err:
                 return error(late_err)
             unit.late_minutes = late_minutes
-        unit.save()
+        with transaction.atomic():
+            unit.save()
+            rule_err = apply_late_fee_rule_payload(
+                payload, unit=unit, user=getattr(request, "user", None)
+            )
+            if rule_err:
+                transaction.set_rollback(True)
+                return error(rule_err)
         return ok(serialize_class(unit), message="Class updated")
 
     def delete(self, request, public_id=None):
@@ -947,7 +1013,7 @@ class MetaSectionsView(EnvelopeMixin, APIView):
             # The detail URL carries put/delete/post only (never GET).
             return self.http_method_not_allowed(request)
         params = alias_params(request.query_params)
-        qs = Section.objects.select_related("unit").all()
+        qs = Section.objects.select_related("unit").prefetch_related("late_fee_rules")
         if params.get("unitId"):
             qs = qs.filter(unit__public_id=params["unitId"])
         if str(params.get("withStudents") or "").lower() in ("1", "true", "yes"):
@@ -1010,6 +1076,15 @@ class MetaSectionsView(EnvelopeMixin, APIView):
             for key, value in timing.items():
                 setattr(section, key, value)
             section.save()
+            rule_err = apply_late_fee_rule_payload(
+                payload,
+                unit=section.unit,
+                section=section,
+                user=getattr(request, "user", None),
+            )
+            if rule_err:
+                transaction.set_rollback(True)
+                return error(rule_err)
             if apply_to_all:
                 # Same timing for every section of this class in one atomic
                 # save: the common case where all sections share one shift.

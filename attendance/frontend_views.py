@@ -393,7 +393,7 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
         students = {
             str(student.pk): student
             for student in Student.objects.filter(pk__in=numeric_ids).select_related(
-                "section"
+                "unit", "section"
             )
         }
         existing = {}
@@ -460,6 +460,11 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
                 ["status", "entry_time", "exit_time", "updated_at"],
                 batch_size=500,
             )
+        # Late fee sync after the attendance rows are written (bulk ops skip
+        # model signals). Idempotent + a single lookup when nobody is late.
+        from finance.late_fees import sync_late_fees_after_attendance
+
+        sync_late_fees_after_attendance(records_out)
         created = records_out
         created_count = len(new_rows)
         message = "Attendance saved"
@@ -562,6 +567,9 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
                     else StudentAttendance.Status.PRESENT
                 )
             record.save()
+            from finance.late_fees import sync_late_fees_after_attendance
+
+            sync_late_fees_after_attendance([record])
             tap_kind = "entry"
             message = f"Entry recorded for {student.name}."
             maybe_tap_sms("entry", student, now_time.strftime("%H:%M"), day.isoformat(), cfg=_cfg)
@@ -687,9 +695,26 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
                 if exit_time is not None:
                     instance.exit_time = exit_time
             instance.save()
+            from finance.late_fees import sync_late_fees_after_attendance
+
+            sync_late_fees_after_attendance([instance])
         return ok(
             StudentAttendanceFrontSerializer(instance).data, message="Attendance updated"
         )
+
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        student_id, day = instance.student_id, instance.date
+        was_late = instance.status == StudentAttendance.Status.LATE
+        instance.delete()
+        if was_late:
+            from finance.late_fees import void_late_for_date
+
+            try:
+                void_late_for_date(student_id, day, reason="Attendance deleted")
+            except Exception:
+                pass
+        return ok(None, message="Attendance deleted")
 
     @action(detail=False, methods=["get"])
     def summary(self, request):

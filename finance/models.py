@@ -1,3 +1,5 @@
+import datetime
+
 from django.db import models
 
 from core.models import PublicIdModel, TimeStampedModel
@@ -300,6 +302,160 @@ class ExtraFee(TimeStampedModel, PublicIdModel):
     def __str__(self):
         scope = self.unit.label if self.unit else "Whole school"
         return f"{self.name} ({scope}): {self.amount}"
+
+
+class LateFeeRule(TimeStampedModel):
+    """Per-late student fee rule for one scope: global, class or section.
+
+    Scope is decided by the foreign keys: both null = global rule (edited on
+    the Settings page), ``unit`` set with ``section`` null = class override,
+    ``section`` set = section override (its class is stored too, for lookup).
+    The nearest scope wins completely: a section or class rule never merges
+    with or falls back to the rule above it. No row for a scope means that
+    scope inherits (or, with no rule anywhere, no late fee is charged).
+
+    ``effective_from`` stops retroactive charges: a late attendance row dated
+    before this day never creates a charge, even if attendance is re-saved
+    later. Each ``LateFeeEntry`` snapshots these values, so editing the rule
+    never rewrites late days that were already recorded.
+    """
+
+    unit = models.ForeignKey(
+        "academics.Unit",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="late_fee_rules",
+        db_index=True,
+    )
+    section = models.ForeignKey(
+        "academics.Section",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="late_fee_rules",
+        db_index=True,
+    )
+    # Stable key for the unique constraint (NULLs do not collide in Postgres,
+    # so the scope columns alone could not enforce one global rule).
+    scope_key = models.CharField(max_length=64, unique=True, editable=False)
+    is_enabled = models.BooleanField(default=False)
+    amount_per_late = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    free_late_days = models.PositiveIntegerField(default=0)
+    # 0 = no monthly cap.
+    monthly_cap = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    effective_from = models.DateField(default=datetime.date.today, db_index=True)
+    updated_by = models.ForeignKey(
+        "accounts.User",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+    )
+
+    class Meta:
+        ordering = ("unit_id", "section_id")
+
+    def _scope_key(self):
+        if self.section_id:
+            return f"section:{self.section_id}"
+        if self.unit_id:
+            return f"unit:{self.unit_id}"
+        return "global"
+
+    def save(self, *args, **kwargs):
+        if self.section_id and not self.unit_id:
+            self.unit_id = (
+                type(self)
+                .objects.filter(section_id=self.section_id)
+                .values_list("unit_id", flat=True)
+                .first()
+            )
+        self.scope_key = self._scope_key()
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        scope = (
+            f"Section #{self.section_id}"
+            if self.section_id
+            else f"Class #{self.unit_id}"
+            if self.unit_id
+            else "Global"
+        )
+        return f"{scope} late fee ({self.amount_per_late}/late)"
+
+
+class LateFeeEntry(TimeStampedModel):
+    """One late attendance day's fee snapshot.
+
+    A student can have one entry per date. Effective/void entries are kept
+    for audit; correcting attendance from late to present/leave/absent voids
+    an unpaid entry (void entries are never billed). ``billed_amount`` is the
+    entry's share of the consolidated monthly ``StudentFee`` row after free
+    days and the monthly cap, recomputed on every monthly sync.
+    """
+
+    class Status(models.TextChoices):
+        ACTIVE = "active", "Active"
+        VOID = "void", "Void"
+
+    student = models.ForeignKey(
+        "students.Student",
+        on_delete=models.CASCADE,
+        related_name="late_fee_entries",
+        db_index=True,
+    )
+    unit = models.ForeignKey(
+        "academics.Unit",
+        on_delete=models.CASCADE,
+        related_name="late_fee_entries",
+        db_index=True,
+    )
+    section = models.ForeignKey(
+        "academics.Section",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="late_fee_entries",
+        db_index=True,
+    )
+    date = models.DateField(db_index=True)
+    status = models.CharField(
+        max_length=10, choices=Status.choices, default=Status.ACTIVE, db_index=True
+    )
+    # Snapshot of the winning rule at the moment this late day was recorded.
+    per_late_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    free_late_days = models.PositiveIntegerField(default=0)
+    monthly_cap = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    # This day's share of the month's consolidated StudentFee row.
+    billed_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    fee_row = models.ForeignKey(
+        "students.StudentFee",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="late_entries",
+        db_index=True,
+    )
+    voided_at = models.DateTimeField(null=True, blank=True)
+    void_reason = models.CharField(max_length=255, blank=True, default="")
+
+    class Meta:
+        ordering = ("-date",)
+        constraints = [
+            models.UniqueConstraint(
+                fields=("student", "date"), name="uniq_latefee_student_date"
+            )
+        ]
+        indexes = [
+            models.Index(
+                fields=("student", "status", "date"),
+                name="idx_latefee_stu_status_date",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.student_id} {self.date}: {self.status} ({self.billed_amount})"
 
 
 class SalaryRecord(TimeStampedModel, PublicIdModel):

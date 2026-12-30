@@ -117,6 +117,12 @@ ADMIN_WRITABLE_CONFIG_FIELDS = {
     "lateTime",
     "weeklyHolidays",
     "holidays",
+    # Student late fee global rule (Settings page card, owned by the admin).
+    "lateFeeEnabled",
+    "lateFeeAmount",
+    "lateFeeFreeDays",
+    "lateFeeMonthlyCap",
+    "lateFeeEffectiveFrom",
 }
 
 TIME_HH_MM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
@@ -148,6 +154,17 @@ class SystemConfigView(EnvelopeMixin, APIView):
 
     def _data(self, config):
         enabled = resolve_enabled_modules(enabled_module_keys())
+        from finance.late_fees import serialize_late_fee_rule
+        from finance.models import LateFeeRule
+
+        late_rule = (
+            LateFeeRule.objects.filter(
+                unit__isnull=True, section__isnull=True
+            )
+            .order_by("pk")
+            .first()
+        )
+        late_rule = serialize_late_fee_rule(late_rule)
         return {
             "platformName": config.platform_name,
             "schoolName": config.platform_name,
@@ -164,6 +181,12 @@ class SystemConfigView(EnvelopeMixin, APIView):
                 getattr(config, "staff_late_days_per_cut", 0) or 0
             ),
             "staffLateCutMode": getattr(config, "staff_late_cut_mode", "month"),
+            # Global student late fee rule (Settings > Late fee).
+            "lateFeeEnabled": bool(late_rule and late_rule["isEnabled"]),
+            "lateFeeAmount": float(late_rule["amountPerLate"]) if late_rule else 0,
+            "lateFeeFreeDays": int(late_rule["freeLateDays"]) if late_rule else 0,
+            "lateFeeMonthlyCap": float(late_rule["monthlyCap"]) if late_rule else 0,
+            "lateFeeEffectiveFrom": late_rule["effectiveFrom"] if late_rule else "",
             "cardCooldownMinutes": getattr(config, "card_cooldown_minutes", 1),
             "autoCloseEnabled": bool(getattr(config, "auto_close_enabled", False)),
             "autoCloseMinutes": int(getattr(config, "auto_close_minutes", 60) or 0),
@@ -496,6 +519,36 @@ class SystemConfigView(EnvelopeMixin, APIView):
                     status=http_status.HTTP_400_BAD_REQUEST,
                 )
             config.staff_auto_close_minutes = minutes
+        # Global student late fee rule (stored in finance.LateFeeRule, not on
+        # SystemConfig, so class/section overrides share one table/validation).
+        late_fee_keys = (
+            "lateFeeEnabled",
+            "lateFeeAmount",
+            "lateFeeFreeDays",
+            "lateFeeMonthlyCap",
+            "lateFeeEffectiveFrom",
+        )
+        if any(key in payload for key in late_fee_keys):
+            from finance.late_fees import save_late_fee_rule
+
+            data = {}
+            if "lateFeeEnabled" in payload:
+                data["isEnabled"] = payload["lateFeeEnabled"]
+            if "lateFeeAmount" in payload:
+                data["amountPerLate"] = payload["lateFeeAmount"]
+            if "lateFeeFreeDays" in payload:
+                data["freeLateDays"] = payload["lateFeeFreeDays"]
+            if "lateFeeMonthlyCap" in payload:
+                data["monthlyCap"] = payload["lateFeeMonthlyCap"]
+            if "lateFeeEffectiveFrom" in payload:
+                data["effectiveFrom"] = payload["lateFeeEffectiveFrom"]
+            try:
+                save_late_fee_rule(data, user=user)
+            except ValueError as exc:
+                return Response(
+                    {"success": False, "message": str(exc), "errors": {}},
+                    status=http_status.HTTP_400_BAD_REQUEST,
+                )
         config.save()
         # NOTE: enabledModules is deliberately NOT handled here. Module
         # entitlements are changed only via SubscriptionModulesView

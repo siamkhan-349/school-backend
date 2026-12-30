@@ -1,6 +1,17 @@
 from django.contrib import admin
 
-from .models import ExtraFee, FeeHead, FeeItem, FeeStructure, LedgerHead, LedgerTransaction, Payment, SalaryRecord
+from .models import (
+    ExtraFee,
+    FeeHead,
+    FeeItem,
+    FeeStructure,
+    LateFeeEntry,
+    LateFeeRule,
+    LedgerHead,
+    LedgerTransaction,
+    Payment,
+    SalaryRecord,
+)
 
 
 @admin.register(ExtraFee)
@@ -43,6 +54,21 @@ class SalaryRecordAdmin(admin.ModelAdmin):
     list_display = ("employee", "teacher", "month", "year", "basic", "net_salary", "status", "payment_date")
     list_filter = ("status", "month", "year")
     search_fields = ("employee__name", "teacher__name")
+
+
+@admin.register(LateFeeRule)
+class LateFeeRuleAdmin(admin.ModelAdmin):
+    list_display = ("scope_key", "is_enabled", "amount_per_late", "free_late_days", "monthly_cap", "effective_from")
+    list_filter = ("is_enabled",)
+    search_fields = ("scope_key",)
+
+
+@admin.register(LateFeeEntry)
+class LateFeeEntryAdmin(admin.ModelAdmin):
+    list_display = ("student", "date", "status", "billed_amount", "per_late_amount", "fee_row")
+    list_filter = ("status", "date")
+    search_fields = ("student__name",)
+    date_hierarchy = "date"
 
 
 @admin.register(LedgerHead)

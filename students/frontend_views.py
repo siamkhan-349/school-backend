@@ -730,6 +730,11 @@ class StudentFrontSerializer(serializers.Serializer):
             if net > 0:
                 summed[label] = round((summed.get(label) or 0) + net, 2)
             fee_item = getattr(row, "fee_item", None)
+            late_days = 0
+            if row.source == "late_fee" and row.due_for:
+                from finance.late_fees import late_day_count
+
+                late_days = late_day_count(obj.pk, row.due_for)
             dues.append(
                 {
                     "id": row.pk,
@@ -746,6 +751,7 @@ class StudentFrontSerializer(serializers.Serializer):
                     "feeItemId": (
                         fee_item.public_id if fee_item else ""
                     ),
+                    "lateDays": late_days,
                 }
             )
         data["feeBreakdown"] = summed
