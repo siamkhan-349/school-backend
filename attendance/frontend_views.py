@@ -92,10 +92,22 @@ class StudentAttendanceFrontSerializer(serializers.Serializer):
     def get_classLabel(self, obj):
         return obj.unit.label
 
+    def _attendance_config(self):
+        # One cached config read per serializer/list instead of one per row.
+        if not hasattr(self, "_cached_config"):
+            from core.models import SystemConfig
+
+            self._cached_config = SystemConfig.objects.filter(pk=1).first()
+        return self._cached_config
+
     def get_classStart(self, obj):
-        """The record's class start "HH:MM" ("" = the class has no hours)."""
-        start = obj.unit.start_time if obj.unit else None
-        return start.strftime("%H:%M") if start else ""
+        """Effective start "HH:MM" (section → class → school; "" = none)."""
+        from .holidays import class_times
+
+        start, _ = class_times(
+            obj.unit, config=self._attendance_config(), section=obj.section
+        )
+        return start
 
     def get_sectionId(self, obj):
         return obj.section.public_id if obj.section else ""
@@ -526,8 +538,10 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
         from .holidays import local_now
 
         now_time = _parse_time(raw_at) or local_now().time().replace(second=0, microsecond=0)
-        start, end = class_times(student.unit, config=_cfg)
-        late_mark = class_late_threshold(student.unit, config=_cfg)
+        start, end = class_times(student.unit, config=_cfg, section=student.section)
+        late_mark = class_late_threshold(
+            student.unit, config=_cfg, section=student.section
+        )
         late = bool(late_mark) and now_time.strftime("%H:%M") >= late_mark
         record, _ = student_day_record(student, day.isoformat(), unit=student.unit)
         entry_hhmm = record.entry_time.strftime("%H:%M") if record.entry_time else ""
@@ -638,13 +652,18 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
             scope = scope.filter(section__public_id=section_id)
         if dept_id:
             scope = scope.filter(department__public_id=dept_id)
-        # Close ONLY the classes in scope: the old loop walked every active
-        # student in the school and ignored the section filter entirely, so
+        # Close ONLY the students in scope: the old loop walked every active
+        # student in the school and ignored the section/department filter, so
         # a section close stamped the whole class absent.
+        student_ids = list(scope.values_list("pk", flat=True))
         units = Unit.objects.filter(pk__in=scope.values("unit_id").distinct())
         cfg = SystemConfig.objects.filter(pk=1).first()
         result = close_day(
-            day, units=list(units), force=bool(payload.get("force")), cfg=cfg
+            day,
+            units=list(units),
+            force=bool(payload.get("force")),
+            cfg=cfg,
+            student_ids=student_ids,
         )
         label = holiday_on(day, config=cfg)
         if label:

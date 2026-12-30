@@ -2,7 +2,7 @@ from django.test import TestCase
 from rest_framework.test import APIClient
 
 from accounts.models import User
-from academics.models import Department, Subject, Unit
+from academics.models import Department, Section, Subject, Unit
 from core.models import Module, Subscription
 
 
@@ -84,3 +84,112 @@ class MetaSubjectsViewTests(TestCase):
         second = self._subject("English", unit=self.ga_unit)
         ids = {row["id"] for row in self._rows()}
         self.assertEqual(ids, {first.public_id, second.public_id})
+
+
+class MetaSectionsTimingTests(TestCase):
+    """Sections can override class hours, with a one-call apply-to-all."""
+
+    def setUp(self):
+        self.client = APIClient()
+        Subscription.objects.all().delete()
+        Module.objects.all().delete()
+        Module.objects.create(key="core", name="Admin Core", status=Module.Status.ACTIVE)
+        Subscription.objects.create(
+            status=Subscription.Status.ACTIVE, enabled_modules=["core"]
+        )
+        self.user = User.objects.create_user("admin", "pw", name="Admin")
+        self.client.force_authenticate(self.user)
+        self.unit = Unit.objects.create(label="Class Six", public_id="cls_six")
+        self.other = Unit.objects.create(label="Class Seven", public_id="cls_seven")
+
+    def _create(self, label, **timing):
+        response = self.client.post(
+            "/meta/sections",
+            {"classId": "cls_six", "label": label, **timing},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 201, response.content)
+        return response.json()["data"]
+
+    def _put(self, section_id, payload):
+        return self.client.put(
+            f"/meta/sections/{section_id}", payload, format="json"
+        )
+
+    def test_section_create_and_list_carry_timing_fields(self):
+        created = self._create(
+            "A", startTime="09:00", endTime="12:00", lateMinutes=10
+        )
+        self.assertEqual(created["startTime"], "09:00")
+        self.assertEqual(created["endTime"], "12:00")
+        self.assertEqual(created["lateMinutes"], 10)
+        rows = self.client.get("/meta/sections", {"classId": "cls_six"}).json()["data"]
+        row = next(r for r in rows if r["id"] == created["id"])
+        self.assertEqual(row["startTime"], "09:00")
+        self.assertEqual(row["lateMinutes"], 10)
+
+    def test_section_put_updates_and_clears_overrides(self):
+        section = self._create("A", startTime="09:00", endTime="12:00")
+        response = self._put(section["id"], {"lateMinutes": 5})
+        self.assertEqual(response.status_code, 200, response.content)
+        data = response.json()["data"]
+        self.assertEqual(data["startTime"], "09:00")
+        self.assertEqual(data["lateMinutes"], 5)
+        cleared = self._put(
+            section["id"],
+            {"startTime": "", "endTime": "", "lateMinutes": None},
+        ).json()["data"]
+        self.assertEqual(cleared["startTime"], "")
+        self.assertEqual(cleared["endTime"], "")
+        self.assertIsNone(cleared["lateMinutes"])
+
+    def test_section_put_apply_to_all_updates_every_section_of_the_class(self):
+        first = self._create("A", startTime="09:00", endTime="12:00")
+        second = self._create("B")
+        foreign = Section.objects.create(unit=self.other, label="A")
+        response = self._put(
+            first["id"],
+            {
+                "startTime": "10:00",
+                "endTime": "13:00",
+                "lateMinutes": 15,
+                "applyToAll": True,
+            },
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        for section_id in (first["id"], second["id"]):
+            row = Section.objects.get(public_id=section_id)
+            self.assertEqual(row.start_time.strftime("%H:%M"), "10:00")
+            self.assertEqual(row.end_time.strftime("%H:%M"), "13:00")
+            self.assertEqual(row.late_minutes, 15)
+        foreign.refresh_from_db()
+        self.assertIsNone(foreign.start_time)
+        self.assertIsNone(foreign.late_minutes)
+
+    def test_section_rejects_inverted_or_inherited_invalid_range(self):
+        Unit.objects.filter(pk=self.unit.pk).update(
+            start_time="08:00", end_time="12:00"
+        )
+        bad = self.client.post(
+            "/meta/sections",
+            {
+                "classId": "cls_six",
+                "label": "Bad",
+                "startTime": "13:00",
+                "endTime": "12:00",
+            },
+            format="json",
+        )
+        self.assertEqual(bad.status_code, 400)
+        early_end = self.client.post(
+            "/meta/sections",
+            {"classId": "cls_six", "label": "Early", "endTime": "07:00"},
+            format="json",
+        )
+        self.assertEqual(early_end.status_code, 400)
+        bad_late = self.client.post(
+            "/meta/sections",
+            {"classId": "cls_six", "label": "Late", "lateMinutes": 999},
+            format="json",
+        )
+        self.assertEqual(bad_late.status_code, 400)

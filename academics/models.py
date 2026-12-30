@@ -110,6 +110,13 @@ class Section(TimeStampedModel, PublicIdModel):
         Unit, on_delete=models.CASCADE, related_name="sections", db_index=True
     )
     is_active = models.BooleanField(default=True, db_index=True)
+    # Optional section-wise timing overrides. Blank = inherit the class's
+    # start/end/late grace (which in turn falls back to school-wide settings).
+    # Classes that run shifts (e.g. "1st Shift" / "2nd Shift") use these; a
+    # class with no sections keeps using its own hours for everyone.
+    start_time = models.TimeField(null=True, blank=True)
+    end_time = models.TimeField(null=True, blank=True)
+    late_minutes = models.PositiveIntegerField(null=True, blank=True)
 
     class Meta:
         ordering = ("unit", "label")

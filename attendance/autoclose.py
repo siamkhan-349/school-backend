@@ -24,10 +24,15 @@ import uuid
 
 from django.utils import timezone
 
-from academics.models import Unit
 from students.models import Student
 
-from .holidays import holiday_on, is_after_close, local_now, local_today
+from .holidays import (
+    class_times,
+    holiday_on,
+    is_after_close,
+    local_now,
+    local_today,
+)
 from .models import StudentAttendance
 
 
@@ -50,49 +55,58 @@ def auto_close_minutes(cfg=None):
         return 60
 
 
-def _day_open_units(day, units=None, cfg=None):
-    """Units whose window has passed for ``day``.
-
-    ``units`` is an optional pre-filtered queryset/list (the caller's class).
-    A class with no end time and no school end never opens — nothing to
-    measure the close from. When ``day`` is not today, the clock does not
-    matter: any past day counts as closed.
-    """
-    today = local_today()
-    if day > today:
-        return []
-    cfg = cfg if cfg is not None else config()
-    grace = auto_close_minutes(cfg)
-    now = local_now() if day == today else None
-    if units is None:
-        units = Unit.objects.all()
-    return [
-        unit
-        for unit in units
-        if is_after_close(unit, now=now, grace=grace, config=cfg)
-    ]
+def _has_close_time(unit, section, cfg):
+    """True when a student's section/class/school has any end time to judge by."""
+    _, end = class_times(unit, cfg, section=section)
+    return bool(str(end or "")[:5])
 
 
-def close_day(day, units=None, force=False, cfg=None):
+def close_day(day, units=None, force=False, cfg=None, student_ids=None):
     """Stamp the missing rows for ``day``; returns ``{absent, holiday}``.
 
-    ``units`` limits the classes (None = every class). ``force`` skips the
-    end-of-day clock check (the manual button, and note-taking for a past
-    day) — it never skips the per-student "already has a row" check.
+    ``units`` limits the classes (None = every class), and ``student_ids``
+    narrows to a section/department scope without closing the rest of the
+    class. Each student is judged by their own window: section end override →
+    class end → school end. ``force`` skips the end-of-day clock check (the
+    manual button, and note-taking for a past day) — it never skips the
+    per-student "already has a row" check.
     """
     if isinstance(day, str):
         day = datetime.date.fromisoformat(day[:10])
     cfg = cfg if cfg is not None else config()
+    today = local_today()
+    if not force and day > today:
+        return {"absent": 0, "holiday": 0}
     label = holiday_on(day, config=cfg)
-    scope = units
-    if not force:
-        scope = _day_open_units(day, units, cfg=cfg)
-        if not scope:
-            return {"absent": 0, "holiday": 0}
     targets = Student.objects.filter(status="active").select_related("unit", "section")
-    if scope is not None:
-        targets = targets.filter(unit__in=[u.pk for u in scope])
+    if units is not None:
+        targets = targets.filter(unit__in=[u.pk for u in units])
+    if student_ids is not None:
+        targets = targets.filter(pk__in=list(student_ids))
     students = list(targets)
+    if not force and students:
+        if day == today:
+            grace = auto_close_minutes(cfg)
+            now = local_now()
+            students = [
+                student
+                for student in students
+                if is_after_close(
+                    student.unit,
+                    now=now,
+                    grace=grace,
+                    config=cfg,
+                    section=student.section,
+                )
+            ]
+        else:
+            # A past day is closed once the student's day has any end time;
+            # missing both section/class/school end means no window to close.
+            students = [
+                student
+                for student in students
+                if _has_close_time(student.unit, student.section, cfg)
+            ]
     if not students:
         return {"absent": 0, "holiday": 0}
     existing = set(
@@ -142,9 +156,7 @@ def close_pending_days(lookback=7):
     cfg = config()
     if not auto_close_enabled(cfg):
         return {}
-    grace = auto_close_minutes(cfg)
     today = local_today()
-    now = local_now()
     changed = {}
     # Yesterday and earlier: the clock no longer matters, only the switch.
     for back in range(1, max(1, int(lookback)) + 1):
@@ -152,11 +164,10 @@ def close_pending_days(lookback=7):
         result = close_day(day, force=True, cfg=cfg)
         if result["absent"] or result["holiday"]:
             changed[day.isoformat()] = result
-    # Today: only once the school end + grace has actually passed.
-    if is_after_close(None, now=now, grace=grace, config=cfg):
-        units = _day_open_units(today, cfg=cfg)
-        if units:
-            result = close_day(today, units=units, cfg=cfg)
-            if result["absent"] or result["holiday"]:
-                changed[today.isoformat()] = result
+    # Today: close only students whose own section/class/school end + grace
+    # has passed, so an early section closes on its own clock while a later
+    # section stays open.
+    result = close_day(today, cfg=cfg)
+    if result["absent"] or result["holiday"]:
+        changed[today.isoformat()] = result
     return changed

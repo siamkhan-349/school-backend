@@ -192,27 +192,50 @@ def school_end_for_staff(person=None, config=None):
     return end
 
 
-def class_times(unit, config=None):
-    """(start "HH:MM", end "HH:MM") for ``unit`` — the class's own hours when
-    set, else the school-wide timings. Each side falls back independently."""
+def class_times(unit, config=None, section=None):
+    """(start "HH:MM", end "HH:MM") for a class or one of its sections.
+
+    Resolution order per side: section override → class hours → school-wide
+    timings. A class with no sections (or a section with no override) uses the
+    class's hours exactly as before, so class-level timing stays the fallback.
+    """
     s_raw, e_raw = school_times(config)
-    if unit is None:
-        return s_raw, e_raw
-    return (
-        unit.start_time.strftime("%H:%M") if unit.start_time else s_raw,
-        unit.end_time.strftime("%H:%M") if unit.end_time else e_raw,
+    if section is not None:
+        unit = unit if unit is not None else getattr(section, "unit", None)
+    start = (
+        unit.start_time.strftime("%H:%M")
+        if unit is not None and unit.start_time
+        else s_raw
     )
+    end = (
+        unit.end_time.strftime("%H:%M")
+        if unit is not None and unit.end_time
+        else e_raw
+    )
+    if section is not None:
+        if getattr(section, "start_time", None):
+            start = section.start_time.strftime("%H:%M")
+        if getattr(section, "end_time", None):
+            end = section.end_time.strftime("%H:%M")
+    return start, end
 
 
-def class_late_threshold(unit, config=None):
-    """Late cutoff for a class: (its own start time, else the school start)
-    plus (its own grace minutes, else the school-wide grace)."""
+def class_late_threshold(unit, config=None, section=None):
+    """Late cutoff for a class/section: (section start, else class start,
+    else school start) plus (section grace, else class grace, else school
+    grace)."""
     cfg = config if config is not None else _config()
-    if unit is not None and unit.start_time:
+    if section is not None:
+        unit = unit if unit is not None else getattr(section, "unit", None)
+    if section is not None and getattr(section, "start_time", None):
+        start = section.start_time.strftime("%H:%M")
+    elif unit is not None and unit.start_time:
         start = unit.start_time.strftime("%H:%M")
     else:
         start = (cfg.school_start_time or "") if cfg else ""
-    if unit is not None and getattr(unit, "late_minutes", None) is not None:
+    if section is not None and getattr(section, "late_minutes", None) is not None:
+        minutes = section.late_minutes
+    elif unit is not None and getattr(unit, "late_minutes", None) is not None:
         minutes = unit.late_minutes
     else:
         try:
@@ -235,16 +258,16 @@ def _minutes_of(hhmm):
     return total if 0 <= total < 24 * 60 else None
 
 
-def is_after_close(unit=None, now=None, grace=0, config=None):
-    """True once ``unit``'s day is over: its end time (else the school end)
-    plus ``grace`` minutes has passed.
+def is_after_close(unit=None, now=None, grace=0, config=None, section=None):
+    """True once ``unit``'s day is over: its end time (or the section's own
+    end, else the school end) plus ``grace`` minutes has passed.
 
     Reads the clock in the school's local time, NOT Django's UTC — a school
     that ends at 14:00 must close at 14:00+grace local, not six hours off.
     A class with no end time (and a blank school end) never closes: with no
     window there is nothing to measure from.
     """
-    _, end = class_times(unit, config)
+    _, end = class_times(unit, config, section=section)
     end_minutes = _minutes_of(end)
     if end_minutes is None:
         return False

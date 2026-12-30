@@ -5,10 +5,17 @@ from rest_framework.test import APIClient
 
 import datetime
 
-from academics.models import Unit
+from academics.models import Section, Unit
 from accounts.models import User
 from attendance.frontend_views import serialize_list
-from attendance.holidays import class_late_threshold, late_threshold, staff_late_threshold, staff_school_end
+from attendance.holidays import (
+    class_late_threshold,
+    class_times,
+    is_after_close,
+    late_threshold,
+    staff_late_threshold,
+    staff_school_end,
+)
 from attendance.models import StaffAttendance, StudentAttendance
 from core.models import Module, Subscription, SystemConfig
 from staff.models import Teacher
@@ -85,6 +92,86 @@ class LateThresholdTests(TestCase):
         config.save()
         self.assertEqual(late_threshold(), "08:15")
 
+    def test_section_hours_override_class_and_school(self):
+        unit = Unit.objects.create(
+            label="Class Six",
+            start_time=datetime.time(8, 0),
+            end_time=datetime.time(12, 0),
+        )
+        section = Section.objects.create(
+            unit=unit,
+            label="2nd Shift",
+            start_time=datetime.time(14, 0),
+            end_time=datetime.time(17, 0),
+        )
+        self.assertEqual(
+            class_times(unit, section=section), ("14:00", "17:00")
+        )
+        # A section with no override (or a class with no sections) keeps class hours.
+        plain = Section.objects.create(unit=unit, label="A")
+        self.assertEqual(class_times(unit, section=plain), ("08:00", "12:00"))
+        self.assertEqual(class_times(unit), ("08:00", "12:00"))
+
+    def test_section_blank_sides_inherit_class_hours_independently(self):
+        unit = Unit.objects.create(
+            label="Class Seven",
+            start_time=datetime.time(8, 0),
+            end_time=datetime.time(12, 0),
+        )
+        late_start = Section.objects.create(
+            unit=unit, label="A", start_time=datetime.time(9, 0)
+        )
+        early_end = Section.objects.create(
+            unit=unit, label="B", end_time=datetime.time(11, 0)
+        )
+        self.assertEqual(
+            class_times(unit, section=late_start), ("09:00", "12:00")
+        )
+        self.assertEqual(
+            class_times(unit, section=early_end), ("08:00", "11:00")
+        )
+
+    def test_section_late_threshold_inherits_grace_from_class(self):
+        unit = Unit.objects.create(
+            label="Class Eight",
+            start_time=datetime.time(8, 0),
+            late_minutes=10,
+        )
+        section = Section.objects.create(
+            unit=unit, label="A", start_time=datetime.time(9, 0)
+        )
+        self.assertEqual(class_late_threshold(unit, section=section), "09:10")
+        section.late_minutes = 5
+        section.save()
+        self.assertEqual(class_late_threshold(unit, section=section), "09:05")
+
+    def test_section_without_start_uses_class_start_with_section_grace(self):
+        unit = Unit.objects.create(
+            label="Class Nine",
+            start_time=datetime.time(8, 0),
+            late_minutes=10,
+        )
+        section = Section.objects.create(
+            unit=unit, label="A", late_minutes=25
+        )
+        self.assertEqual(class_late_threshold(unit, section=section), "08:25")
+
+    def test_section_end_closes_only_its_own_day(self):
+        unit = Unit.objects.create(
+            label="Class Ten",
+            start_time=datetime.time(8, 0),
+            end_time=datetime.time(14, 0),
+        )
+        early = Section.objects.create(
+            unit=unit, label="Morning", end_time=datetime.time(11, 0)
+        )
+        late = Section.objects.create(
+            unit=unit, label="Evening", end_time=datetime.time(16, 0)
+        )
+        self.assertTrue(is_after_close(unit, now="11:30", section=early))
+        self.assertFalse(is_after_close(unit, now="11:30", section=late))
+        self.assertFalse(is_after_close(unit, now="11:30"))
+
 
 class DayRowClassStartTests(TestCase):
     """The day sheet carries each row's class start.
@@ -117,6 +204,79 @@ class DayRowClassStartTests(TestCase):
             StudentAttendance.objects.select_related("student", "unit", "section")
         )
         self.assertEqual(rows[0]["classStart"], "")
+
+    def test_day_row_carries_the_section_start_when_set(self):
+        unit = Unit.objects.create(label="Evening Shift", start_time=datetime.time(8, 0))
+        section = Section.objects.create(
+            unit=unit, label="2nd Shift", start_time=datetime.time(13, 0)
+        )
+        student = Student.objects.create(name="Shift Kid", unit=unit, section=section)
+        StudentAttendance.objects.create(
+            student=student,
+            unit=unit,
+            section=section,
+            date=datetime.date(2026, 1, 5),
+            status="present",
+            entry_time=datetime.time(13, 20),
+        )
+        rows = serialize_list(
+            StudentAttendance.objects.select_related("student", "unit", "section")
+        )
+        self.assertEqual(rows[0]["classStart"], "13:00")
+
+
+class SectionTimingTapTests(TestCase):
+    """Card tap late rule follows the student's section timing."""
+
+    def setUp(self):
+        SystemConfig.objects.create(
+            pk=1,
+            platform_name="Test School",
+            school_start_time="08:00",
+            school_end_time="14:00",
+            late_minutes=15,
+            weekly_holidays=[],
+            holiday_dates=[],
+        )
+        self.unit = Unit.objects.create(
+            label="Class Six",
+            start_time=datetime.time(8, 0),
+            end_time=datetime.time(14, 0),
+            late_minutes=10,
+        )
+        self.section = Section.objects.create(
+            unit=self.unit,
+            label="2nd Shift",
+            start_time=datetime.time(10, 0),
+            late_minutes=5,
+        )
+        self.student = Student.objects.create(
+            name="Shift Student",
+            unit=self.unit,
+            section=self.section,
+            card_id="card-shift-1",
+        )
+        admin = User.objects.create_user(
+            "tap-admin", "pw", name="Tap Admin", role=User.Role.ADMIN
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(admin)
+
+    def tap(self, day, at):
+        response = self.client.post(
+            "/attendance/tap",
+            {"cardId": "card-shift-1", "date": day, "at": at},
+        )
+        self.assertEqual(response.status_code, 200, response.json())
+        return response.json()["data"]
+
+    def test_tap_before_section_grace_cutoff_is_present(self):
+        data = self.tap("2026-11-02", "10:04")
+        self.assertEqual(data["status"], "present")
+
+    def test_tap_after_section_grace_is_late(self):
+        data = self.tap("2026-11-03", "10:06")
+        self.assertEqual(data["status"], "late")
 
 
 class StaffPerPersonTimingTests(TestCase):
@@ -386,14 +546,57 @@ class AutoDayCloseTests(TestCase):
         self.assertEqual(result["absent"], 2)
 
     def test_section_close_does_not_touch_the_rest_of_the_class(self):
-        other = Student.objects.create(name="Other Section", unit=self.unit)
+        sec_a = Section.objects.create(unit=self.unit, label="A")
+        sec_b = Section.objects.create(unit=self.unit, label="B")
+        kid_a = Student.objects.create(name="Kid A", unit=self.unit, section=sec_a)
+        kid_b = Student.objects.create(name="Kid B", unit=self.unit, section=sec_b)
         response = self.client.post(
             "/attendance/close-day",
-            {"date": self.day.isoformat(), "classId": self.unit.public_id, "force": True},
+            {
+                "date": self.day.isoformat(),
+                "classId": self.unit.public_id,
+                "sectionId": sec_a.public_id,
+                "force": True,
+            },
         )
         self.assertEqual(response.status_code, 200, response.data)
         self.assertTrue(
-            StudentAttendance.objects.filter(student=other, date=self.day).exists()
+            StudentAttendance.objects.filter(student=kid_a, date=self.day).exists()
+        )
+        self.assertFalse(
+            StudentAttendance.objects.filter(student=kid_b, date=self.day).exists()
+        )
+
+    def test_today_close_waits_for_each_sections_own_end_time(self):
+        from unittest.mock import patch
+
+        from attendance.autoclose import close_day
+
+        self.enable(minutes=0)
+        sec_early = Section.objects.create(
+            unit=self.unit, label="Morning", end_time=datetime.time(11, 0)
+        )
+        sec_late = Section.objects.create(
+            unit=self.unit, label="Evening", end_time=datetime.time(16, 0)
+        )
+        early_kid = Student.objects.create(
+            name="Early Kid", unit=self.unit, section=sec_early
+        )
+        late_kid = Student.objects.create(
+            name="Late Kid", unit=self.unit, section=sec_late
+        )
+        when = datetime.datetime(2026, 11, 2, 11, 30)
+        with patch("attendance.autoclose.local_today", return_value=self.day), patch(
+            "attendance.autoclose.local_now", return_value=when
+        ):
+            result = close_day(self.day, force=False)
+        self.assertEqual(result, {"absent": 1, "holiday": 0})
+        self.assertEqual(
+            StudentAttendance.objects.get(student=early_kid, date=self.day).status,
+            StudentAttendance.Status.ABSENT,
+        )
+        self.assertFalse(
+            StudentAttendance.objects.filter(student=late_kid).exists()
         )
 
     def test_holiday_days_are_not_counted_as_leave_in_the_summary(self):

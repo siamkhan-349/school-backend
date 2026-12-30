@@ -91,6 +91,60 @@ def parse_late_minutes(payload):
     return minutes, ""
 
 
+def section_timing_updates(payload, unit, section=None):
+    """Validate/collect section timing keys present in ``payload``.
+
+    Returns ``(updates, error)`` where ``updates`` only contains keys the
+    caller actually sent. Blank startTime/endTime/lateMinutes clears that
+    override so the section inherits from its class (and school). The
+    effective range is validated against the class fallback too, so a section
+    cannot end before the inherited class start (or vice versa).
+    """
+    updates = {}
+    start = section.start_time if section is not None else None
+    end = section.end_time if section is not None else None
+    if "startTime" in payload:
+        raw = str(payload.get("startTime") or "").strip()
+        if raw:
+            parsed = parse_time(raw)
+            if not parsed:
+                return None, "Start time must be HH:MM."
+            start = parsed
+        else:
+            start = None
+        updates["start_time"] = start
+    if "endTime" in payload:
+        raw = str(payload.get("endTime") or "").strip()
+        if raw:
+            parsed = parse_time(raw)
+            if not parsed:
+                return None, "End time must be HH:MM."
+            end = parsed
+        else:
+            end = None
+        updates["end_time"] = end
+    eff_start = start or unit.start_time
+    eff_end = end or unit.end_time
+    if not eff_start or not eff_end:
+        # Match the attendance resolver, which falls back to school-wide
+        # timings when the class leaves a side blank.
+        from attendance.holidays import school_times
+
+        s_raw, e_raw = school_times()
+        if not eff_start:
+            eff_start = parse_time(s_raw)
+        if not eff_end:
+            eff_end = parse_time(e_raw)
+    if eff_start and eff_end and eff_end <= eff_start:
+        return None, "End time must be after start time."
+    if "lateMinutes" in payload:
+        late_minutes, late_err = parse_late_minutes(payload)
+        if late_err:
+            return None, late_err
+        updates["late_minutes"] = late_minutes
+    return updates, ""
+
+
 def find_clash(unit, section, day, start, end, room, teachers, routine_type, exclude=None, date=None):
     # Room/teacher clash is physical: a class period and an exam sitting can
     # never share a room or a teacher at overlapping times. Exam sittings sit
@@ -393,7 +447,7 @@ class RoutineViewSet(EnvelopeMixin, ModelViewSet):
             # (evening/model-test sittings), so only class rows are fenced in.
             from attendance.holidays import class_times
 
-            s_raw, e_raw = class_times(unit)
+            s_raw, e_raw = class_times(unit, section=section)
             s_lim, e_lim = parse_time(s_raw), parse_time(e_raw)
             if s_lim and start < s_lim:
                 return None, f"Class starts {s_raw}: period cannot begin before that."
@@ -599,6 +653,9 @@ def serialize_section(section):
         "classId": section.unit.public_id if section.unit else "",
         "label": section.label,
         "isActive": section.is_active,
+        "startTime": section.start_time.strftime("%H:%M") if section.start_time else "",
+        "endTime": section.end_time.strftime("%H:%M") if section.end_time else "",
+        "lateMinutes": section.late_minutes,
     }
 
 
@@ -912,8 +969,67 @@ class MetaSectionsView(EnvelopeMixin, APIView):
             return error("Class not found.")
         if Section.objects.filter(unit=unit, label__iexact=label).exists():
             return error("This section already exists in the class.")
-        section = Section.objects.create(unit=unit, label=label, is_active=True)
+        timing, timing_err = section_timing_updates(payload, unit)
+        if timing_err:
+            return error(timing_err)
+        section = Section.objects.create(
+            unit=unit, label=label, is_active=True, **timing
+        )
         return ok(serialize_section(section), message="Section created", status=201)
+
+    def put(self, request, public_id=None):
+        section = (
+            Section.objects.select_related("unit")
+            .filter(public_id=public_id)
+            .first()
+        )
+        if not section:
+            return error("Section not found.", status=404)
+        payload = alias_params(request.data)
+        if "label" in payload:
+            label = str(payload.get("label") or "").strip()
+            if not label:
+                return error("Section label is required.")
+            if (
+                Section.objects.filter(unit=section.unit, label__iexact=label)
+                .exclude(pk=section.pk)
+                .exists()
+            ):
+                return error("This section already exists in the class.")
+            section.label = label
+        timing, timing_err = section_timing_updates(
+            payload, section.unit, section=section
+        )
+        if timing_err:
+            return error(timing_err)
+        apply_to_all = str(
+            payload.get("applyToAll") or payload.get("applyToAllSections") or ""
+        ).strip().lower() in ("1", "true", "yes", "on")
+        applied = 1
+        with transaction.atomic():
+            for key, value in timing.items():
+                setattr(section, key, value)
+            section.save()
+            if apply_to_all:
+                # Same timing for every section of this class in one atomic
+                # save: the common case where all sections share one shift.
+                fields = timing or {
+                    "start_time": section.start_time,
+                    "end_time": section.end_time,
+                    "late_minutes": section.late_minutes,
+                }
+                siblings = Section.objects.filter(unit=section.unit).exclude(
+                    pk=section.pk
+                )
+                if siblings.exists():
+                    siblings.update(**fields)
+                    applied = siblings.count() + 1
+        message = (
+            f"Timing applied to all {applied} sections"
+            if apply_to_all
+            else "Section updated"
+        )
+        return ok(serialize_section(section), message=message)
 
     def delete(self, request, public_id=None):
         section = Section.objects.filter(public_id=public_id).first()
