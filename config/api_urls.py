@@ -56,6 +56,7 @@ from finance.frontend_views import (
     PaymentMethodView,
     PaymentViewSet,
     SalaryViewSet,
+    StudentBillView,
 )
 from sms.frontend_views import (
     SmsBalanceView,
@@ -223,6 +224,7 @@ urlpatterns = [
     path("fees/catalog", FeeCatalogView.as_view(), name="fees-catalog"),
     path("fees/catalog/overview", FeeCatalogOverviewView.as_view(), name="fees-catalog-overview"),
     path("fees/catalog/generate-dues", GenerateDuesView.as_view(), name="fees-generate-dues"),
+    path("fees/student-bill", StudentBillView.as_view(), name="fees-student-bill"),
     path("fees/extra", ExtraFeeView.as_view(), name="fees-extra"),
     path("fees/extra/preview", ExtraFeePreviewView.as_view(), name="fees-extra-preview"),
     path("fees/extra/<str:public_id>", ExtraFeeDetailView.as_view(), name="fees-extra-detail"),

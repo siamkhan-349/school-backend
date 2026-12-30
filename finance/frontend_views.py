@@ -1386,6 +1386,116 @@ class ExtraFeeRevertView(EnvelopeMixin, APIView):
         )
 
 
+class StudentBillView(EnvelopeMixin, APIView):
+    """Add one manual bill row to a single student.
+
+    Covers the student admitted before the class fee catalog existed (or
+    with no fees ticked) plus later one-off charges. Writes one StudentFee
+    row and keeps the student's total/due in step; the normal collection
+    flow then shows and collects it like any other due.
+    """
+
+    permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
+
+    def post(self, request):
+        import datetime
+
+        from students.models import StudentFee
+
+        from .cycle import catalog_for_student
+        from .models import FeeItem
+
+        payload = alias_params(request.data)
+        student_id = str(payload.get("studentId") or "").strip()
+        student = Student.find(student_id) if student_id else None
+        if not student:
+            return error("Student not found.", status=404)
+        name = str(
+            payload.get("name")
+            or payload.get("feeName")
+            or payload.get("feeType")
+            or ""
+        ).strip()
+        if not name:
+            return error("Fee name is required.")
+        if len(name) > 255:
+            return error("Fee name must be 255 characters or fewer.")
+        try:
+            amount = Decimal(str(payload.get("amount") or 0))
+        except (InvalidOperation, TypeError, ValueError):
+            return error("Amount must be a number.")
+        if not amount.is_finite() or amount <= 0:
+            return error("Amount must be greater than zero.")
+        if amount > Decimal("9999999999.99"):
+            return error("Amount is too large.")
+        amount = amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        due_for = None
+        raw_due = str(payload.get("dueFor") or payload.get("due_for") or "").strip()
+        if raw_due:
+            try:
+                due_for = datetime.date.fromisoformat(raw_due[:10])
+            except ValueError:
+                return error("Due date must be YYYY-MM-DD.")
+
+        # Link to the student's class catalog row when the name matches, so
+        # the bill behaves like one created at admission/cycle. A custom
+        # name stays free-text (fee_item null).
+        fee_item = None
+        raw_item = str(payload.get("feeItemId") or "").strip()
+        if raw_item:
+            fee_item = FeeItem.objects.filter(public_id=raw_item).first()
+            if fee_item is None and raw_item.isdigit():
+                fee_item = FeeItem.objects.filter(pk=int(raw_item)).first()
+            if fee_item is None:
+                return error("Fee item not found.")
+            name = fee_item.name.strip() or name
+        else:
+            for item in catalog_for_student(
+                student.unit, student.department, student.section
+            ):
+                if item.name.strip().lower() == name.lower():
+                    fee_item = item
+                    name = item.name.strip() or name
+                    break
+
+        with transaction.atomic():
+            locked = Student.objects.select_for_update().get(pk=student.pk)
+            duplicate = StudentFee.objects.filter(
+                Q(fee_name__iexact=name) | Q(fee_type__iexact=name),
+                student=locked,
+                due_for=due_for,
+            ).exists()
+            if duplicate:
+                return error("This fee is already on the student's bill.")
+            fee = StudentFee.objects.create(
+                student=locked,
+                fee_type=name,
+                fee_name=name,
+                fee_item=fee_item,
+                amount=amount,
+                due_for=due_for,
+                source=StudentFee.Source.MANUAL,
+            )
+            total = (locked.total_amount or Decimal(0)) + amount
+            paid = locked.paid_amount or Decimal(0)
+            locked.total_amount = total
+            locked.due_amount = total - paid
+            locked.save(update_fields=["total_amount", "due_amount"])
+
+        data = {
+            "id": fee.pk,
+            "name": fee.fee_name or fee.fee_type,
+            "amount": float(fee.amount or 0),
+            "dueFor": fee.due_for.isoformat() if fee.due_for else "",
+            "feeItemId": fee_item.public_id if fee_item else "",
+            "source": fee.source,
+            "totalAmount": float(locked.total_amount or 0),
+            "paidAmount": float(locked.paid_amount or 0),
+            "dueAmount": float(locked.due_amount or 0),
+        }
+        return ok(data, message="Bill added to student.", status=201)
+
+
 class PaymentMethodView(EnvelopeMixin, APIView):
     def get(self, request):
         methods = PaymentMethod.objects.filter(enabled=True).order_by("sort_order", "label")
