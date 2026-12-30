@@ -1336,10 +1336,11 @@ class StudentSlimFrontSerializer(serializers.Serializer):
 
 def apply_student_filters(qs, params):
     params = alias_params(params)
-    search = params.get("search")
+    search = str(params.get("search") or "").strip()
     if search:
         qs = qs.filter(
             Q(name__icontains=search)
+            | Q(roll__icontains=search)
             | Q(card_id__icontains=search)
             | Q(guardian__name__icontains=search)
             | Q(guardian__phone__icontains=search)
