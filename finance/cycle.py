@@ -59,7 +59,7 @@ def _cycles_overdue(last_for, cycle_days, as_of):
         dates = []
         year, month = last_for.year, last_for.month
         guard = 0
-        while guard < 36:
+        while guard < 60:
             if month == 12:
                 year, month = year + 1, 1
             else:
@@ -73,18 +73,20 @@ def _cycles_overdue(last_for, cycle_days, as_of):
     dates = []
     nxt = last_for + datetime.timedelta(days=cycle_days)
     guard = 0
-    while nxt <= as_of and guard < 36:
+    while nxt <= as_of and guard < 60:
         dates.append(nxt)
         nxt = nxt + datetime.timedelta(days=cycle_days)
         guard += 1
     return dates
 
 
-def generate_cycle_dues(as_of=None, unit=None, dry_run=False):
+def generate_cycle_dues(as_of=None, unit=None, dry_run=False, student_ids=None):
     """Accrue recurring dues for active students up to ``as_of``.
 
-    Returns {"created": int, "students": int, "rows": [...]}. Idempotent:
-    a (student, fee_item, due_for) triple is never created twice.
+    Pass ``student_ids`` to limit the run to specific students (advance dues
+    on the collect screen). Returns {"created": int, "students": int,
+    "rows": [...]}. Idempotent: a (student, fee_item, due_for) triple is
+    never created twice.
     """
     from django.db.models import Q
     from django.utils import timezone
@@ -101,6 +103,8 @@ def generate_cycle_dues(as_of=None, unit=None, dry_run=False):
     students_qs = Student.objects.filter(status=Student.Status.ACTIVE)
     if unit is not None:
         students_qs = students_qs.filter(unit=unit)
+    if student_ids is not None:
+        students_qs = students_qs.filter(pk__in=list(student_ids))
     students = list(
         students_qs.select_related("unit", "department", "section")
     )
@@ -276,13 +280,15 @@ def generate_cycle_dues(as_of=None, unit=None, dry_run=False):
                     last_for = legacy["due_for"] or legacy["created_at"].date()
                 else:
                     # No charge yet for this recurring fee: start the clock
-                    # at admission (or today) without back-charging.
+                    # at admission (or today) without back-charging, then let
+                    # the loop catch up every cycle up to ``as_of`` (advance
+                    # dues for several months/year use the same pass).
                     base = student.admission_date or as_of
                     first_for = base
                     if first_for > as_of:
                         continue
                     stage(student, item, first_for)
-                    continue
+                    last_for = first_for
             for due_for in _cycles_overdue(last_for, item.cycle_days, as_of):
                 stage(student, item, due_for)
 

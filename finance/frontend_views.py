@@ -232,8 +232,11 @@ def months_outstanding(student, month_keys):
 
     Mirrors the collect screen: each receipt line is matched to a fee row by
     (name, dueFor); an old receipt without dueFor falls onto the oldest unpaid
-    row with the same name (FIFO). Without this a month filter would list a
-    student who already paid that month but still owes an older admission fee.
+    row with the same name (FIFO). Overflow and legacy receipts whose head
+    label changed spill onto the remaining unpaid rows oldest-first so the
+    per-row ledger still adds up to the student's real balance. Without this a
+    month filter would list a student who already paid that month (or paid in
+    full) but still shows an old unpaid row.
     """
     month_keys = set(month_keys)
     rows = []
@@ -244,6 +247,7 @@ def months_outstanding(student, month_keys):
         rows.append(
             {
                 "name": name,
+                "name_key": name.lower(),
                 "due_for": fee.due_for,
                 "charge": float(fee.amount or 0),
                 "paid": 0.0,
@@ -252,20 +256,50 @@ def months_outstanding(student, month_keys):
         )
     rows.sort(key=lambda r: (r["due_for"] or date.min, r["id"]))
     by_key = {
-        f'{r["name"]}||{r["due_for"].isoformat() if r["due_for"] else ""}': r
+        f'{r["name_key"]}||{r["due_for"].isoformat() if r["due_for"] else ""}': r
         for r in rows
     }
 
-    def fifo(name):
-        candidates = [
-            r for r in rows if r["name"] == name and r["charge"] - r["paid"] > 0
-        ]
-        candidates.sort(key=lambda r: (r["due_for"] or date.min, r["id"]))
-        return candidates[0] if candidates else None
+    def remaining(row):
+        return max(0.0, row["charge"] - row["paid"])
 
-    for payment in student.payments.all():
-        if payment.status not in (Payment.Status.PAID, Payment.Status.PARTIAL):
-            continue
+    def allocate(name, due_for, amount):
+        amount = float(amount or 0)
+        if amount <= 0:
+            return
+        name_key = name.strip().lower()
+        exact = by_key.get(f"{name_key}||{due_for}")
+        if exact is not None:
+            take = min(amount, remaining(exact))
+            exact["paid"] += take
+            amount -= take
+            if amount <= 1e-9:
+                return
+        # Same fee name, oldest unpaid cycle first (FIFO overflow).
+        for row in rows:
+            if amount <= 1e-9:
+                return
+            if row["name_key"] == name_key and remaining(row) > 1e-9:
+                take = min(amount, remaining(row))
+                row["paid"] += take
+                amount -= take
+        # Legacy receipt written under an old head label / bundled amount:
+        # any money left over still paid down this student's other rows.
+        for row in rows:
+            if amount <= 1e-9:
+                return
+            if remaining(row) > 1e-9:
+                take = min(amount, remaining(row))
+                row["paid"] += take
+                amount -= take
+
+    payments = [
+        p
+        for p in student.payments.all()
+        if p.status in (Payment.Status.PAID, Payment.Status.PARTIAL)
+    ]
+    payments.sort(key=lambda p: (p.payment_date or date.min, p.id or 0))
+    for payment in payments:
         lines = payment.breakdown or []
         attributions = []
         for line in lines:
@@ -286,13 +320,12 @@ def months_outstanding(student, month_keys):
         for name, due_for, paid in attributions:
             if not name or paid <= 0:
                 continue
-            exact = by_key.get(f"{name}||{due_for}")
-            if exact is not None:
-                exact["paid"] += paid
-                continue
-            target = fifo(name)
-            if target is not None:
-                target["paid"] += paid
+            allocate(name, due_for, paid)
+
+    # The stored balance is authoritative: a fully-paid student (due <= 0)
+    # cannot owe any month, whatever the old receipt shape looks like.
+    if float(student.due_amount or 0) <= 0.005:
+        return 0.0
 
     total = 0.0
     for row in rows:
@@ -1494,6 +1527,95 @@ class StudentBillView(EnvelopeMixin, APIView):
             "dueAmount": float(locked.due_amount or 0),
         }
         return ok(data, message="Bill added to student.", status=201)
+
+
+class StudentAdvanceDuesView(EnvelopeMixin, APIView):
+    """Generate a single student's future recurring dues up to a month.
+
+    Used by the collect screen so a guardian can pay several months (or a
+    year) in advance: the missing cycle rows are created exactly like the
+    monthly job would create them, then the normal per-row collection flow
+    attributes each receipt line to its cycle.
+    """
+
+    permission_classes = [IsManagementStaffOrReadOnly, ModuleGatePermission]
+
+    def post(self, request):
+        import calendar
+        import datetime
+
+        from core.schooltime import local_today
+
+        from .cycle import catalog_for_student, generate_cycle_dues
+
+        payload = alias_params(request.data)
+        student_id = str(payload.get("studentId") or "").strip()
+        student = Student.find(student_id) if student_id else None
+        if not student:
+            return error("Student not found.", status=404)
+        if student.status != Student.Status.ACTIVE:
+            return error("Advance dues can only be added for active students.")
+
+        raw_until = str(
+            payload.get("until") or payload.get("month") or ""
+        ).strip()
+        if not raw_until:
+            return error("Pick a month to advance through.")
+        try:
+            if len(raw_until) == 7:
+                year, month = (int(part) for part in raw_until.split("-"))
+                if not 1 <= month <= 12:
+                    raise ValueError
+                end = datetime.date(
+                    year, month, calendar.monthrange(year, month)[1]
+                )
+            else:
+                parsed = datetime.date.fromisoformat(raw_until[:10])
+                end = datetime.date(
+                    parsed.year,
+                    parsed.month,
+                    calendar.monthrange(parsed.year, parsed.month)[1],
+                )
+        except (TypeError, ValueError):
+            return error("Month must be YYYY-MM.")
+
+        today = local_today()
+        if end > today + datetime.timedelta(days=366 * 5):
+            return error("Advance dues can be added up to 5 years ahead.")
+
+        recurring = [
+            item
+            for item in catalog_for_student(
+                student.unit, student.department, student.section
+            )
+            if (item.cycle_days or 0) > 0
+        ]
+        if not recurring:
+            return error(
+                "No recurring fees are set in Fee Management for this class."
+            )
+
+        with transaction.atomic():
+            result = generate_cycle_dues(
+                as_of=end, student_ids=[student.pk]
+            )
+            fresh = Student.objects.get(pk=student.pk)
+
+        created = int(result.get("created") or 0)
+        data = {
+            "created": created,
+            "students": int(result.get("students") or 0),
+            "until": end.isoformat(),
+            "totalAmount": float(fresh.total_amount or 0),
+            "paidAmount": float(fresh.paid_amount or 0),
+            "dueAmount": float(fresh.due_amount or 0),
+        }
+        message = (
+            f"{created} due row(s) added for advance payment."
+            if created
+            else "No new dues for this period."
+        )
+        return ok(data, message=message, status=201 if created else 200)
 
 
 class PaymentMethodView(EnvelopeMixin, APIView):
