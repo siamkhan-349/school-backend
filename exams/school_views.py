@@ -5,7 +5,9 @@ with none of the coaching template/OMR machinery. Lives beside the coaching
 ``ResultViewSet`` so old data keeps working while the school UI uses this.
 """
 
+from django.db import transaction
 from django.db.models import Prefetch, Q
+from django.utils import timezone
 from rest_framework.decorators import action
 from rest_framework.viewsets import ModelViewSet
 
@@ -15,7 +17,7 @@ from core.permissions import ModuleGatePermission
 from core.photos import photo_url
 from core.school import alias_params, error, grade_from_marks
 from staff.models import TeacherSubject
-from students.models import Student
+from students.models import Student, student_pks
 from students.rolls import order_by_roll
 from students.permissions import MANAGEMENT_ROLES
 
@@ -611,50 +613,196 @@ class SchoolResultViewSet(EnvelopeMixin, ModelViewSet):
             return error("Expected a list of result entries.")
         subjects = {s.pk: s for s in exam.subjects.all()}
         by_name = {s.name.lower(): s for s in subjects.values()}
+        # Batch student lookup: one query for every row instead of Student.find
+        # per row.
+        row_dicts = [row for row in rows if isinstance(row, dict)]
+        student_ids = student_pks(
+            [row.get("studentId", "") for row in row_dicts]
+        )
+        students_by_id = {
+            s.pk: s for s in Student.objects.filter(pk__in=student_ids).only("pk", "name")
+        }
+        errors = []
+        pending = {}
         count = 0
-        for row in rows:
+
+        def reject(row_number, student_id, subject_id, message):
+            errors.append(
+                {
+                    "row": row_number,
+                    "studentId": str(student_id or ""),
+                    "subjectId": str(subject_id or ""),
+                    "message": message,
+                }
+            )
+
+        for row_index, row in enumerate(rows, start=1):
             if not isinstance(row, dict):
+                reject(row_index, "", "", "Each entry must be an object.")
                 continue
-            student = Student.find(row.get("studentId", ""))
+            raw_student_id = str(row.get("studentId", "") or "").strip()
+            student = None
+            if raw_student_id.isdigit():
+                try:
+                    student = students_by_id.get(int(raw_student_id))
+                except ValueError:
+                    student = None
             if not student:
+                reject(
+                    row_index,
+                    raw_student_id,
+                    "",
+                    "Student not found.",
+                )
                 continue
-            for m in (row.get("marks") or []):
+            marks = row.get("marks") or []
+            if not isinstance(marks, list):
+                reject(
+                    row_index,
+                    raw_student_id,
+                    "",
+                    "Marks must be a list.",
+                )
+                continue
+            for m in marks:
                 if not isinstance(m, dict):
+                    reject(
+                        row_index,
+                        raw_student_id,
+                        "",
+                        "Each mark must be an object.",
+                    )
                     continue
-                sub = subjects.get(int(m.get("subjectId") or 0)) if str(m.get("subjectId") or "").isdigit() else None
+                subject_token = m.get("subjectId")
+                sub = (
+                    subjects.get(int(subject_token))
+                    if str(subject_token or "").strip().isascii()
+                    and str(subject_token or "").strip().isdigit()
+                    else None
+                )
                 if sub is None:
                     sub = by_name.get(str(m.get("name") or "").strip().lower())
                 if sub is None:
+                    reject(
+                        row_index,
+                        raw_student_id,
+                        subject_token or m.get("name") or "",
+                        "Subject not found.",
+                    )
                     continue
                 absent = bool(m.get("absent"))
                 try:
                     cq = 0.0 if absent else float(m.get("cq") or m.get("cqMarks") or 0)
                     mcq = 0.0 if absent else float(m.get("mcq") or m.get("mcqMarks") or 0)
-                    if "total" in m and not (m.get("cq") or m.get("mcq") or m.get("cqMarks") or m.get("mcqMarks")):
+                    if "total" in m and not (
+                        m.get("cq")
+                        or m.get("mcq")
+                        or m.get("cqMarks")
+                        or m.get("mcqMarks")
+                    ):
                         total = float(m.get("total") or 0)
                         cq, mcq = total, 0.0
                     else:
                         total = cq + mcq
                 except (TypeError, ValueError):
+                    reject(
+                        row_index,
+                        raw_student_id,
+                        sub.pk,
+                        "Marks must be numbers.",
+                    )
                     continue
-                top = float(sub.cq_full or 0) + float(sub.mcq_full or 0) or float(sub.full_marks or 0)
+                top = float(sub.cq_full or 0) + float(sub.mcq_full or 0) or float(
+                    sub.full_marks or 0
+                )
                 if not 0 <= cq <= float(sub.cq_full or top):
+                    reject(
+                        row_index,
+                        raw_student_id,
+                        sub.pk,
+                        "CQ marks are out of range.",
+                    )
                     continue
                 if not 0 <= mcq <= float(sub.mcq_full or top):
+                    reject(
+                        row_index,
+                        raw_student_id,
+                        sub.pk,
+                        "MCQ marks are out of range.",
+                    )
                     continue
                 if total > float(sub.full_marks or 0):
+                    reject(
+                        row_index,
+                        raw_student_id,
+                        sub.pk,
+                        "Total is above full marks.",
+                    )
                     continue
-                ResultEntry.objects.update_or_create(
-                    exam=exam, student=student, subject=sub,
-                    defaults={
+                # Keep the last row for a student/subject pair, matching the
+                # old sequential update_or_create behavior.
+                pending[(student.pk, sub.pk)] = (
+                    student,
+                    sub,
+                    {
                         "student_name": student.name,
                         "subject_name": sub.name,
-                        "cq_marks": cq, "mcq_marks": mcq,
-                        "marks_obtained": total, "absent": absent,
+                        "cq_marks": cq,
+                        "mcq_marks": mcq,
+                        "marks_obtained": total,
+                        "absent": absent,
                     },
                 )
                 count += 1
-        return ok({"saved": count}, message=f"{count} marks saved")
+
+        if pending:
+            with transaction.atomic():
+                existing = {
+                    (entry.student_id, entry.subject_id): entry
+                    for entry in ResultEntry.objects.filter(
+                        exam=exam,
+                        subject_id__in={sub.pk for _s, sub, _v in pending.values()},
+                        student_id__in={student.pk for student, _s, _v in pending.values()},
+                    )
+                }
+                to_create = []
+                to_update = []
+                for (student_id, subject_id), (student, sub, values) in pending.items():
+                    entry = existing.get((student_id, subject_id))
+                    if entry is None:
+                        to_create.append(
+                            ResultEntry(
+                                exam=exam,
+                                student=student,
+                                subject=sub,
+                                **values,
+                            )
+                        )
+                    else:
+                        for field, value in values.items():
+                            setattr(entry, field, value)
+                        entry.updated_at = timezone.now()
+                        to_update.append(entry)
+                if to_create:
+                    ResultEntry.objects.bulk_create(to_create, batch_size=500)
+                if to_update:
+                    ResultEntry.objects.bulk_update(
+                        to_update,
+                        [
+                            "student_name",
+                            "subject_name",
+                            "cq_marks",
+                            "mcq_marks",
+                            "marks_obtained",
+                            "absent",
+                            "updated_at",
+                        ],
+                        batch_size=500,
+                    )
+        message = f"{count} marks saved"
+        if errors:
+            message += f", {len(errors)} rejected"
+        return ok({"saved": count, "errors": errors}, message=message)
 
     @action(detail=True, methods=["get"], url_path="results")
     def results(self, request, pk=None):

@@ -1,5 +1,6 @@
 """Frontend-facing attendance API (bare routes, envelope-wrapped)."""
 
+from django.db.models import Count, Min, Q
 from django.db.models.functions import TruncMonth
 from rest_framework import serializers
 from rest_framework.decorators import action
@@ -736,33 +737,49 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
         if params.get("to"):
             records = records.filter(date__lte=params["to"])
 
-        # School contract: one row per date with a count per status.
-        by_date = {}
-        # Only two columns are needed - values_list avoids hydrating a model
-        # instance per attendance row (the endpoint can span a whole term).
-        for row_date, row_status in records.order_by("-date").values_list(
-            "date", "status"
-        ):
+        # School contract: one row per date with a count per status. Aggregate
+        # in SQL and cap to the latest 30 dates there too, so a whole-term or
+        # whole-year span never ships every attendance row into Python.
+        rows = (
+            records.order_by()
+            .values("date")
+            .annotate(
+                total=Count("pk"),
+                present=Count(
+                    "pk", filter=Q(status=StudentAttendance.Status.PRESENT)
+                ),
+                absent=Count(
+                    "pk", filter=Q(status=StudentAttendance.Status.ABSENT)
+                ),
+                late=Count("pk", filter=Q(status=StudentAttendance.Status.LATE)),
+                holiday=Count(
+                    "pk", filter=Q(status=StudentAttendance.Status.HOLIDAY)
+                ),
+            )
+            .order_by("-date")[:30]
+        )
+        out = []
+        for row in rows:
+            row_date = row["date"]
             key = row_date.isoformat() if hasattr(row_date, "isoformat") else str(row_date)
-            agg = by_date.get(key)
-            if agg is None:
-                agg = {"date": key, "present": 0, "absent": 0, "late": 0, "leave": 0, "holiday": 0}
-                by_date[key] = agg
-            if row_status == StudentAttendance.Status.PRESENT:
-                agg["present"] += 1
-            elif row_status == StudentAttendance.Status.ABSENT:
-                agg["absent"] += 1
-            elif row_status == StudentAttendance.Status.LATE:
-                agg["late"] += 1
-            elif row_status == StudentAttendance.Status.HOLIDAY:
-                # A holiday day is not "leave": the old else-branch folded it
-                # into the leave count, so the dashboard's Leave chip showed
-                # Fridays. Leave is a person-level decision; holiday is the
-                # calendar's.
-                agg["holiday"] += 1
-            else:
-                agg["leave"] += 1
-        return ok(list(by_date.values())[:30], message="Attendance summary retrieved")
+            present = row["present"]
+            absent = row["absent"]
+            late = row["late"]
+            holiday = row["holiday"]
+            # A holiday day is not "leave": leave is a person-level decision,
+            # holiday is the calendar's. Any other status counts as leave,
+            # matching the old else-branch.
+            out.append(
+                {
+                    "date": key,
+                    "present": present,
+                    "absent": absent,
+                    "late": late,
+                    "leave": row["total"] - present - absent - late - holiday,
+                    "holiday": holiday,
+                }
+            )
+        return ok(out, message="Attendance summary retrieved")
 
     @action(detail=False, methods=["get"], url_path="summary-by-student")
     def summary_by_student(self, request):
@@ -826,35 +843,39 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
                 "hasRecord": False,
             }
             order.append(sid)
-        # Flat projection: a year of attendance rows would otherwise hydrate
-        # one model instance (plus its student/unit) per row.
-        record_rows = records.order_by("date").values_list(
-            "student_id",
-            "status",
-            "student__name",
-            "student__roll",
-            "student__photo",
-            "student__gender",
-            "unit__label",
+        # SQL GROUP BY (student, status, unit): a year of attendance rows is
+        # reduced to a handful of count rows per student instead of hydrating
+        # every attendance record and looping it in Python.
+        record_rows = (
+            records.order_by()
+            .values(
+                "student_id",
+                "status",
+                "student__name",
+                "student__roll",
+                "student__photo",
+                "student__gender",
+                "unit__label",
+            )
+            .annotate(total=Count("pk"), first_date=Min("date"))
         )
-        for (
-            student_id,
-            status_raw,
-            student_name,
-            student_roll,
-            student_photo,
-            student_gender,
-            unit_label,
-        ) in record_rows:
-            sid = str(student_id)
+        # Old code read record-only metadata from each student's earliest
+        # record (the loop was ordered by date ascending), so for students not
+        # on the roster pick the unit label with the earliest date when
+        # grouped rows span more than one unit. Roster rows keep the live
+        # student/class values exactly as before.
+        roster_ids = set(agg)
+        earliest_label = {}
+        for row in record_rows:
+            sid = str(row["student_id"])
             if sid not in agg:
                 agg[sid] = {
                     "studentId": sid,
-                    "studentName": student_name,
-                    "roll": student_roll,
-                    "classLabel": unit_label or "",
-                    "photoUrl": photo_url(student_photo or ""),
-                    "gender": student_gender or "",
+                    "studentName": row["student__name"],
+                    "roll": row["student__roll"],
+                    "classLabel": row["unit__label"] or "",
+                    "photoUrl": photo_url(row["student__photo"] or ""),
+                    "gender": row["student__gender"] or "",
                     "present": 0,
                     "late": 0,
                     "absent": 0,
@@ -864,16 +885,31 @@ class StudentAttendanceViewSet(EnvelopeMixin, ModelViewSet):
                     "hasRecord": False,
                 }
                 order.append(sid)
+            if sid not in roster_ids:
+                prev = earliest_label.get(sid)
+                if prev is None or (
+                    prev[0] is not None
+                    and (
+                        row["first_date"] is None
+                        or row["first_date"] < prev[0]
+                    )
+                ):
+                    earliest_label[sid] = (
+                        row["first_date"],
+                        row["unit__label"] or "",
+                    )
             agg[sid]["hasRecord"] = True
-            status = (status_raw or "").lower()
+            status = (row["status"] or "").lower()
             if status == "present":
-                agg[sid]["present"] += 1
+                agg[sid]["present"] += row["total"]
             elif status == "late":
-                agg[sid]["late"] += 1
+                agg[sid]["late"] += row["total"]
             elif status == "absent":
-                agg[sid]["absent"] += 1
+                agg[sid]["absent"] += row["total"]
             else:
-                agg[sid]["leave"] += 1
+                agg[sid]["leave"] += row["total"]
+        for sid, (_first_date, label) in earliest_label.items():
+            agg[sid]["classLabel"] = label
         rows = []
         for sid in order:
             r = agg[sid]

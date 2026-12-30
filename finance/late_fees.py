@@ -588,6 +588,36 @@ def late_day_count(student_id, month_start):
     ).count()
 
 
+def late_day_counts_for_students(student_ids):
+    """One grouped query: ``{(student_id, year, month): active_late_days}``.
+
+    The full student serializer emits the active late-day count on every
+    late-fee due row. Counting per row/student turned a roster page into an
+    N+1 query storm; grouping by student + calendar month keeps it to one
+    query (and none at all when no late-fee rows are being serialized).
+    """
+    from django.db.models import Count
+    from django.db.models.functions import ExtractMonth, ExtractYear
+
+    from .models import LateFeeEntry
+
+    ids = list({sid for sid in student_ids if sid is not None})
+    if not ids:
+        return {}
+    rows = (
+        LateFeeEntry.objects.filter(
+            student_id__in=ids, status=LateFeeEntry.Status.ACTIVE
+        )
+        .annotate(_year=ExtractYear("date"), _month=ExtractMonth("date"))
+        .values("student_id", "_year", "_month")
+        .annotate(total=Count("pk"))
+    )
+    return {
+        (row["student_id"], row["_year"], row["_month"]): row["total"]
+        for row in rows
+    }
+
+
 def serialize_late_entry(entry):
     return {
         "id": entry.pk,

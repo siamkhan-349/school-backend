@@ -235,3 +235,79 @@ class ExtraFeeTests(TestCase):
         self.assertEqual(response.status_code, 400, response.data)
         self.assertIn("receipt", response.data["message"].lower())
         self.assertTrue(StudentFee.objects.filter(extra_fee=fee).exists())
+
+    def test_revert_is_blocked_by_a_breakdown_only_receipt(self):
+        self.create_fee()
+        fee = ExtraFee.objects.get()
+        Payment.objects.create(
+            student=self.asha,
+            fee_type="Mixed Receipt",
+            amount=500,
+            paid=500,
+            due=0,
+            status=Payment.Status.PAID,
+            payment_date=date(2026, 1, 11),
+            receipt_number="R-BD-1",
+            breakdown=[
+                {"feeName": "Annual Exam Fee", "feeType": "manual", "amount": 500}
+            ],
+        )
+
+        response = self.client.post(f"/fees/extra/{fee.public_id}/revert")
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn("receipt", response.data["message"].lower())
+        self.assertTrue(StudentFee.objects.filter(extra_fee=fee).exists())
+
+    def test_revert_is_not_blocked_by_a_breakdown_substring_match(self):
+        self.create_fee()
+        fee = ExtraFee.objects.get()
+        Payment.objects.create(
+            student=self.asha,
+            fee_type="Other",
+            amount=500,
+            paid=500,
+            due=0,
+            status=Payment.Status.PAID,
+            payment_date=date(2026, 1, 12),
+            receipt_number="R-BD-2",
+            breakdown=[
+                {
+                    "feeName": "Annual Exam Fee Partial",
+                    "feeType": "manual",
+                    "amount": 500,
+                }
+            ],
+        )
+
+        response = self.client.post(f"/fees/extra/{fee.public_id}/revert")
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertFalse(StudentFee.objects.filter(extra_fee=fee).exists())
+
+    def test_revert_is_blocked_by_breakdown_when_the_name_has_quotes(self):
+        self.create_fee(name='Sports "Day" Fee')
+        fee = ExtraFee.objects.get()
+        Payment.objects.create(
+            student=self.asha,
+            fee_type="Mixed Receipt",
+            amount=500,
+            paid=500,
+            due=0,
+            status=Payment.Status.PAID,
+            payment_date=date(2026, 1, 13),
+            receipt_number="R-BD-3",
+            breakdown=[
+                {
+                    "feeName": 'Sports "Day" Fee',
+                    "feeType": "manual",
+                    "amount": 500,
+                }
+            ],
+        )
+
+        response = self.client.post(f"/fees/extra/{fee.public_id}/revert")
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn("receipt", response.data["message"].lower())
+        self.assertTrue(StudentFee.objects.filter(extra_fee=fee).exists())

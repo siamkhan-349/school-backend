@@ -4,7 +4,9 @@ from datetime import date, time
 from decimal import Decimal
 
 from django.core.cache import cache
+from django.db import connection
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -535,3 +537,42 @@ class LateFeeApiTests(LateFeeTestBase):
         row.refresh_from_db()
         student.refresh_from_db()
         self.assertEqual(student.due_amount, Decimal("0.00"))
+
+    def test_student_list_late_days_are_grouped_without_n_plus_one(self):
+        self.global_rule(amountPerLate=10)
+        first = self.student("Asha")
+        second = self.student("Babul")
+        third = self.student("Chitra")
+        self.bulk(first, "late", "2026-12-10", section=first.section)
+        self.bulk(first, "late", "2026-12-11", section=first.section)
+        self.mark_late(first, "2027-01-05")
+        second_response = self.bulk(second, "late", "2026-12-10", section=second.section)
+        self.assertIn(second_response.status_code, (200, 201), second_response.data)
+
+        with CaptureQueriesContext(connection) as ctx:
+            response = self.client.get("/students", {"perPage": 100})
+
+        self.assertEqual(response.status_code, 200, response.data)
+        rows = {row["id"]: row for row in response.data["data"]["items"]}
+        self.assertIn(str(first.pk), rows)
+        self.assertIn(str(second.pk), rows)
+        self.assertIn(str(third.pk), rows)
+
+        def late_days(student):
+            return {
+                row["dueFor"]: row["lateDays"]
+                for row in rows[str(student.pk)]["feeDues"]
+                if row["source"] == "late_fee"
+            }
+
+        self.assertEqual(
+            late_days(first), {"2026-12-01": 2, "2027-01-01": 1}
+        )
+        self.assertEqual(late_days(second), {"2026-12-01": 1})
+        self.assertEqual(late_days(third), {})
+        late_queries = [
+            q["sql"]
+            for q in ctx.captured_queries
+            if "finance_latefeeentry" in q["sql"].lower()
+        ]
+        self.assertEqual(len(late_queries), 1)

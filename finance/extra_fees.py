@@ -34,37 +34,48 @@ def apply_extra_fee(extra_fee):
     re-running after new admissions only charges the newcomers. Returns
     ``{"created": n, "students": total_in_scope, "skipped": n}``.
     """
-    from students.models import StudentFee
+    from students.models import Student, StudentFee
 
-    students = students_for_scope(
-        extra_fee.unit, extra_fee.department, extra_fee.section
-    ).only("pk", "total_amount", "paid_amount")
-    scope_count = students.count()
+    students = list(
+        students_for_scope(extra_fee.unit, extra_fee.department, extra_fee.section).only(
+            "pk", "total_amount", "paid_amount"
+        )
+    )
+    scope_count = len(students)
     already = set(
         StudentFee.objects.filter(extra_fee=extra_fee).values_list(
             "student_id", flat=True
         )
     )
-    created = 0
     amount = extra_fee.amount or Decimal(0)
+    new_dues = []
+    changed_students = []
     for student in students:
         if student.pk in already:
             continue
-        StudentFee.objects.create(
-            student=student,
-            fee_type=extra_fee.name,
-            fee_name=extra_fee.name,
-            amount=amount,
-            due_for=extra_fee.due_for,
-            source=StudentFee.Source.MANUAL,
-            extra_fee=extra_fee,
+        new_dues.append(
+            StudentFee(
+                student=student,
+                fee_type=extra_fee.name,
+                fee_name=extra_fee.name,
+                amount=amount,
+                due_for=extra_fee.due_for,
+                source=StudentFee.Source.MANUAL,
+                extra_fee=extra_fee,
+            )
         )
         student.total_amount = (student.total_amount or Decimal(0)) + amount
         student.due_amount = (student.total_amount or Decimal(0)) - (
             student.paid_amount or Decimal(0)
         )
-        student.save(update_fields=["total_amount", "due_amount"])
-        created += 1
+        changed_students.append(student)
+    if new_dues:
+        StudentFee.objects.bulk_create(new_dues, batch_size=500)
+    if changed_students:
+        Student.objects.bulk_update(
+            changed_students, ["total_amount", "due_amount"], batch_size=500
+        )
+    created = len(new_dues)
     extra_fee.status = extra_fee.Status.APPLIED
     extra_fee.applied_at = extra_fee.applied_at or timezone.now()
     extra_fee.save(update_fields=["status", "applied_at", "updated_at"])
@@ -83,15 +94,40 @@ def _receipts_naming(student_ids, name):
     between a due and the money that paid it, so a hit is enough to stop
     a revert before balances drift.
     """
+    from django.db.models import Q
+
     from .models import Payment
 
     needle = (name or "").strip().lower()
     if not needle or not student_ids:
         return 0
     found = 0
-    rows = Payment.objects.filter(student_id__in=student_ids).only(
-        "fee_type", "breakdown"
-    )
+    # Prefilter in SQL: only receipts whose fee_type or breakdown text even
+    # contains the name need the exact per-line Python check. This keeps the
+    # memory/scan bounded by matching receipts instead of every historical
+    # payment of every student in scope. Quotes/backslashes are escaped in a
+    # JSON breakdown's text, so probe with the longest unescaped chunk there.
+    probe = needle
+    if any(ch in needle for ch in ('"', "\\")) or any(
+        ord(ch) < 32 for ch in needle
+    ):
+        probe = ""
+        chunk = []
+        for ch in needle:
+            if ch in ('"', "\\") or ord(ch) < 32:
+                if len(chunk) > len(probe):
+                    probe = "".join(chunk)
+                chunk = []
+            else:
+                chunk.append(ch)
+        if len(chunk) > len(probe):
+            probe = "".join(chunk)
+    rows = Payment.objects.filter(student_id__in=student_ids)
+    if probe:
+        rows = rows.filter(
+            Q(fee_type__icontains=probe) | Q(breakdown__icontains=probe)
+        )
+    rows = rows.only("fee_type", "breakdown")
     for payment in rows:
         labels = [(payment.fee_type or "").strip().lower()]
         for line in payment.breakdown or []:
@@ -131,6 +167,7 @@ def revert_extra_fee(extra_fee):
             net = Decimal(0)
         totals[row.student_id] = totals.get(row.student_id, Decimal(0)) + net
     dues.delete()
+    changed_students = []
     for student in Student.objects.filter(pk__in=totals):
         student.total_amount = max(
             Decimal(0),
@@ -139,7 +176,11 @@ def revert_extra_fee(extra_fee):
         student.due_amount = (student.total_amount or Decimal(0)) - (
             student.paid_amount or Decimal(0)
         )
-        student.save(update_fields=["total_amount", "due_amount"])
+        changed_students.append(student)
+    if changed_students:
+        Student.objects.bulk_update(
+            changed_students, ["total_amount", "due_amount"], batch_size=500
+        )
     extra_fee.status = extra_fee.Status.CANCELLED
     extra_fee.save(update_fields=["status", "updated_at"])
     return {"removed": len(totals), "students": len(totals)}, None

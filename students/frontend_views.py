@@ -5,6 +5,7 @@ from decimal import Decimal, InvalidOperation
 
 from django.db import IntegrityError, transaction
 from django.db.models import Prefetch, Q
+from django.utils import timezone
 from rest_framework import serializers, status as http_status
 from rest_framework.decorators import action
 from rest_framework.filters import OrderingFilter
@@ -30,7 +31,8 @@ from .enrollments import (
     enrollment_session,
     record_promotion_enrollment,
     sync_current_enrollment,
-    sync_enrollment_status,
+    sync_enrollment_status_bulk,
+    sync_import_enrollments,
 )
 from .models import (
     Guardian,
@@ -605,7 +607,43 @@ def select_student_enrollment(obj, requested_session_id=""):
     )
 
 
+class StudentFrontListSerializer(serializers.ListSerializer):
+    """Batch the late-day count lookup for a whole student page/list.
+
+    ``StudentFrontSerializer.to_representation`` needs the number of active
+    late days for each late-fee due row. Computing that inside the row loop
+    ran one COUNT per late row per student; collecting the months for every
+    student in this list and running a single grouped query removes the N+1.
+    """
+
+    def to_representation(self, data):
+        items = list(data)
+        ready_ids = set()
+        month_keys = set()
+        for obj in items:
+            cache = getattr(obj, "_prefetched_objects_cache", None) or {}
+            if "fee_breakdown" not in cache:
+                continue
+            ready_ids.add(obj.pk)
+            for row in cache["fee_breakdown"]:
+                if row.source == "late_fee" and row.due_for:
+                    month_keys.add(obj.pk)
+        if month_keys:
+            from finance.late_fees import late_day_counts_for_students
+
+            counts = late_day_counts_for_students(list(month_keys))
+        else:
+            counts = {}
+        self.child._late_day_counts = counts
+        self.child._late_counts_ready_ids = ready_ids
+        return super().to_representation(items)
+
+
 class StudentFrontSerializer(serializers.Serializer):
+    class Meta:
+        # DRF reads list_serializer_class from Meta (class attribute is ignored).
+        list_serializer_class = StudentFrontListSerializer
+
     id = serializers.SerializerMethodField()
     name = serializers.CharField(max_length=255)
     cardId = serializers.CharField(
@@ -722,6 +760,23 @@ class StudentFrontSerializer(serializers.Serializer):
             obj.fee_breakdown.all(),
             key=lambda r: (r.due_for or datetime.date.min, r.id or 0),
         )
+        ready_ids = getattr(self, "_late_counts_ready_ids", None)
+        late_counts = (
+            getattr(self, "_late_day_counts", None)
+            if ready_ids is not None and obj.pk in ready_ids
+            else None
+        )
+        if late_counts is None:
+            needed = [
+                row for row in fee_rows
+                if row.source == "late_fee" and row.due_for
+            ]
+            if needed:
+                from finance.late_fees import late_day_counts_for_students
+
+                late_counts = late_day_counts_for_students([obj.pk])
+            else:
+                late_counts = {}
         for row in fee_rows:
             label = (row.fee_name or row.fee_type or "").strip() or row.fee_type
             original = float(row.amount or 0)
@@ -732,9 +787,9 @@ class StudentFrontSerializer(serializers.Serializer):
             fee_item = getattr(row, "fee_item", None)
             late_days = 0
             if row.source == "late_fee" and row.due_for:
-                from finance.late_fees import late_day_count
-
-                late_days = late_day_count(obj.pk, row.due_for)
+                late_days = late_counts.get(
+                    (obj.pk, row.due_for.year, row.due_for.month), 0
+                )
             dues.append(
                 {
                     "id": row.pk,
@@ -1828,6 +1883,387 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
         active session or the current one.
         """
         records = request.data.get("records") or []
+        try:
+            return self._bulk_batched(records)
+        except IntegrityError:
+            # Unexpected constraint collision (e.g. a concurrent writer or a
+            # data shape the in-memory index cannot resolve): fall back to the
+            # one-row-at-a-time writer so per-row IntegrityError handling and
+            # partial success keep their exact contract.
+            return self._bulk_sequential(records)
+
+    def _bulk_batched(self, records):
+        """Import rows using preloaded lookup maps + batched writes.
+
+        Fixed number of lookup queries (sessions/units/sections/departments +
+        existing students with rolls in the touched classes), then students,
+        guardians and enrollments are written with bulk_create/bulk_update and
+        the response is serialized from one prefetched student fetch.
+        """
+        session_ids = set()
+        unit_ids = set()
+        section_ids = set()
+        department_ids = set()
+        for row in records:
+            if not isinstance(row, dict):
+                continue
+            sid = str(row.get("sessionId") or row.get("session_id") or "").strip()
+            if sid:
+                session_ids.add(sid)
+            uid = str(row.get("unitId") or "").strip()
+            if uid:
+                unit_ids.add(uid)
+            bid = str(row.get("batchId") or "").strip()
+            if bid:
+                section_ids.add(bid)
+            if "departmentId" in row or "department_id" in row:
+                did = str(
+                    row.get("departmentId") or row.get("department_id") or ""
+                ).strip()
+                if did:
+                    department_ids.add(did)
+        sessions_map = {
+            session.public_id: session
+            for session in AcademicSession.objects.filter(
+                public_id__in=session_ids
+            )
+        }
+        units_map = {
+            unit.public_id: unit
+            for unit in Unit.objects.filter(public_id__in=unit_ids)
+        }
+        sections_map = {
+            section.public_id: section
+            for section in Section.objects.filter(public_id__in=section_ids)
+        }
+        departments_map = {
+            department.public_id: department
+            for department in Department.objects.filter(
+                public_id__in=department_ids
+            )
+        }
+        unit_pks = {unit.pk for unit in units_map.values()}
+        unit_index = {}
+        section_index = {}
+        if unit_pks:
+            # Default model ordering (unit, section, roll) mirrors .first()
+            # in the old per-row lookup; the first matching candidate wins.
+            for student in Student.objects.filter(
+                unit_id__in=unit_pks, roll__isnull=False
+            ):
+                key = (student.roll or "").lower()
+                if not key:
+                    continue
+                unit_index.setdefault((student.unit_id, key), []).append(student)
+                if student.section_id is not None:
+                    section_index.setdefault(
+                        (student.unit_id, student.section_id, key), []
+                    ).append(student)
+
+        new_students = []
+        updated_students = {}
+        new_obj_ids = set()
+        guardian_ops = {}
+        enrollment_plans = []
+        row_entries = []
+        errors = []
+
+        def find_existing(unit, section, roll):
+            if roll is None:
+                return None
+            key = roll.lower()
+            if section is not None:
+                # The same roll may exist in another section of the class; a
+                # sheet that names its section only touches that section.
+                for candidate in section_index.get(
+                    (unit.pk, section.pk, key), ()
+                ):
+                    if (
+                        candidate.unit_id == unit.pk
+                        and candidate.section_id == section.pk
+                        and (candidate.roll or "").lower() == key
+                    ):
+                        return candidate
+                return None
+            for candidate in unit_index.get((unit.pk, key), ()):
+                if (
+                    candidate.unit_id == unit.pk
+                    and (candidate.roll or "").lower() == key
+                ):
+                    return candidate
+            return None
+
+        for index, row in enumerate(records):
+            row_number = index + 1
+            try:
+                if not isinstance(row, dict):
+                    raise ValueError("Each record must be an object.")
+                name = str(row.get("name") or "").strip()
+                if not name:
+                    raise ValueError("Student name is required.")
+                session_id = str(
+                    row.get("sessionId") or row.get("session_id") or ""
+                ).strip()
+                session = None
+                if session_id:
+                    session = sessions_map.get(session_id)
+                    if session is None:
+                        raise ValueError("Session not found.")
+                unit = units_map.get(str(row.get("unitId") or "").strip())
+                if not unit:
+                    raise ValueError("Class not found.")
+                section = None
+                section_id = str(row.get("batchId") or "").strip()
+                if section_id:
+                    section = sections_map.get(section_id)
+                    if section is not None and section.unit_id != unit.pk:
+                        raise ValueError(
+                            "Section does not belong to this class."
+                        )
+                department_given = (
+                    "departmentId" in row or "department_id" in row
+                )
+                department = None
+                if department_given:
+                    dept_id = str(
+                        row.get("departmentId")
+                        or row.get("department_id")
+                        or ""
+                    ).strip()
+                    if dept_id:
+                        department = departments_map.get(dept_id)
+                        if (
+                            department is None
+                            or department.unit_id != unit.pk
+                        ):
+                            raise ValueError(
+                                "Department does not belong to this class."
+                            )
+                roll = _clean_roll(row.get("roll"))
+                student = find_existing(unit, section, roll)
+                profile = clean_student_profile(
+                    (student.profile if student is not None else {}) or {}, None
+                )
+                extra = clean_student_extra(
+                    (student.extra if student is not None else {}) or {}, None
+                )
+                address = str(row.get("address") or "").strip()
+                if address:
+                    profile["presentAddress"] = address[:1000]
+                institute = str(
+                    row.get("instituteName", row.get("institute_name", "")) or ""
+                ).strip()
+                if institute:
+                    extra["previousInstitute"]["name"] = institute[:255]
+                # Single entry collects these optionally; bulk used to drop them.
+                dob_raw = row.get("dateOfBirth", row.get("date_of_birth", ""))
+                if str(dob_raw or "").strip():
+                    profile["dateOfBirth"] = _clean_date(dob_raw).isoformat()
+                blood = str(
+                    row.get("bloodGroup", row.get("blood_group", "")) or ""
+                ).strip().upper()
+                if blood and blood in _STUDENT_BLOOD_GROUPS:
+                    profile["bloodGroup"] = blood
+                admission_raw = row.get(
+                    "admissionDate", row.get("admission_date", "")
+                )
+                admission_given = bool(str(admission_raw or "").strip())
+                admission_date = (
+                    _clean_date(admission_raw) if admission_given else None
+                )
+                guardian_fields = {
+                    "name": str(
+                        row.get("guardianName", row.get("guardian_name", ""))
+                        or ""
+                    ).strip(),
+                    "phone": str(
+                        row.get("guardianPhone", row.get("guardian_phone", ""))
+                        or ""
+                    ).strip(),
+                    "phone2": str(
+                        row.get(
+                            "guardianPhone2",
+                            row.get(
+                                "guardian_phone2", row.get("guardianphone2", "")
+                            ),
+                        )
+                        or ""
+                    ).strip(),
+                }
+                if guardian_fields["name"]:
+                    profile["guardian"]["name"] = guardian_fields["name"][:255]
+                if guardian_fields["phone"]:
+                    profile["guardian"]["phone"] = guardian_fields["phone"][:20]
+                    if not profile.get("primaryPhone"):
+                        profile["primaryPhone"] = "guardian"
+                if guardian_fields["phone2"]:
+                    profile["guardian"]["altPhone"] = guardian_fields["phone2"][
+                        :20
+                    ]
+                status_raw = str(row.get("status") or "").strip().lower()
+                # Spreadsheets speak 1/0: map them to words first, so a row
+                # marked 0 actually arrives inactive instead of silently
+                # falling back to active.
+                status = BULK_STATUS_ALIASES.get(status_raw, status_raw)
+                if status not in Student.Status.values:
+                    status = None
+                gender_raw = str(row.get("gender") or "").strip().lower()
+                gender = (
+                    gender_raw if gender_raw in Student.Gender.values else None
+                )
+                # Validation is complete: only now mutate in-memory objects so
+                # a bad row never leaks a half-applied change.
+                if student is None:
+                    student = Student(
+                        unit=unit,
+                        section=section,
+                        roll=roll,
+                        name=name,
+                    )
+                    new_students.append(student)
+                    new_obj_ids.add(id(student))
+                    is_new_row = True
+                    if roll is not None:
+                        key = roll.lower()
+                        unit_index.setdefault((unit.pk, key), []).append(student)
+                        if section is not None:
+                            section_index.setdefault(
+                                (unit.pk, section.pk, key), []
+                            ).append(student)
+                else:
+                    is_new_row = False
+                    student.name = name
+                    student.section = section
+                    if id(student) not in new_obj_ids:
+                        updated_students[id(student)] = student
+                    if roll is not None and section is not None:
+                        key = roll.lower()
+                        section_index.setdefault(
+                            (unit.pk, section.pk, key), []
+                        ).append(student)
+                # Only touch the department when the sheet carries a Department
+                # column: a re-import of an older sheet without one must not wipe
+                # Science/Arts off every student.
+                if department_given:
+                    student.department = department
+                if status is not None:
+                    student.status = status
+                if gender is not None:
+                    student.gender = gender
+                if admission_given:
+                    student.admission_date = admission_date
+                student.profile = profile
+                student.extra = extra
+                if any(guardian_fields.values()):
+                    _slot, primary_phone = resolved_primary_phone(profile)
+                    entry = guardian_ops.get(id(student))
+                    if entry is None:
+                        entry = (student, [])
+                        guardian_ops[id(student)] = entry
+                    entry[1].append(
+                        (profile["guardian"].get("name") or "", primary_phone)
+                    )
+                row_entries.append((is_new_row, student))
+                enrollment_plans.append((student, session))
+            except ValueError as exc:
+                errors.append({"row": row_number, "message": str(exc)})
+            except serializers.ValidationError as exc:
+                errors.append(
+                    {"row": row_number, "message": str(exc.messages[0])}
+                )
+
+        if row_entries:
+            now = timezone.now()
+            for student in updated_students.values():
+                student.updated_at = now
+            with transaction.atomic():
+                if new_students:
+                    Student.objects.bulk_create(new_students, batch_size=500)
+                if updated_students:
+                    Student.objects.bulk_update(
+                        list(updated_students.values()),
+                        [
+                            "name",
+                            "section",
+                            "department",
+                            "status",
+                            "gender",
+                            "admission_date",
+                            "profile",
+                            "extra",
+                            "updated_at",
+                        ],
+                        batch_size=500,
+                    )
+                if guardian_ops:
+                    ops_list = list(guardian_ops.values())
+                    existing_pks = [
+                        student.pk
+                        for student, _ops in ops_list
+                        if student.pk is not None
+                        and id(student) not in new_obj_ids
+                    ]
+                    guardians_by_student = {
+                        guardian.student_id: guardian
+                        for guardian in Guardian.objects.filter(
+                            student_id__in=existing_pks
+                        )
+                    }
+                    new_guardians = []
+                    updated_guardians = {}
+                    for student, ops in ops_list:
+                        guardian = guardians_by_student.get(student.pk)
+                        if guardian is None:
+                            guardian = Guardian(
+                                student_id=student.pk, name="", phone=""
+                            )
+                            new_guardians.append(guardian)
+                        else:
+                            guardian.updated_at = now
+                            updated_guardians[id(guardian)] = guardian
+                        for gname, primary_phone in ops:
+                            guardian.name = gname
+                            if primary_phone:
+                                guardian.phone = primary_phone
+                    if new_guardians:
+                        Guardian.objects.bulk_create(
+                            new_guardians, batch_size=500
+                        )
+                    if updated_guardians:
+                        Guardian.objects.bulk_update(
+                            list(updated_guardians.values()),
+                            ["name", "phone", "updated_at"],
+                            batch_size=500,
+                        )
+                sync_import_enrollments(enrollment_plans)
+
+        created_ids = [
+            student.pk for is_new, student in row_entries if is_new
+        ]
+        updated_ids = [
+            student.pk for is_new, student in row_entries if not is_new
+        ]
+        all_pks = list(dict.fromkeys(created_ids + updated_ids))
+        data_by_pk = {}
+        if all_pks:
+            fetched = list(student_front_queryset().filter(pk__in=all_pks))
+            serialized = StudentFrontSerializer(fetched, many=True).data
+            data_by_pk = {
+                obj.pk: row for obj, row in zip(fetched, serialized)
+            }
+        created = [data_by_pk[pk] for pk in created_ids if pk in data_by_pk]
+        updated = [data_by_pk[pk] for pk in updated_ids if pk in data_by_pk]
+        return ok(
+            {"created": created, "updated": updated, "errors": errors},
+            message=(
+                f"{len(created)} student(s) added, {len(updated)} updated"
+                + (f", {len(errors)} skipped" if errors else "")
+            ),
+            status=201 if created else 200,
+        )
+
+    def _bulk_sequential(self, records):
+        """One-row-at-a-time fallback writer (original per-row contract)."""
         created = []
         updated = []
         errors = []
@@ -2046,8 +2482,7 @@ class StudentViewSet(EnvelopeMixin, ModelViewSet):
             student.status = new_status
         if changed:
             Student.objects.bulk_update(changed, ["status"])
-            for student in changed:
-                sync_enrollment_status(student)
+            sync_enrollment_status_bulk([student.pk for student in changed], new_status)
         return ok(
             {
                 "updated": len(changed),

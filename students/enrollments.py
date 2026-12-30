@@ -7,9 +7,11 @@ session? Every write path that moves a student keeps this table in step.
 """
 
 from datetime import date
+from uuid import uuid4
 
-from django.db import transaction
-from django.db.models import Q
+from django.db import models, transaction
+from django.db.models import Case, F, Q, Value, When
+from django.utils import timezone
 
 from academics.models import (
     AcademicSession,
@@ -171,6 +173,161 @@ def sync_enrollment_status(student):
         else:
             enrollment.end_date = enrollment.end_date or local_today()
         enrollment.save(update_fields=["status", "end_date", "updated_at"])
+
+
+@transaction.atomic
+def sync_enrollment_status_bulk(student_ids, status):
+    """Mirror one bulk status change onto every active enrollment in one UPDATE.
+
+    Same mapping and end-date rule as ``sync_enrollment_status``: LEFT/COMPLETED
+    close the row (keeping an existing end_date, else today); every other
+    status keeps it active and clears end_date.
+    """
+    ids = [int(sid) for sid in student_ids if sid is not None]
+    if not ids:
+        return 0
+    if status == Student.Status.LEFT:
+        target = StudentEnrollment.Status.LEFT
+    elif status == Student.Status.COMPLETED:
+        target = StudentEnrollment.Status.COMPLETED
+    else:
+        target = StudentEnrollment.Status.ACTIVE
+    qs = StudentEnrollment.objects.filter(
+        student_id__in=ids, status=StudentEnrollment.Status.ACTIVE
+    )
+    now = timezone.now()
+    if target == StudentEnrollment.Status.ACTIVE:
+        return qs.update(status=target, end_date=None, updated_at=now)
+    return qs.update(
+        status=target,
+        end_date=Case(
+            When(end_date__isnull=False, then=F("end_date")),
+            default=Value(local_today()),
+            output_field=models.DateField(),
+        ),
+        updated_at=now,
+    )
+
+
+def sync_import_enrollments(entries):
+    """Batch ``sync_current_enrollment`` for the spreadsheet import.
+
+    ``entries`` is an ordered list of ``(student, session_or_none)`` pairs —
+    one per imported row — with the student rows already saved (so every
+    ``student.pk`` exists). Existing enrollment rows for the cohort load in
+    one query, then new/changed rows write with ``bulk_create``/``bulk_update``.
+    Returns one enrollment (or ``None``) per entry.
+    """
+    if not entries:
+        return []
+    student_ids = {student.pk for student, _session in entries if student.pk}
+    existing_rows = list(
+        StudentEnrollment.objects.filter(student_id__in=student_ids).select_related(
+            "session"
+        )
+    )
+    by_key = {}
+    active_by_student = {}
+    for row in existing_rows:
+        by_key[(row.student_id, row.session_id)] = row
+        if row.status == StudentEnrollment.Status.ACTIVE:
+            active_by_student.setdefault(row.student_id, []).append(row)
+
+    def _active_rank(row):
+        # Matches .order_by("-session__start_date", "-pk").first(): DESC puts
+        # NULL start_date first on PostgreSQL, then the highest pk wins.
+        start = row.session.start_date
+        return (1 if start is None else 0, start or date.min, row.pk or 0)
+
+    def _pick_active(student_id):
+        rows = active_by_student.get(student_id) or []
+        if not rows:
+            return None
+        return max(rows, key=_active_rank)
+
+    default_session = None
+    default_loaded = False
+    new_rows = []
+    created_obj_ids = set()
+    touched = {}
+    results = []
+    today = local_today()
+    now = timezone.now()
+    for student, session in entries:
+        if session is None:
+            active = _pick_active(student.pk)
+            if active is not None:
+                session = active.session
+            else:
+                if not default_loaded:
+                    default_session = enrollment_session()
+                    default_loaded = True
+                session = default_session
+        if session is None or not student.unit_id:
+            results.append(None)
+            continue
+        enrollment = by_key.get((student.pk, session.pk))
+        if enrollment is None:
+            enrollment = StudentEnrollment(
+                public_id=f"{StudentEnrollment.object_prefix}_{uuid4().hex[:10]}",
+                student_id=student.pk,
+                session=session,
+                start_date=student.admission_date or session.start_date,
+                status=_status_for_student(student),
+                **_scope(student),
+            )
+            by_key[(student.pk, session.pk)] = enrollment
+            new_rows.append(enrollment)
+            created_obj_ids.add(id(enrollment))
+        else:
+            for field, value in _scope(student).items():
+                setattr(enrollment, field, value)
+            enrollment.status = _status_for_student(student)
+            if not enrollment.start_date:
+                enrollment.start_date = (
+                    student.admission_date or session.start_date
+                )
+            enrollment.end_date = (
+                None
+                if enrollment.status == StudentEnrollment.Status.ACTIVE
+                else (enrollment.end_date or today)
+            )
+            if id(enrollment) not in created_obj_ids:
+                touched[id(enrollment)] = enrollment
+                enrollment.updated_at = now
+        # Mirror _close_other_active(student, keep_pk=enrollment.pk) in memory.
+        for row in list(active_by_student.get(student.pk) or []):
+            if row is enrollment or (
+                row.pk is not None and row.pk == enrollment.pk
+            ):
+                continue
+            row.status = StudentEnrollment.Status.COMPLETED
+            row.end_date = today
+            if id(row) not in created_obj_ids:
+                touched[id(row)] = row
+        if enrollment.status == StudentEnrollment.Status.ACTIVE:
+            active_by_student[student.pk] = [enrollment]
+        else:
+            active_by_student[student.pk] = []
+        results.append(enrollment)
+    if new_rows:
+        StudentEnrollment.objects.bulk_create(new_rows, batch_size=500)
+    if touched:
+        StudentEnrollment.objects.bulk_update(
+            list(touched.values()),
+            [
+                "unit",
+                "section",
+                "department",
+                "roll",
+                "status",
+                "start_date",
+                "end_date",
+                "updated_at",
+            ],
+            batch_size=500,
+        )
+    return results
 
 
 @transaction.atomic

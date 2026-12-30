@@ -767,3 +767,200 @@ class StaffDayCloseTests(TestCase):
 
 
 
+
+class AttendanceSummaryTests(TestCase):
+    """Summary endpoints aggregate in SQL without changing their contracts."""
+
+    def setUp(self):
+        cache.clear()
+        Subscription.objects.all().delete()
+        Module.objects.all().delete()
+        for key in ("core", "attendance"):
+            Module.objects.create(
+                key=key,
+                name=key.title(),
+                category=Module.Category.ACADEMIC,
+                status=Module.Status.ACTIVE,
+            )
+        Subscription.objects.create(
+            status=Subscription.Status.ACTIVE,
+            enabled_modules=["core", "attendance"],
+        )
+        self.client = APIClient()
+        admin = User.objects.create_user(
+            "summary-admin", "pw", name="Admin", role=User.Role.ADMIN
+        )
+        self.client.force_authenticate(admin)
+        self.unit = Unit.objects.create(label="Class 9", public_id="cls_sum_9")
+        self.section = Section.objects.create(label="A", unit=self.unit)
+        self.other_unit = Unit.objects.create(
+            label="Class 8", public_id="cls_sum_8"
+        )
+
+    def _student(self, name, unit=None, status="active"):
+        return Student.objects.create(
+            name=name, unit=unit or self.unit, section=self.section, status=status
+        )
+
+    def _attendance(self, student, day, status, unit=None):
+        return StudentAttendance.objects.create(
+            student=student,
+            unit=unit or self.unit,
+            date=day,
+            status=status,
+        )
+
+    def test_summary_counts_statuses_and_orders_newest_first(self):
+        a1 = self._student("Asha")
+        a2 = self._student("Babul")
+        a3 = self._student("Chitra")
+        a4 = self._student("Dilip")
+        day1 = datetime.date(2026, 12, 1)
+        day2 = datetime.date(2026, 12, 2)
+        day3 = datetime.date(2026, 12, 3)
+        self._attendance(a1, day1, StudentAttendance.Status.PRESENT)
+        self._attendance(a2, day1, StudentAttendance.Status.ABSENT)
+        self._attendance(a3, day1, StudentAttendance.Status.LEAVE)
+        self._attendance(a4, day1, StudentAttendance.Status.HOLIDAY)
+        self._attendance(a1, day2, StudentAttendance.Status.LATE)
+        self._attendance(a2, day2, StudentAttendance.Status.PRESENT)
+        self._attendance(a3, day2, StudentAttendance.Status.PRESENT)
+        self._attendance(a1, day3, StudentAttendance.Status.ABSENT)
+        self._attendance(a2, day3, StudentAttendance.Status.ABSENT)
+
+        response = self.client.get(
+            "/attendance/summary", {"unitId": self.unit.public_id}
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        rows = response.json()["data"]
+        self.assertEqual([row["date"] for row in rows], [
+            "2026-12-03",
+            "2026-12-02",
+            "2026-12-01",
+        ])
+        self.assertEqual(rows[0], {
+            "date": "2026-12-03",
+            "present": 0,
+            "absent": 2,
+            "late": 0,
+            "leave": 0,
+            "holiday": 0,
+        })
+        self.assertEqual(rows[1], {
+            "date": "2026-12-02",
+            "present": 2,
+            "absent": 0,
+            "late": 1,
+            "leave": 0,
+            "holiday": 0,
+        })
+        self.assertEqual(rows[2], {
+            "date": "2026-12-01",
+            "present": 1,
+            "absent": 1,
+            "late": 0,
+            "leave": 1,
+            "holiday": 1,
+        })
+
+        filtered = self.client.get(
+            "/attendance/summary",
+            {
+                "unitId": self.unit.public_id,
+                "from": "2026-12-02",
+                "to": "2026-12-02",
+            },
+        )
+        self.assertEqual(
+            [row["date"] for row in filtered.json()["data"]], ["2026-12-02"]
+        )
+
+    def test_summary_caps_at_the_latest_30_dates(self):
+        student = self._student("Asha")
+        start = datetime.date(2026, 11, 1)
+        for offset in range(32):
+            self._attendance(
+                student,
+                start + datetime.timedelta(days=offset),
+                StudentAttendance.Status.PRESENT,
+            )
+
+        response = self.client.get(
+            "/attendance/summary", {"unitId": self.unit.public_id}
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        rows = response.json()["data"]
+        self.assertEqual(len(rows), 30)
+        self.assertEqual(rows[0]["date"], "2026-12-02")
+        self.assertEqual(rows[-1]["date"], "2026-11-03")
+
+    def test_summary_by_student_counts_roster_and_record_only_rows(self):
+        asha = self._student("Asha")
+        babul = self._student("Babul")
+        chitra = self._student("Chitra")
+        dilip = self._student("Dilip", status=Student.Status.LEFT)
+        self._attendance(
+            asha, datetime.date(2026, 12, 1), StudentAttendance.Status.PRESENT
+        )
+        self._attendance(
+            asha, datetime.date(2026, 12, 2), StudentAttendance.Status.LATE
+        )
+        self._attendance(
+            asha, datetime.date(2026, 12, 3), StudentAttendance.Status.LEAVE
+        )
+        self._attendance(
+            asha, datetime.date(2026, 12, 4), StudentAttendance.Status.HOLIDAY
+        )
+        self._attendance(
+            babul, datetime.date(2026, 12, 1), StudentAttendance.Status.ABSENT
+        )
+        self._attendance(
+            babul, datetime.date(2026, 12, 2), StudentAttendance.Status.PRESENT
+        )
+        # Dilip left the active roster; his earliest record was in Class 8.
+        self._attendance(
+            dilip,
+            datetime.date(2026, 10, 1),
+            StudentAttendance.Status.PRESENT,
+            unit=self.other_unit,
+        )
+        self._attendance(
+            dilip,
+            datetime.date(2026, 11, 1),
+            StudentAttendance.Status.LATE,
+        )
+
+        response = self.client.get("/attendance/summary-by-student")
+
+        self.assertEqual(response.status_code, 200, response.data)
+        rows = response.json()["data"]
+        self.assertEqual(
+            [row["studentId"] for row in rows],
+            [str(babul.pk), str(asha.pk), str(dilip.pk), str(chitra.pk)],
+        )
+        by_id = {row["studentId"]: row for row in rows}
+        self.assertEqual(by_id[str(asha.pk)]["present"], 1)
+        self.assertEqual(by_id[str(asha.pk)]["late"], 1)
+        # Leave bucket also absorbs holiday rows, as it always has.
+        self.assertEqual(by_id[str(asha.pk)]["leave"], 2)
+        self.assertEqual(by_id[str(asha.pk)]["total"], 2)
+        self.assertEqual(by_id[str(asha.pk)]["percentage"], 100)
+        self.assertEqual(by_id[str(babul.pk)]["absent"], 1)
+        self.assertEqual(by_id[str(babul.pk)]["percentage"], 50)
+        self.assertEqual(by_id[str(chitra.pk)]["hasRecord"], False)
+        self.assertEqual(by_id[str(chitra.pk)]["total"], 0)
+        self.assertEqual(by_id[str(dilip.pk)]["classLabel"], "Class 8")
+        self.assertEqual(by_id[str(dilip.pk)]["total"], 2)
+        self.assertEqual(by_id[str(dilip.pk)]["percentage"], 100)
+
+        filtered = self.client.get(
+            "/attendance/summary-by-student",
+            {"from": "2026-12-02", "to": "2026-12-02"},
+        )
+        self.assertEqual(filtered.status_code, 200, filtered.data)
+        filtered_ids = {row["studentId"] for row in filtered.json()["data"]}
+        self.assertEqual(
+            filtered_ids, {str(asha.pk), str(babul.pk), str(chitra.pk)}
+        )

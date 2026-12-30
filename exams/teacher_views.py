@@ -10,14 +10,16 @@ teacher's own TeacherSubject mappings, so one teacher can never touch
 another's subject. Admin-side exam routes live in ``school_views``.
 """
 
+from django.db import transaction
 from django.db.models import Count, Prefetch
+from django.utils import timezone
 from rest_framework.viewsets import ModelViewSet
 
 from core.api import EnvelopeMixin, as_date_iso, ok
 from core.models import SystemConfig
 from core.photos import photo_url
 from core.school import alias_params, error
-from students.models import Student
+from students.models import Student, student_pks
 from students.rolls import order_by_roll
 
 from .models import Exam, ExamSubject, ResultEntry
@@ -356,11 +358,24 @@ class TeacherExamViewSet(EnvelopeMixin, ModelViewSet):
         top = float(sub.cq_full or 0) + float(sub.mcq_full or 0) or float(
             sub.full_marks or 0
         )
+        # One query for every referenced student instead of Student.find()
+        # per mark row, then validate the whole payload before writing.
+        row_dicts = [row for row in rows if isinstance(row, dict)]
+        ids = student_pks([row.get("studentId", "") for row in row_dicts])
+        students_by_id = {
+            s.pk: s for s in Student.objects.filter(pk__in=ids).only("pk", "name")
+        }
         cleaned = []
         for row in rows:
             if not isinstance(row, dict):
                 continue
-            student = Student.find(row.get("studentId", ""))
+            raw_id = str(row.get("studentId", "") or "").strip()
+            student = None
+            if raw_id.isdigit():
+                try:
+                    student = students_by_id.get(int(raw_id))
+                except ValueError:
+                    student = None
             if not student:
                 continue
             absent = bool(row.get("absent"))
@@ -381,18 +396,58 @@ class TeacherExamViewSet(EnvelopeMixin, ModelViewSet):
             if total > float(sub.full_marks or 0) + 0.001:
                 return error(f"Total is above full marks ({student.name}).")
             cleaned.append((student, cq, mcq, total, absent))
-        for student, cq, mcq, total, absent in cleaned:
-            ResultEntry.objects.update_or_create(
-                exam=exam,
-                student=student,
-                subject=sub,
-                defaults={
-                    "student_name": student.name,
-                    "subject_name": sub.name,
-                    "cq_marks": cq,
-                    "mcq_marks": mcq,
-                    "marks_obtained": total,
-                    "absent": absent,
-                },
-            )
+        if cleaned:
+            # Later rows for the same student win, matching the old sequential
+            # update_or_create loop, while writes collapse into two statements.
+            latest = {}
+            for student, cq, mcq, total, absent in cleaned:
+                latest[student.pk] = (student, cq, mcq, total, absent)
+            with transaction.atomic():
+                existing = {
+                    entry.student_id: entry
+                    for entry in ResultEntry.objects.filter(
+                        exam=exam,
+                        subject=sub,
+                        student_id__in=list(latest),
+                    )
+                }
+                to_create = []
+                to_update = []
+                for sid, (student, cq, mcq, total, absent) in latest.items():
+                    values = {
+                        "student_name": student.name,
+                        "subject_name": sub.name,
+                        "cq_marks": cq,
+                        "mcq_marks": mcq,
+                        "marks_obtained": total,
+                        "absent": absent,
+                    }
+                    entry = existing.get(sid)
+                    if entry is None:
+                        to_create.append(
+                            ResultEntry(
+                                exam=exam, student=student, subject=sub, **values
+                            )
+                        )
+                    else:
+                        for field, value in values.items():
+                            setattr(entry, field, value)
+                        entry.updated_at = timezone.now()
+                        to_update.append(entry)
+                if to_create:
+                    ResultEntry.objects.bulk_create(to_create, batch_size=500)
+                if to_update:
+                    ResultEntry.objects.bulk_update(
+                        to_update,
+                        [
+                            "student_name",
+                            "subject_name",
+                            "cq_marks",
+                            "mcq_marks",
+                            "marks_obtained",
+                            "absent",
+                            "updated_at",
+                        ],
+                        batch_size=500,
+                    )
         return ok({"saved": len(cleaned)}, message=f"{len(cleaned)} marks saved")

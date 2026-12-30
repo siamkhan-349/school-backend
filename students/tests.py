@@ -1511,3 +1511,212 @@ class StudentProfileExtraTests(BulkStudentTestsBase):
 
         self.assertEqual(phone, "01700000022")
         self.assertEqual(source, "mother")
+
+class BulkEnrollmentSyncTests(BulkStudentTestsBase):
+    """Bulk status/import keep the per-session enrollment rows in step."""
+
+    def setUp(self):
+        super().setUp()
+        self.session = AcademicSession.objects.create(
+            label="2026",
+            start_date=date(2026, 1, 1),
+            end_date=date(2026, 12, 31),
+            is_current=True,
+            public_id="ses_2026",
+        )
+
+    def _enrollment(self, student, session=None, status="active", end_date=None):
+        return StudentEnrollment.objects.create(
+            student=student,
+            session=session or self.session,
+            unit=student.unit,
+            section=student.section,
+            roll=student.roll,
+            status=status,
+            start_date=date(2026, 1, 1),
+            end_date=end_date,
+        )
+
+    def test_bulk_status_closes_active_enrollments_in_one_pass(self):
+        first = self.make_student("Asha", roll=1)
+        second = self.make_student("Babul", roll=2)
+        first_enrollment = self._enrollment(first)
+        second_enrollment = self._enrollment(
+            second, end_date=date(2026, 6, 30)
+        )
+
+        response = self.client.post(
+            "/students/bulk-status",
+            {
+                "status": "left",
+                "studentIds": [str(first.pk), str(second.pk)],
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        first_enrollment.refresh_from_db()
+        second_enrollment.refresh_from_db()
+        self.assertEqual(first_enrollment.status, StudentEnrollment.Status.LEFT)
+        self.assertIsNotNone(first_enrollment.end_date)
+        self.assertEqual(second_enrollment.status, StudentEnrollment.Status.LEFT)
+        self.assertEqual(second_enrollment.end_date, date(2026, 6, 30))
+
+    def test_bulk_status_back_to_active_clears_end_date(self):
+        student = self.make_student("Asha", roll=1)
+        enrollment = self._enrollment(
+            student, end_date=date(2026, 6, 30)
+        )
+
+        response = self.client.post(
+            "/students/bulk-status",
+            {"status": "inactive", "studentIds": [str(student.pk)]},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        enrollment.refresh_from_db()
+        self.assertEqual(enrollment.status, StudentEnrollment.Status.ACTIVE)
+        self.assertIsNone(enrollment.end_date)
+
+    def test_bulk_import_updates_guardian_profile_and_moves_enrollment(self):
+        old = AcademicSession.objects.create(
+            label="2025",
+            start_date=date(2025, 1, 1),
+            end_date=date(2025, 12, 31),
+            public_id="ses_2025",
+        )
+        first = self.client.post(
+            "/students/bulk",
+            {
+                "records": [
+                    {
+                        "name": "Asha",
+                        "roll": 1,
+                        "unitId": self.unit.public_id,
+                        "batchId": self.section.public_id,
+                        "sessionId": old.public_id,
+                        "guardianName": "Jane",
+                        "guardianPhone": "01700000001",
+                    }
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(first.status_code, 201, first.data)
+        student = Student.objects.get(roll=1)
+        guardian_id = student.guardian.pk
+
+        second = self.client.post(
+            "/students/bulk",
+            {
+                "records": [
+                    {
+                        "name": "Asha Begum",
+                        "roll": 1,
+                        "unitId": self.unit.public_id,
+                        "batchId": self.section.public_id,
+                        "sessionId": self.session.public_id,
+                        "guardianName": "Janet",
+                        "guardianPhone": "01799999999",
+                        "address": "Dhaka",
+                        "dateOfBirth": "2010-05-01",
+                        "bloodGroup": "b+",
+                        "admissionDate": "2026-01-10",
+                    }
+                ]
+            },
+            format="json",
+        )
+
+        self.assertEqual(second.status_code, 200, second.data)
+        self.assertEqual(len(second.data["data"]["updated"]), 1)
+        self.assertEqual(second.data["data"]["errors"], [])
+        student.refresh_from_db()
+        self.assertEqual(student.name, "Asha Begum")
+        self.assertEqual(student.profile["dateOfBirth"], "2010-05-01")
+        self.assertEqual(student.profile["bloodGroup"], "B+")
+        self.assertEqual(student.profile["presentAddress"], "Dhaka")
+        self.assertEqual(student.admission_date, date(2026, 1, 10))
+        self.assertEqual(student.guardian.pk, guardian_id)
+        self.assertEqual(student.guardian.name, "Janet")
+        self.assertEqual(student.guardian.phone, "01799999999")
+
+        old_enrollment = StudentEnrollment.objects.get(
+            student=student, session=old
+        )
+        new_enrollment = StudentEnrollment.objects.get(
+            student=student, session=self.session
+        )
+        self.assertEqual(old_enrollment.status, StudentEnrollment.Status.COMPLETED)
+        self.assertIsNotNone(old_enrollment.end_date)
+        self.assertEqual(new_enrollment.status, StudentEnrollment.Status.ACTIVE)
+        self.assertEqual(new_enrollment.roll, "1")
+        self.assertEqual(new_enrollment.section, self.section)
+
+    def test_bulk_import_handles_duplicate_rows_in_the_same_payload(self):
+        response = self.client.post(
+            "/students/bulk",
+            {
+                "records": [
+                    {
+                        "name": "Asha",
+                        "roll": 1,
+                        "unitId": self.unit.public_id,
+                        "batchId": self.section.public_id,
+                    },
+                    {
+                        "name": "Asha Updated",
+                        "roll": 1,
+                        "unitId": self.unit.public_id,
+                        "batchId": self.section.public_id,
+                    },
+                ]
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(len(response.data["data"]["created"]), 1)
+        self.assertEqual(len(response.data["data"]["updated"]), 1)
+        self.assertEqual(Student.objects.count(), 1)
+        self.assertEqual(Student.objects.get().name, "Asha Updated")
+        self.assertEqual(StudentEnrollment.objects.count(), 1)
+        self.assertEqual(
+            StudentEnrollment.objects.get().roll, "1"
+        )
+
+    def test_bulk_import_writes_in_batches(self):
+        records = [
+            {
+                "name": f"Student {i}",
+                "roll": i,
+                "unitId": self.unit.public_id,
+                "batchId": self.section.public_id,
+                "sessionId": self.session.public_id,
+                "guardianName": f"Guardian {i}",
+                "guardianPhone": f"0170000000{i}",
+            }
+            for i in range(1, 4)
+        ]
+
+        with CaptureQueriesContext(connection) as ctx:
+            response = self.client.post(
+                "/students/bulk", {"records": records}, format="json"
+            )
+
+        self.assertEqual(response.status_code, 201, response.data)
+        inserts = [
+            q["sql"]
+            for q in ctx.captured_queries
+            if q["sql"].lstrip().upper().startswith("INSERT")
+        ]
+        self.assertEqual(
+            sum('"students_student"' in sql for sql in inserts), 1
+        )
+        self.assertEqual(
+            sum('"students_guardian"' in sql for sql in inserts), 1
+        )
+        self.assertEqual(
+            sum('"students_studentenrollment"' in sql for sql in inserts), 1
+        )
