@@ -122,9 +122,14 @@ def revert_extra_fee(extra_fee):
         )
     totals = {}
     for row in dues:
-        totals[row.student_id] = totals.get(row.student_id, Decimal(0)) + (
-            row.amount or Decimal(0)
+        # Subtracting only the net charge keeps a previously waived portion
+        # from being subtracted a second time from the student's total.
+        net = (row.amount or Decimal(0)) - (
+            getattr(row, "waived_amount", 0) or Decimal(0)
         )
+        if net < 0:
+            net = Decimal(0)
+        totals[row.student_id] = totals.get(row.student_id, Decimal(0)) + net
     dues.delete()
     for student in Student.objects.filter(pk__in=totals):
         student.total_amount = max(

@@ -230,109 +230,27 @@ def month_bounds(month_key):
 def months_outstanding(student, month_keys):
     """One student's unpaid total across the selected ``YYYY-MM`` cycles.
 
-    Mirrors the collect screen: each receipt line is matched to a fee row by
-    (name, dueFor); an old receipt without dueFor falls onto the oldest unpaid
-    row with the same name (FIFO). Overflow and legacy receipts whose head
-    label changed spill onto the remaining unpaid rows oldest-first so the
-    per-row ledger still adds up to the student's real balance. Without this a
-    month filter would list a student who already paid that month (or paid in
-    full) but still shows an old unpaid row.
+    Uses the same per-row allocator as the collect screen and fee waivers:
+    receipts match (name, dueFor), overflow and legacy receipts fall through
+    oldest-first, waived amounts reduce the net charge, and the stored student
+    due is authoritative when the account is already clear.
     """
+    from .waivers import allocate_fee_rows
+
     month_keys = set(month_keys)
-    rows = []
-    for fee in student.fee_breakdown.all():
-        name = (fee.fee_name or fee.fee_type or "").strip()
-        if not name:
-            continue
-        rows.append(
-            {
-                "name": name,
-                "name_key": name.lower(),
-                "due_for": fee.due_for,
-                "charge": float(fee.amount or 0),
-                "paid": 0.0,
-                "id": fee.id or 0,
-            }
-        )
-    rows.sort(key=lambda r: (r["due_for"] or date.min, r["id"]))
-    by_key = {
-        f'{r["name_key"]}||{r["due_for"].isoformat() if r["due_for"] else ""}': r
-        for r in rows
-    }
-
-    def remaining(row):
-        return max(0.0, row["charge"] - row["paid"])
-
-    def allocate(name, due_for, amount):
-        amount = float(amount or 0)
-        if amount <= 0:
-            return
-        name_key = name.strip().lower()
-        exact = by_key.get(f"{name_key}||{due_for}")
-        if exact is not None:
-            take = min(amount, remaining(exact))
-            exact["paid"] += take
-            amount -= take
-            if amount <= 1e-9:
-                return
-        # Same fee name, oldest unpaid cycle first (FIFO overflow).
-        for row in rows:
-            if amount <= 1e-9:
-                return
-            if row["name_key"] == name_key and remaining(row) > 1e-9:
-                take = min(amount, remaining(row))
-                row["paid"] += take
-                amount -= take
-        # Legacy receipt written under an old head label / bundled amount:
-        # any money left over still paid down this student's other rows.
-        for row in rows:
-            if amount <= 1e-9:
-                return
-            if remaining(row) > 1e-9:
-                take = min(amount, remaining(row))
-                row["paid"] += take
-                amount -= take
-
-    payments = [
-        p
-        for p in student.payments.all()
-        if p.status in (Payment.Status.PAID, Payment.Status.PARTIAL)
-    ]
-    payments.sort(key=lambda p: (p.payment_date or date.min, p.id or 0))
-    for payment in payments:
-        lines = payment.breakdown or []
-        attributions = []
-        for line in lines:
-            name = (line.get("feeName") or line.get("feeType") or "").strip()
-            if not name:
-                continue
-            attributions.append(
-                (
-                    name,
-                    str(line.get("dueFor") or "")[:10],
-                    float(line.get("paid") or 0),
-                )
-            )
-        if not attributions:
-            attributions = [
-                ((payment.fee_type or "").strip(), "", float(payment.paid or 0))
-            ]
-        for name, due_for, paid in attributions:
-            if not name or paid <= 0:
-                continue
-            allocate(name, due_for, paid)
-
-    # The stored balance is authoritative: a fully-paid student (due <= 0)
-    # cannot owe any month, whatever the old receipt shape looks like.
     if float(student.due_amount or 0) <= 0.005:
         return 0.0
-
+    rows = allocate_fee_rows(
+        student.fee_breakdown.all(),
+        student.payments.all(),
+        student.due_amount,
+    )
     total = 0.0
     for row in rows:
         due_for = row["due_for"]
         if not due_for or due_for.strftime("%Y-%m") not in month_keys:
             continue
-        total += max(0.0, row["charge"] - row["paid"])
+        total += max(0.0, row["due"])
     return round(total, 2)
 
 

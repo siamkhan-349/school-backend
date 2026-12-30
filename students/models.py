@@ -308,6 +308,21 @@ class StudentFee(TimeStampedModel):
     source = models.CharField(
         max_length=20, default=Source.ADMISSION, db_index=True
     )
+    # Waivers never delete or rewrite the original charge: paid receipts keep
+    # matching the row while ``waived_amount`` permanently removes the unpaid
+    # portion from the payable total. Reason / actor / time are the audit trail.
+    waived_amount = models.DecimalField(
+        max_digits=12, decimal_places=2, default=Decimal("0.00")
+    )
+    waiver_reason = models.CharField(max_length=255, blank=True, default="")
+    waived_at = models.DateTimeField(null=True, blank=True)
+    waived_by = models.ForeignKey(
+        "accounts.User",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+    )
 
     class Meta:
         indexes = [
@@ -317,6 +332,16 @@ class StudentFee(TimeStampedModel):
     @property
     def display_name(self):
         return self.fee_name or self.fee_type
+
+    @property
+    def net_amount(self):
+        amount = self.amount if isinstance(self.amount, Decimal) else Decimal(str(self.amount or 0))
+        waived = (
+            self.waived_amount
+            if isinstance(self.waived_amount, Decimal)
+            else Decimal(str(self.waived_amount or 0))
+        )
+        return max(Decimal("0.00"), amount - waived)
 
     def __str__(self):
         return f"{self.student.name} — {self.display_name}: {self.amount}"

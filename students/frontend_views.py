@@ -724,13 +724,23 @@ class StudentFrontSerializer(serializers.Serializer):
         )
         for row in fee_rows:
             label = (row.fee_name or row.fee_type or "").strip() or row.fee_type
-            amt = float(row.amount or 0)
-            summed[label] = (summed.get(label) or 0) + amt
+            original = float(row.amount or 0)
+            waived = float(getattr(row, "waived_amount", 0) or 0)
+            net = round(max(0.0, original - waived), 2)
+            if net > 0:
+                summed[label] = round((summed.get(label) or 0) + net, 2)
             fee_item = getattr(row, "fee_item", None)
             dues.append(
                 {
+                    "id": row.pk,
                     "name": label,
-                    "amount": amt,
+                    "amount": net,
+                    "originalAmount": original,
+                    "waivedAmount": waived,
+                    "waiverReason": getattr(row, "waiver_reason", "") or "",
+                    "waivedAt": as_datetime_iso(row.waived_at)
+                    if getattr(row, "waived_at", None)
+                    else "",
                     "dueFor": row.due_for.isoformat() if row.due_for else "",
                     "source": row.source or "admission",
                     "feeItemId": (
